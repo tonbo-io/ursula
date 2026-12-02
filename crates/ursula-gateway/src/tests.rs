@@ -6315,3 +6315,22 @@ async fn a_concealing_404_is_the_nodes_missing_bucket_404() {
             .as_bytes()
     );
 }
+
+/// A transport failure is logged with its `Debug`, which held the request's
+/// URL, and so the bucket's and the stream's names.
+#[tokio::test]
+async fn transport_failure_keeps_no_url() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = closed.local_addr().expect("address");
+    drop(closed);
+    let source = reqwest::Client::new()
+        .get(format!("http://{address}/bucket-a/stream-a?offset=-1"))
+        .send()
+        .await
+        .expect_err("nothing listens");
+    let error = GatewayError::of_transport(&address.to_string(), Hop::First, source);
+    assert!(matches!(error, GatewayError::UpstreamUnreachable { .. }));
+    let shown = format!("{error:?} {error}");
+    assert!(!shown.contains("stream-a"), "{shown}");
+    assert!(shown.contains(&address.to_string()), "{shown}");
+}
