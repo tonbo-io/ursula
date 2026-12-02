@@ -2747,8 +2747,12 @@ impl GatewayError {
     /// pooled connection gave back unwritten, and reqwest only one that an
     /// HTTP/2 peer refused unprocessed (`REFUSED_STREAM`, or a graceful
     /// `GOAWAY`).
+    ///
+    /// The error keeps no URL: its path names the bucket and the stream, and
+    /// the error is logged; `upstream` names where it went.
     fn of_transport(upstream: &str, hop: Hop, source: reqwest::Error) -> Self {
         let upstream = upstream.to_owned();
+        let source = source.without_url();
         match (source.is_connect(), hop) {
             (true, Hop::First) => Self::UpstreamUnreachable { upstream, source },
             (true, Hop::Followed) => Self::LeaderUnreachable { upstream, source },
