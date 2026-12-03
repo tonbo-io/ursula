@@ -608,8 +608,13 @@ Every server pod gets a `raft-data` PVC for its Raft WAL.
 | `governance.coldHealth.intervalMs` | `null` | Optional gate tick interval in milliseconds. Renders `governance.cold_health.interval`; omitted keeps the server's 2 seconds. |
 | `governance.coldHealth.unhealthyTicks` | `null` | Optional consecutive unhealthy ticks before the node sheds leadership. Renders `governance.cold_health.unhealthy_ticks`; omitted keeps the server's 3. |
 | `governance.coldHealth.healTicks` | `null` | Optional consecutive healthy ticks before the node counts healthy again. Renders `governance.cold_health.heal_ticks`; omitted keeps the server's 5. |
+| `governance.clusterProbe.intervalMs` | `null` | Optional tick interval of the cluster-egress probe in milliseconds. Renders `governance.cluster_probe.interval`; omitted keeps the server's 500 ms. Each tick sends `probeSizeBytes` to each peer, so a longer tick lowers the traffic between the voters. It also lets a voter whose egress went bad lead for longer: `unhealthyTicks` ticks of `intervalMs` plus `timeoutMs` each, plus about a second for the peers' answers and the handoff. Keep that below `gateway.responseHeaderTimeoutSeconds`, when the gateway gives up on an append it may not send again. |
+| `governance.clusterProbe.probeSizeBytes` | `null` | Optional payload sent to each peer in a tick, in bytes. Renders `governance.cluster_probe.probe_size`; omitted keeps the server's 64 KiB. |
+| `governance.clusterProbe.timeoutMs` | `null` | Optional timeout of one probe in milliseconds. Renders `governance.cluster_probe.timeout`; omitted keeps the server's 200 ms. |
+| `governance.clusterProbe.unhealthyTicks` | `null` | Optional consecutive unhealthy ticks before the node sheds leadership. Renders `governance.cluster_probe.unhealthy_ticks`; omitted keeps the server's 2. Keep it at 2 or more: a tick counts while a peer reports its own last probe clean, and that report can be one tick old, so with 1 a delay on every node's path makes the node that probes first shed for it. A node that too few peers answer sheds on its first such tick, whatever the value. |
+| `governance.clusterProbe.healTicks` | `null` | Optional consecutive healthy ticks before the node counts healthy again. Renders `governance.cluster_probe.heal_ticks`; omitted keeps the server's 6. |
 
-With every value omitted the chart renders no `[governance.cold_health]` table, so the generated config is the same as before these values existed.
+With every value of a gate omitted the chart renders no `[governance.cold_health]` or `[governance.cluster_probe]` table for it, so the generated config is the same as before these values existed.
 
 ### Snapshot Store
 

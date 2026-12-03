@@ -1449,6 +1449,38 @@
               "description": "Consecutive healthy ticks before the node counts healthy again, rendered as governance.cold_health.heal_ticks. Null keeps the server's 5."
             }
           }
+        },
+        "clusterProbe": {
+          "type": "object",
+          "description": "Cluster-egress probe overrides, rendered into governance.cluster_probe only when set. Null keeps the server's defaults.",
+          "additionalProperties": false,
+          "properties": {
+            "intervalMs": {
+              "type": ["integer", "null"],
+              "minimum": 1,
+              "description": "Probe tick interval in milliseconds, rendered as governance.cluster_probe.interval. Null keeps the server's 500 ms."
+            },
+            "probeSizeBytes": {
+              "type": ["integer", "null"],
+              "minimum": 1,
+              "description": "Payload sent to each peer in a tick, in bytes, rendered as governance.cluster_probe.probe_size. Null keeps the server's 64 KiB."
+            },
+            "timeoutMs": {
+              "type": ["integer", "null"],
+              "minimum": 1,
+              "description": "Timeout of one probe in milliseconds, rendered as governance.cluster_probe.timeout. Null keeps the server's 200 ms."
+            },
+            "unhealthyTicks": {
+              "type": ["integer", "null"],
+              "minimum": 1,
+              "description": "Consecutive unhealthy ticks before the node sheds leadership, rendered as governance.cluster_probe.unhealthy_ticks. Null keeps the server's 2; keep it at 2 or more."
+            },
+            "healTicks": {
+              "type": ["integer", "null"],
+              "minimum": 1,
+              "description": "Consecutive healthy ticks before the node counts healthy again, rendered as governance.cluster_probe.heal_ticks. Null keeps the server's 6."
+            }
+          }
         }
       }
     },

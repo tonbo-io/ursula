@@ -54,6 +54,7 @@
 {{- $snapshotS3MaxRetries := .Values.snapshotStore.s3MaxRetries -}}
 {{- $snapshotBackend := .Values.snapshotStore.backend | default "auto" | toString -}}
 {{- $coldHealth := include "ursula.coldHealthValues" . | fromJson -}}
+{{- $clusterProbe := include "ursula.clusterProbeValues" . | fromJson -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -224,6 +225,25 @@ data:
 {{- end }}
 {{- if not (eq $coldHealth.hotSizeLow nil) }}
     hot_size_low = "{{ $coldHealth.hotSizeLow | int64 }}"
+{{- end }}
+{{- end }}
+{{- if or (not (eq $clusterProbe.intervalMs nil)) (not (eq $clusterProbe.probeSizeBytes nil)) (not (eq $clusterProbe.timeoutMs nil)) (not (eq $clusterProbe.unhealthyTicks nil)) (not (eq $clusterProbe.healTicks nil)) }}
+
+    [governance.cluster_probe]
+{{- if not (eq $clusterProbe.intervalMs nil) }}
+    interval = "{{ $clusterProbe.intervalMs | int64 }}ms"
+{{- end }}
+{{- if not (eq $clusterProbe.probeSizeBytes nil) }}
+    probe_size = "{{ $clusterProbe.probeSizeBytes | int64 }}"
+{{- end }}
+{{- if not (eq $clusterProbe.timeoutMs nil) }}
+    timeout = "{{ $clusterProbe.timeoutMs | int64 }}ms"
+{{- end }}
+{{- if not (eq $clusterProbe.unhealthyTicks nil) }}
+    unhealthy_ticks = {{ $clusterProbe.unhealthyTicks | int64 }}
+{{- end }}
+{{- if not (eq $clusterProbe.healTicks nil) }}
+    heal_ticks = {{ $clusterProbe.healTicks | int64 }}
 {{- end }}
 {{- end }}
     EOF

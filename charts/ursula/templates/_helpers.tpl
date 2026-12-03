@@ -298,6 +298,14 @@ governance.coldHealth as a dict, empty when governance or coldHealth is unset.
 {{- end -}}
 
 {{/*
+governance.clusterProbe as a dict, empty when governance or clusterProbe is unset.
+*/}}
+{{- define "ursula.clusterProbeValues" -}}
+{{- $governance := .Values.governance | default dict -}}
+{{- $governance.clusterProbe | default dict | toJson -}}
+{{- end -}}
+
+{{/*
 Validate Ingress values. Keep failures in chart rendering instead of letting
 Kubernetes reject the rendered Ingress later.
 */}}

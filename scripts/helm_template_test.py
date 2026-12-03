@@ -1305,6 +1305,44 @@ class HelmTemplateConfigTest(unittest.TestCase):
                 self.assertIn("governance.coldHealth", result.stderr)
                 self.assertIn(named, result.stderr)
 
+    def test_cluster_probe_renders_only_when_set(self) -> None:
+        named = (*NAMED, "--set", "s3.bucket=bkt")
+        self.assertNotIn("governance", tomllib.loads(render_config(*named)))
+
+        # One value renders alone, so the server keeps its default for the others.
+        interval = tomllib.loads(
+            render_config(*named, "--set", "governance.clusterProbe.intervalMs=1500")
+        )
+        self.assertEqual(interval["governance"], {"cluster_probe": {"interval": "1500ms"}})
+
+        every = tomllib.loads(
+            render_config(
+                *named,
+                "--set",
+                "governance.clusterProbe.intervalMs=1000",
+                "--set",
+                "governance.clusterProbe.probeSizeBytes=32768",
+                "--set",
+                "governance.clusterProbe.timeoutMs=300",
+                "--set",
+                "governance.clusterProbe.unhealthyTicks=3",
+                "--set",
+                "governance.clusterProbe.healTicks=8",
+            )
+        )
+        self.assertEqual(
+            every["governance"],
+            {
+                "cluster_probe": {
+                    "interval": "1000ms",
+                    "probe_size": "32768",
+                    "timeout": "300ms",
+                    "unhealthy_ticks": 3,
+                    "heal_ticks": 8,
+                }
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
