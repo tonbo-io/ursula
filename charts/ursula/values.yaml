@@ -325,6 +325,28 @@ governance:
     unhealthyTicks: null
     # Consecutive healthy ticks before the node counts healthy again.
     healTicks: null
+  clusterProbe:
+    # Cluster-egress probe overrides, rendered into [governance.cluster_probe] only when set.
+    # Leave them null to keep Ursula's defaults: a 500 ms tick that sends 64 KiB to each peer
+    # with a 200 ms timeout, 2 unhealthy ticks and 6 healthy ticks.
+    # A longer tick lowers the traffic between the voters. It also lets a voter whose egress went
+    # bad lead for longer: unhealthyTicks ticks of intervalMs plus timeoutMs each, plus about a
+    # second for the peers' answers and the handoff. Keep that below
+    # gateway.responseHeaderTimeoutSeconds, when the gateway gives up on an append it may not
+    # send again.
+    # Probe tick interval in milliseconds.
+    intervalMs: null
+    # Payload sent to each peer in a tick, in bytes.
+    probeSizeBytes: null
+    # Timeout of one probe in milliseconds.
+    timeoutMs: null
+    # Consecutive unhealthy ticks before the node sheds leadership. Keep it at 2 or more. A tick
+    # counts while a peer reports its own last probe clean, and that report can be one tick old:
+    # with 1, a delay on every node's path makes the node that probes first shed for it. A node
+    # that too few peers answer sheds on its first such tick, whatever the value.
+    unhealthyTicks: null
+    # Consecutive healthy ticks before the node counts healthy again.
+    healTicks: null
 
 gateway:
   # Enable the gateway Deployment and Service. The gateway is the default
