@@ -40,14 +40,15 @@ def meminfo():
 
 def disks():
     names = [d for d in os.listdir("/sys/block") if not d.startswith(("loop", "ram", "zram"))]
-    read = write = busy = 0
+    read = write = 0
+    busy = {}
     with open("/proc/diskstats") as f:
         for line in f:
             p = line.split()
             if p[2] in names:
                 read += int(p[5]) * 512
                 write += int(p[9]) * 512
-                busy = max(busy, int(p[12]))
+                busy[p[2]] = int(p[12])
     return {"read": read, "write": write, "busy_ms": busy}
 
 
@@ -104,7 +105,11 @@ def sample(path):
                 "disk": {
                     "read_mbs": round((now["disk"]["read"] - prev["disk"]["read"]) / MIB / dt, 1),
                     "write_mbs": round((now["disk"]["write"] - prev["disk"]["write"]) / MIB / dt, 1),
-                    "busy": round(100 * (now["disk"]["busy_ms"] - prev["disk"]["busy_ms"]) / 1000 / dt, 1),
+                    # The busiest disk's share of the second.
+                    "busy": round(
+                        100 * max([v - prev["disk"]["busy_ms"].get(d, v) for d, v in now["disk"]["busy_ms"].items()] + [0]) / 1000 / dt,
+                        1,
+                    ),
                 },
                 "net": {k: round((now["net"][k] - prev["net"][k]) / MIB / dt, 1) for k in ("lo", "other")},
                 "procs": {},
@@ -135,9 +140,20 @@ def flat(line):
     return out
 
 
+def lines(path):
+    """The JSON lines of `path`, without one a kill cut short."""
+    out = []
+    with open(path) as f:
+        for l in f:
+            try:
+                out.append(json.loads(l))
+            except ValueError:
+                pass
+    return out
+
+
 def summary(samples_path, large_path, log_path):
-    with open(samples_path) as f:
-        samples = [json.loads(l) for l in f if l.strip()]
+    samples = lines(samples_path)
     with open(large_path) as f:
         results = [json.loads(l) for l in f if l.strip()]
     for r in results:
@@ -148,7 +164,7 @@ def summary(samples_path, large_path, log_path):
             if not inside:
                 continue
             print("| metric | mean | peak |\n| --- | --- | --- |")
-            for k in inside[0]:
+            for k in sorted({k for s in inside for k in s}):
                 vals = [s.get(k, 0) for s in inside]
                 print(f"| {k} | {round(sum(vals) / len(vals), 1)} | {max(vals)} |")
             print()

@@ -159,6 +159,7 @@ jobs:
           trap 'kill "$sampler" 2>/dev/null || true' EXIT
           $NO_OIDC npx vitest --run test/large.e2e.ts 2>&1 | tee "$E2E_LOG_DIR/vitest.log"
           kill "$sampler"
+          wait "$sampler" || true
           python3 test/large-sample.py summary "$E2E_LOG_DIR/samples.jsonl" "$LARGE_OUT" "$E2E_LOG_DIR/vitest.log" | tee -a "$GITHUB_STEP_SUMMARY"
           df -h "$RUNNER_TEMP" /tmp
 
