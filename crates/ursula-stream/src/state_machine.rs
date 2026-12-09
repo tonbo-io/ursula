@@ -227,7 +227,8 @@ impl RemovedState {
 
 /// The most end records a group holds (F20, bounded-state I2). A removal
 /// that would hold more first folds the lowest-seq end record into its
-/// bucket's retired usage. Part of the apply semantics of format epoch 7.
+/// bucket's retired usage. Part of the apply semantics, frozen with the
+/// format epoch.
 pub const MAX_END_RECORDS: usize = 65_536;
 
 #[derive(Debug, Clone)]

@@ -19,7 +19,7 @@
 //!   answers 503 `format_epoch_mismatch` until the process restarts.
 //!
 //! The refusal between epochs is a contract with every earlier release:
-//! nodes of 0.5.x through 0.10 classify a peer's answer only by its shape, so
+//! nodes of 0.5.x through 0.11 classify a peer's answer only by its shape, so
 //! a later epoch keeps these parts unchanged:
 //!
 //! - the `protocol_version` preamble fields (`RaftRpcEnvelopeV1` field 3,
@@ -291,13 +291,14 @@ mod tests {
     }
 
     /// The cross-epoch refusal contract, pinned with literal text because
-    /// released nodes match it: a peer of another epoch, 0.9's (protocol 5)
-    /// or 0.10's (protocol 6), is refused with `FAILED_PRECONDITION` and
-    /// "raft grpc protocol mismatch", and the answer a 0.9 or a 0.10 node
-    /// gives a node of this epoch is read as a refusal.
+    /// released nodes match it: a peer of another epoch, 0.9's (protocol 5),
+    /// 0.10's (protocol 6) or 0.11's (protocol 7), is refused with
+    /// `FAILED_PRECONDITION` and "raft grpc protocol mismatch", and the answer
+    /// a 0.9, a 0.10 or a 0.11 node gives a node of this epoch is read as a
+    /// refusal.
     #[test]
     fn the_refusal_between_epochs_keeps_its_released_shape() {
-        for protocol in [5, 6] {
+        for protocol in [5, 6, 7] {
             let status = tonic::Status::from(
                 crate::grpc::validate_grpc_metadata(protocol)
                     .expect_err("a protocol of an earlier epoch is refused"),
@@ -309,14 +310,18 @@ mod tests {
             );
         }
         let from_0_9 = tonic::Status::failed_precondition(
-            "raft grpc protocol mismatch: local=5, remote=7 (format epochs differ; a node joins \
+            "raft grpc protocol mismatch: local=5, remote=8 (format epochs differ; a node joins \
              only a cluster of its own format epoch)",
         );
         let from_0_10 = tonic::Status::failed_precondition(
-            "raft grpc protocol mismatch: local=6, remote=7 (format epochs differ; a node joins \
+            "raft grpc protocol mismatch: local=6, remote=8 (format epochs differ; a node joins \
              only a cluster of its own format epoch)",
         );
-        for answer in [from_0_9, from_0_10] {
+        let from_0_11 = tonic::Status::failed_precondition(
+            "raft grpc protocol mismatch: local=7, remote=8 (format epochs differ; a node joins \
+             only a cluster of its own format epoch)",
+        );
+        for answer in [from_0_9, from_0_10, from_0_11] {
             assert!(matches!(
                 classify_probe_answer(2, Err(answer)),
                 PeerFormatEpoch::Refused(_)
