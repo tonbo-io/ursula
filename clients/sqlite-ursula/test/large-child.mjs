@@ -12,8 +12,9 @@
 //   the latest snapshot and the log after it, counts `blobs` and exits: `opened`.
 // - `owner`: opens like `cold`, then measures commits: SMALL_COMMITS small commits each followed by
 //   `synced()` (`small`), then rewrites the churn row, each commit followed by `synced()`, until the
-//   snapshot is due by the extension's own rule, `log_bytes` past `due_bytes` (`due`), then makes a
-//   small commit every 250 ms until the snapshot's offset moves (`published`).
+//   snapshot is due by the extension's own rule, `log_bytes` past `due_bytes` (`due`, the last such
+//   crossing), then makes a small commit every 250 ms until the snapshot's offset moves
+//   (`published`, its time from the crossing, observed to within one commit and 250 ms).
 import { randomBytes } from "node:crypto";
 import { readFileSync, rmSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -92,25 +93,34 @@ async function owner() {
 	}
 	say({ event: "small", local: summary(local), synced: summary(synced) });
 	const before = db.status().snapshot;
+	// Churns until the snapshot is due by the extension's rule, then makes small commits until it is
+	// published. The rule's `due_bytes` starts at 8 MiB and moves to the database's size once the
+	// snapshot thread wakes, so a crossing it later withdraws resumes the churn.
 	const churn = [];
-	const t = performance.now();
-	let status = before;
-	for (let round = 1; status.log_bytes <= status.due_bytes; round++) {
-		if (round > 10_000) throw new Error(`no snapshot due after ${round} churn commits: ${JSON.stringify(status)}`);
-		churn.push((await commit(db, "UPDATE churn SET b = ? WHERE i = 1", randomBytes(CHURN_BYTES))).synced);
-		status = db.status().snapshot;
-	}
-	say({ event: "due", ms: since(t), commits: churn.length, synced: summary(churn), status });
-	const due = performance.now();
 	const during = [];
+	const t = performance.now();
+	let due = null;
+	let status = before;
 	for (;;) {
 		status = db.status().snapshot;
 		if (status.error !== null) throw new Error(`snapshot failed: ${JSON.stringify(status)}`);
 		if (status.offset !== before.offset && status.offset !== null) break;
+		if (status.log_bytes <= status.due_bytes) {
+			if (due !== null) during.length = 0;
+			due = null;
+			if (churn.length > 10_000) throw new Error(`no snapshot due after ${churn.length} churn commits: ${JSON.stringify(status)}`);
+			churn.push((await commit(db, "UPDATE churn SET b = ? WHERE i = 1", randomBytes(CHURN_BYTES))).synced);
+			continue;
+		}
+		if (due === null) {
+			due = performance.now();
+			say({ event: "due", ms: since(t), commits: churn.length, synced: summary(churn), status });
+		}
 		if (performance.now() - due > LIMIT_MS) throw new Error(`no snapshot after ${LIMIT_MS} ms: ${JSON.stringify(status)}`);
 		during.push((await commit(db, "INSERT INTO small(v) VALUES (?)", randomBytes(64))).synced);
 		await new Promise((r) => setTimeout(r, 250));
 	}
+	if (due === null) throw new Error(`published before due: ${JSON.stringify(status)}`);
 	say({ event: "published", ms: since(due), during: summary(during), status });
 	db.close();
 }

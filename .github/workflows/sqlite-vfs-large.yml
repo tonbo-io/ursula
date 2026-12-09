@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       sizes:
-        description: Compressed snapshot sizes in MiB, space separated (the node's limit is 1024)
+        description: Distinct compressed snapshot sizes in MiB, space separated (the node's limit is 1024)
         default: "512 1024"
       max_request_bytes:
         description: The gateway's request body limit in bytes
@@ -41,7 +41,7 @@ jobs:
         env:
           SIZES: ${{ github.event.inputs.sizes }}
         run: |
-          json="$(python3 -c 'import json, os, sys; s = [int(x) for x in os.environ["SIZES"].split()]; assert s and all(0 < x <= 1024 for x in s), s; print(json.dumps(s))')"
+          json="$(python3 -c 'import json, os, sys; s = [int(x) for x in os.environ["SIZES"].split()]; assert s and len(set(s)) == len(s) and all(0 < x <= 1024 for x in s), s; print(json.dumps(s))')"
           echo "sizes=$json" >> "$GITHUB_OUTPUT"
 
   build:

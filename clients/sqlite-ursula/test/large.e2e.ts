@@ -17,8 +17,10 @@ const LIMIT_MS = 60 * 60_000;
 
 afterEach(killChildren);
 
+type Events = (name: string) => Record<string, unknown>;
+
 /** Runs test/large-child.mjs with `args` until it is done, and returns its events by name. */
-async function run(url: string, dir: string, args: string[]): Promise<Record<string, Record<string, unknown>>> {
+async function run(url: string, dir: string, args: string[]): Promise<Events> {
 	const child = new Child(url, dir, {}, "large-child.mjs", args);
 	const events: Record<string, Record<string, unknown>> = {};
 	for (;;) {
@@ -29,7 +31,11 @@ async function run(url: string, dir: string, args: string[]): Promise<Record<str
 		if (line.event === "done") break;
 	}
 	await child.exit;
-	return events;
+	return (name) => {
+		const event = events[name];
+		if (event === undefined) throw new Error(`${args[0]}: no ${name} event`);
+		return event;
+	};
 }
 
 /** The latest snapshot's offset and body length, from a HEAD and a one-byte ranged read. */
@@ -58,22 +64,23 @@ describe.runIf(sizes.length > 0 && !onModel())("a large database on a real Ursul
 				const work = mkdtempSync(join(tmpdir(), "sqlite-ursula-large-"));
 				const file = join(work, "source.db");
 				try {
-					const generated = (await run(s.url, work, ["generate", file, String(size * (1 << 20))])).generated;
-					const imported = (await run(s.url, work, ["import", file])).imported;
+					const generated = (await run(s.url, work, ["generate", file, String(size * (1 << 20))]))("generated");
+					const imported = (await run(s.url, work, ["import", file]))("imported");
 					rmSync(file, { force: true });
 					const first = await snapshot(s.path);
 					const coldDir = freshDir();
-					const cold1 = (await run(s.url, coldDir, ["cold"])).opened;
+					const cold1 = (await run(s.url, coldDir, ["cold"]))("opened");
 					rmSync(coldDir, { recursive: true, force: true });
 					expect(cold1.rows).toBe(generated.rows);
 					const ownerDir = freshDir();
-					const owner = await run(s.url, ownerDir, ["owner"]);
+					const ownerEvents = await run(s.url, ownerDir, ["owner"]);
+					const owner = { opened: ownerEvents("opened"), small: ownerEvents("small"), due: ownerEvents("due"), published: ownerEvents("published") };
 					rmSync(ownerDir, { recursive: true, force: true });
 					expect(owner.opened.rows).toBe(generated.rows);
 					const second = await snapshot(s.path);
 					expect(second.offset).toBeGreaterThan(first.offset);
 					const coldDir2 = freshDir();
-					const cold2 = (await run(s.url, coldDir2, ["cold"])).opened;
+					const cold2 = (await run(s.url, coldDir2, ["cold"]))("opened");
 					rmSync(coldDir2, { recursive: true, force: true });
 					expect(cold2.rows).toBe(generated.rows);
 					const result = { size_mib: size, generated, imported, first, cold1, owner, second, cold2 };
