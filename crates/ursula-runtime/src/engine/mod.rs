@@ -183,6 +183,13 @@ impl<T> GroupReadRoute<T> {
 }
 pub type GroupPublishSnapshotFuture<'a> =
     Pin<Box<dyn Future<Output = Result<PublishSnapshotResponse, GroupEngineError>> + Send + 'a>>;
+pub type GroupStagePacksFuture<'a> = Pin<
+    Box<
+        dyn Future<Output = Result<crate::request::StagePacksResponse, GroupEngineError>>
+            + Send
+            + 'a,
+    >,
+>;
 pub type GroupAdvanceRetentionFuture<'a> =
     Pin<Box<dyn Future<Output = Result<AdvanceRetentionResponse, GroupEngineError>> + Send + 'a>>;
 pub type GroupTidyStreamFuture<'a> = Pin<
@@ -280,6 +287,8 @@ pub enum GroupWriteResponse {
     OffloadColdRefs(crate::cold_refs::OffloadStreamColdRefsResponse),
     /// A `Sweep` entry of the leader's group sweep applied.
     Sweep(crate::request::SweepResponse),
+    /// A pack batch's packs are pending (extensions Section 2.6).
+    StagePacks(crate::request::StagePacksResponse),
 }
 
 /// `GroupWriteResponse::kind` and one `TryFrom<GroupWriteResponse>` per
@@ -333,6 +342,7 @@ group_write_responses! {
     DeferColdGc(DeferColdGcResponse),
     OffloadColdRefs(crate::cold_refs::OffloadStreamColdRefsResponse),
     Sweep(crate::request::SweepResponse),
+    StagePacks(crate::request::StagePacksResponse),
 }
 
 /// The error of a [`GroupEngine`] operation the engine leaves
@@ -491,6 +501,16 @@ pub trait GroupEngine: Send + 'static {
         _placement: ShardPlacement,
     ) -> GroupPublishSnapshotFuture<'a> {
         Box::pin(async { Err(unsupported(EngineOperation::PublishSnapshot)) })
+    }
+
+    /// A pack batch's packs become pending (extensions Section 2.6): the
+    /// replicated `StagePacks`, fenced by the packs' upload.
+    fn stage_packs<'a>(
+        &'a mut self,
+        _request: crate::request::StagePacksRequest,
+        _placement: ShardPlacement,
+    ) -> GroupStagePacksFuture<'a> {
+        Box::pin(async { Err(unsupported(EngineOperation::StagePacks)) })
     }
 
     fn advance_retention<'a>(

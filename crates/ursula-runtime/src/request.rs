@@ -471,6 +471,47 @@ pub struct PublishSnapshotRequest {
     /// `Stream-Incarnation` request precondition (D12): apply only to this
     /// incarnation of the stream. `None` for a request without the header.
     pub if_incarnation: Option<u64>,
+    /// A packed snapshot (extensions Section 2.6): the body is its index,
+    /// and the publish is proposed as `PublishSnapshotPacked`.
+    pub packed: Option<PackedPublishRequest>,
+}
+
+/// The pack rules of a packed publish: the latest snapshot whose packs it
+/// keeps, its packs in the order of the index's trailer, and the digest of
+/// the content type and the index, which the publish answers by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedPublishRequest {
+    pub base: Option<u64>,
+    pub pack_ids: Vec<String>,
+    pub digest: String,
+}
+
+/// A pack batch (extensions Section 2.6): the packs the leader assembled
+/// from a batch's staged parts, proposed as `StagePacks`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagePacksRequest {
+    pub stream_id: BucketStreamId,
+    /// The batch's key.
+    pub batch: String,
+    pub packs: Vec<ursula_stream::PackRef>,
+    /// When the earliest part the batch names was staged.
+    pub oldest_part_ms: u64,
+    pub now_ms: u64,
+    /// The upload of the packs' objects, fenced to the leadership that
+    /// admitted the batch (F14j); `None` for inline packs.
+    pub upload: Option<Arc<ProposedUpload>>,
+    /// `Stream-Incarnation` request precondition (D12).
+    pub if_incarnation: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagePacksResponse {
+    pub placement: ShardPlacement,
+    /// The pack ids, in the order of the batch.
+    pub pack_ids: Vec<String>,
+    pub group_commit_index: u64,
+    /// The token of the stream incarnation the batch applied to.
+    pub incarnation: u64,
 }
 
 /// A snapshot body staged in the cold tier with the digest computed while
@@ -697,6 +738,9 @@ pub struct ReadSnapshotResponse {
     /// Cold-tier object holding the body (F16). Callers stream
     /// it from the cold store.
     pub object: Option<ExternalPayloadRef>,
+    /// A packed snapshot's packs (extensions Section 2.6): its body is the
+    /// index. Empty for an unpacked snapshot.
+    pub packs: Vec<ursula_stream::PackRef>,
     pub up_to_date: bool,
     /// See [`ReadStreamResponse::incarnation`].
     pub incarnation: u64,

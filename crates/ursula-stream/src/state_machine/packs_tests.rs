@@ -130,6 +130,16 @@ fn code(response: &StreamResponse) -> Option<StreamErrorCode> {
     }
 }
 
+/// The bound a `PendingPacksLimit` refusal names: `true` for the bytes.
+fn names_bytes(response: &StreamResponse) -> bool {
+    match response {
+        StreamResponse::Error { context, .. } => {
+            context.contains(&StreamErrorContext::PendingPackBytes)
+        }
+        _ => false,
+    }
+}
+
 fn staged(ids: &[&str]) -> StreamResponse {
     StreamResponse::PacksStaged {
         pack_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
@@ -246,6 +256,34 @@ fn a_batch_answers_its_repeat_while_pending_and_consumed_after_publish() {
     );
     let restored = StreamStateMachine::restore(machine.snapshot()).expect("restore");
     assert_eq!(restored.snapshot(), machine.snapshot());
+}
+
+#[test]
+fn a_repeat_without_packs_learns_its_receipt_or_consumed_key() {
+    // A repeat whose parts the first attempt deleted proposes no packs.
+    let mut machine = fresh_machine();
+    assert_eq!(
+        code(&stage(&mut machine, &key(1), Vec::new(), 0, 20)),
+        Some(StreamErrorCode::InvalidSnapshot)
+    );
+    stage(
+        &mut machine,
+        &key(1),
+        vec![object_pack("p1", 1), object_pack("p2", 1)],
+        LATE_PART_MS,
+        21,
+    );
+    assert_eq!(
+        stage(&mut machine, &key(1), Vec::new(), 0, 22),
+        staged(&["p1", "p2"])
+    );
+    assert_eq!(pending_ids(&machine), ["p1", "p2"]);
+    assert!(gc_paths(&machine).is_empty());
+    publish(&mut machine, 4, "d1", None, &["p1", "p2"], 30);
+    assert_eq!(
+        code(&stage(&mut machine, &key(1), Vec::new(), 0, 31)),
+        Some(StreamErrorCode::PackBatchConsumed)
+    );
 }
 
 #[test]
@@ -457,6 +495,11 @@ fn a_key_the_ring_forgot_is_refused_unless_its_parts_follow_the_floor() {
         now,
     );
     assert_eq!(code(&refused), Some(StreamErrorCode::PackBatchConsumed));
+    // So is that repeat once its parts are gone: it proposes no packs.
+    assert_eq!(
+        code(&stage(&mut machine, &key(0), Vec::new(), 500, now)),
+        Some(StreamErrorCode::PackBatchConsumed)
+    );
     let inside = stage(
         &mut machine,
         &key(9_999),
@@ -493,27 +536,25 @@ fn pending_packs_are_bounded() {
         stage(&mut machine, &key(1), packs, LATE_PART_MS, 20),
         StreamResponse::PacksStaged { .. }
     ));
-    assert_eq!(
-        code(&stage(
-            &mut machine,
-            &key(2),
-            vec![object_pack("over", 1)],
-            LATE_PART_MS,
-            21
-        )),
-        Some(StreamErrorCode::PendingPacksLimit)
+    let over = stage(
+        &mut machine,
+        &key(2),
+        vec![object_pack("over", 1)],
+        LATE_PART_MS,
+        21,
     );
+    assert_eq!(code(&over), Some(StreamErrorCode::PendingPacksLimit));
+    assert!(!names_bytes(&over), "{over:?}");
     let mut machine = fresh_machine();
-    assert_eq!(
-        code(&stage(
-            &mut machine,
-            &key(3),
-            vec![object_pack("huge", MAX_PENDING_PACK_BYTES + 1)],
-            LATE_PART_MS,
-            22
-        )),
-        Some(StreamErrorCode::PendingPacksLimit)
+    let huge = stage(
+        &mut machine,
+        &key(3),
+        vec![object_pack("huge", MAX_PENDING_PACK_BYTES + 1)],
+        LATE_PART_MS,
+        22,
     );
+    assert_eq!(code(&huge), Some(StreamErrorCode::PendingPacksLimit));
+    assert!(names_bytes(&huge), "{huge:?}");
     let inline = PackRef {
         id: "inline".to_owned(),
         body: PackBody::Inline(vec![

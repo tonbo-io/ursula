@@ -675,9 +675,20 @@ impl InMemoryGroupEngine {
                 next_offset,
                 context,
             )),
+            StreamResponse::PacksStaged { pack_ids } => {
+                let stream_id = require_response_stream_id(stream_id, ResponseKind::StagePacks)?;
+                self.advance_commit_index();
+                Ok(GroupWriteResponse::StagePacks(
+                    crate::request::StagePacksResponse {
+                        placement,
+                        pack_ids,
+                        group_commit_index: self.commit_index,
+                        incarnation: response_incarnation(&self.state_machine, Some(&stream_id)),
+                    },
+                ))
+            }
             other @ (StreamResponse::BucketCreated { .. }
             | StreamResponse::BucketAlreadyExists { .. }
-            | StreamResponse::PacksStaged { .. }
             | StreamResponse::PendingPacksExpired { .. }) => Err(GroupEngineError::Infra(
                 GroupInfraError::UnexpectedResponse {
                     expected,
@@ -1576,6 +1587,20 @@ impl GroupEngine for InMemoryGroupEngine {
         })
     }
 
+    fn stage_packs<'a>(
+        &'a mut self,
+        request: crate::request::StagePacksRequest,
+        placement: ShardPlacement,
+    ) -> crate::GroupStagePacksFuture<'a> {
+        Box::pin(async move {
+            self.ensure_stream_access(&request.stream_id, request.now_ms, false, placement)?;
+            let command = StreamCommand::from(request);
+            crate::request::StagePacksResponse::try_from(
+                self.apply_committed_write(command, placement)?,
+            )
+        })
+    }
+
     fn advance_retention<'a>(
         &'a mut self,
         request: AdvanceRetentionRequest,
@@ -1775,6 +1800,7 @@ impl GroupEngine for InMemoryGroupEngine {
                 snapshot_digest: snapshot.digest,
                 payload: snapshot.payload,
                 object: snapshot.object,
+                packs: snapshot.packs,
                 up_to_date: snapshot.offset == tail_offset,
                 incarnation,
             })

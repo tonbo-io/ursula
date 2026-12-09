@@ -35,6 +35,13 @@ pub(crate) fn max_snapshot_bytes(cold_store: bool) -> Option<u64> {
     cold_store.then_some(MAX_SNAPSHOT_BYTES)
 }
 
+/// `Ursula-Max-Packed-Snapshot-Bytes`: the most bytes a packed snapshot's
+/// index and packs hold, which a node with a cold store advertises
+/// (extensions Section 2.6).
+pub(crate) fn max_packed_snapshot_bytes(cold_store: bool) -> Option<u64> {
+    cold_store.then_some(ursula_headers::MAX_PACKED_SNAPSHOT_BYTES)
+}
+
 /// A `413` that names `limit`.
 pub(crate) fn size_refusal(limit: SizeLimit) -> Response {
     let mut headers = HeaderMap::new();

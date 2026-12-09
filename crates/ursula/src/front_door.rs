@@ -65,19 +65,23 @@ pub(crate) const SNAPSHOT_ROUTE: &str = "/{bucket}/{stream}/snapshot/{snapshot_o
 pub(crate) const STAGED_PARTS_ROUTE: &str = "/{bucket}/{stream}/snapshot/parts";
 /// The route that stages one part of a snapshot (`POST`, #581 section 3.1).
 pub(crate) const SNAPSHOT_PARTS_ROUTE: &str = "/{bucket}/{stream}/snapshot/{snapshot_offset}/parts";
+/// The route of a pack batch (`PUT`, extensions Section 2.6).
+pub(crate) const PACK_BATCH_ROUTE: &str = "/{bucket}/{stream}/snapshot/packs";
 
 /// Whether a request is a write that is routed before its body, told by
-/// the route that matched ([`STREAM_ROUTE`], [`SNAPSHOT_ROUTE`] and
-/// [`SNAPSHOT_PARTS_ROUTE`], which the router is built with), never by
-/// parsing the path again: a create, an append or close, a snapshot publish
-/// or parts commit, and a snapshot part. Its handler runs the pressure
-/// checks after routing.
+/// the route that matched ([`STREAM_ROUTE`], [`SNAPSHOT_ROUTE`],
+/// [`SNAPSHOT_PARTS_ROUTE`] and [`PACK_BATCH_ROUTE`], which the router is
+/// built with), never by parsing the path again: a create, an append or
+/// close, a snapshot publish, parts commit or packed commit, a snapshot
+/// part, and a pack batch. Its handler runs the pressure checks after
+/// routing.
 pub(crate) fn routed_before_body(method: &Method, route: Option<&MatchedPath>) -> bool {
     matches!(
         (method, route.map(MatchedPath::as_str)),
         (&Method::PUT | &Method::POST, Some(STREAM_ROUTE))
             | (&Method::PUT, Some(SNAPSHOT_ROUTE))
             | (&Method::POST, Some(SNAPSHOT_PARTS_ROUTE))
+            | (&Method::PUT, Some(PACK_BATCH_ROUTE))
     )
 }
 

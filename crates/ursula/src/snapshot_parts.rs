@@ -55,8 +55,12 @@ use futures_util::StreamExt;
 use futures_util::stream;
 use ursula_headers::ErrorCode;
 use ursula_headers::HeaderError;
+use ursula_headers::IndexManifest;
 use ursula_headers::MAX_MANIFEST_BYTES;
 use ursula_headers::MAX_SNAPSHOT_BYTES;
+use ursula_headers::PACK_TRAILER_FIXED_BYTES;
+use ursula_headers::PackTrailer;
+use ursula_headers::PackedCommit;
 use ursula_headers::PartId;
 use ursula_headers::PartStaged;
 use ursula_headers::PartsCommit;
@@ -71,6 +75,7 @@ use ursula_runtime::ColdStoreHandle;
 use ursula_runtime::ExternalPayloadRef;
 use ursula_runtime::HeadStreamRequest;
 use ursula_runtime::HeadStreamResponse;
+use ursula_runtime::PackedPublishRequest;
 use ursula_runtime::ProposedUpload;
 use ursula_runtime::SnapshotDigest;
 use ursula_runtime::UploadFence;
@@ -146,7 +151,7 @@ const COPIES_SHARE_DIVISOR: u64 = 2 * SNAPSHOT_ASSEMBLIES as u64;
 /// share does not bound it. What bounds the copies is their reservation: a
 /// copy starts only while one request's worth of the budget stays free
 /// beside it ([`BodyBudget::reserve_leaving`]).
-fn copy_plan(capacity: u64) -> (usize, u64) {
+pub(crate) fn copy_plan(capacity: u64) -> (usize, u64) {
     let share = capacity.checked_div(COPIES_SHARE_DIVISOR).unwrap_or(0);
     let pieces = share
         .checked_div(COLD_SNAPSHOT_READ_PIECE_BYTES)
@@ -204,6 +209,12 @@ impl SnapshotCommits {
         })
     }
 
+    /// A copy slot, or `None` when the node copies as many commits as it
+    /// may.
+    pub(crate) fn try_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.slots.clone().try_acquire_owned().ok()
+    }
+
     /// How many commits have ended, for a test to wait on.
     #[cfg(test)]
     pub(crate) fn ended(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -256,6 +267,11 @@ pub(crate) enum PartsRefusal {
     /// The assembled snapshot is above the snapshot limit (`413` naming it).
     #[error("the assembled snapshot is above the snapshot limit")]
     SnapshotTooLarge,
+    /// A packed commit's index ends in no trailer that parses, or its
+    /// trailer lists another number of packs than `Stream-Snapshot-Packs`
+    /// (`400`).
+    #[error("the index's pack trailer: {0}")]
+    InvalidTrailer(String),
     /// A part's body is above the request limit (`413` naming it).
     #[error("a part's body is above the request limit")]
     PartTooLarge,
@@ -301,6 +317,7 @@ impl IntoResponse for PartsRefusal {
             Self::DigestMismatch { .. } => {
                 (StatusCode::BAD_REQUEST, ErrorCode::SnapshotDigestMismatch)
             }
+            Self::InvalidTrailer(_) => (StatusCode::BAD_REQUEST, ErrorCode::InvalidSnapshot),
             Self::Body(_) => (StatusCode::BAD_REQUEST, ErrorCode::BodyUnreadable),
             Self::Busy => return retry_after_json(ErrorCode::SnapshotCommitsBusy),
             Self::InProgress => return retry_after_json(ErrorCode::SnapshotCommitInProgress),
@@ -368,18 +385,59 @@ pub(crate) fn final_for_key(status: StatusCode) -> bool {
     )
 }
 
+/// A publish whose body lists staged parts: a parts commit, whose parts
+/// are the snapshot, or a packed commit (extensions Section 2.6), whose
+/// parts are the index of a packed snapshot.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Commit {
+    Parts(PartsCommit),
+    Packed(PackedCommit),
+}
+
+/// The `index <k>` line of the longest packed commit body.
+const INDEX_LINE_MAX_BYTES: usize = "index 4096\n".len();
+
+impl Commit {
+    pub(crate) fn digest(&self) -> DigestValue {
+        match self {
+            Self::Parts(commit) => commit.digest,
+            Self::Packed(commit) => commit.digest,
+        }
+    }
+
+    /// The longest body a valid commit of this kind has.
+    pub(crate) fn max_body_bytes(&self) -> usize {
+        match self {
+            Self::Parts(_) => MAX_MANIFEST_BYTES,
+            Self::Packed(_) => MAX_MANIFEST_BYTES.saturating_add(INDEX_LINE_MAX_BYTES),
+        }
+    }
+
+    fn manifest(&self, body: &[u8]) -> Result<PartsManifest, HeaderError> {
+        match self {
+            Self::Parts(commit) => PartsManifest::parse(commit.parts, body),
+            Self::Packed(_) => IndexManifest::parse(body).map(|index| index.parts().clone()),
+        }
+    }
+}
+
 /// The commit a publish carries: `None` for a publish whose body is the
 /// snapshot itself. A commit on a node without a cold store is refused
 /// with `501`, like a part.
 pub(crate) fn parts_commit(
     state: &HttpState,
     headers: &HeaderMap,
-) -> Result<Option<PartsCommit>, PartsRefusal> {
-    let commit = PartsCommit::parse(
+) -> Result<Option<Commit>, PartsRefusal> {
+    let fields = || {
         headers
             .iter()
-            .map(|(name, value)| (name.as_str(), value.as_bytes())),
-    )?;
+            .map(|(name, value)| (name.as_str(), value.as_bytes()))
+    };
+    // A packed commit refuses `Stream-Snapshot-Parts` beside it.
+    let commit = match PackedCommit::parse(fields())? {
+        Some(packed) => Some(Commit::Packed(packed)),
+        None => PartsCommit::parse(fields())?.map(Commit::Parts),
+    };
     if commit.is_some() && !state.runtime.has_cold_store() {
         return Err(PartsRefusal::NoColdStore);
     }
@@ -405,7 +463,7 @@ pub(crate) enum KeyCheck {
 /// never a redirect (extensions Section 5.7).
 pub(crate) async fn key_check(
     target: &PublishTarget,
-    commit: &PartsCommit,
+    commit: &Commit,
     body: BodyState,
 ) -> KeyCheck {
     let state = &target.state;
@@ -430,7 +488,7 @@ pub(crate) async fn key_check(
     {
         return KeyCheck::Answered(refused);
     }
-    let digest = commit.digest.to_string();
+    let digest = commit.digest().to_string();
     let Some((latest_offset, latest_digest)) =
         head.snapshot_offset.zip(head.snapshot_digest.clone())
     else {
@@ -512,7 +570,7 @@ fn open_unless_out_of_range(target: &PublishTarget, head: &HeadStreamResponse) -
 /// leadership this node led in after the key check (F14j).
 pub(crate) async fn commit(
     mut target: PublishTarget,
-    commit: PartsCommit,
+    commit: Commit,
     incarnation: u64,
     budget: Option<BodyBudget>,
     manifest_permit: Option<AdmissionPermit>,
@@ -521,7 +579,7 @@ pub(crate) async fn commit(
 ) -> Response {
     let sent_token = target.if_incarnation.is_some();
     target.if_incarnation = Some(incarnation);
-    let manifest = match axum::body::to_bytes(body, MAX_MANIFEST_BYTES).await {
+    let manifest = match axum::body::to_bytes(body, commit.max_body_bytes()).await {
         Ok(manifest) => manifest,
         Err(err) => {
             let over_limit = std::error::Error::source(&err)
@@ -536,7 +594,7 @@ pub(crate) async fn commit(
     };
     // The manifest is read: its share of the budget goes back.
     drop(manifest_permit);
-    let manifest = match PartsManifest::parse(commit.parts, &manifest) {
+    let manifest = match commit.manifest(&manifest) {
         Ok(manifest) => manifest,
         Err(err) => return PartsRefusal::from(err).into_response(),
     };
@@ -555,7 +613,7 @@ pub(crate) async fn commit(
             .fetch_add(1, Ordering::Relaxed);
         return PartsRefusal::InProgress.into_response();
     };
-    let Ok(slot) = commits.slots.clone().try_acquire_owned() else {
+    let Some(slot) = commits.try_slot() else {
         target
             .state
             .http_metrics
@@ -627,7 +685,7 @@ pub(crate) async fn commit(
 async fn run_commit(
     cold_store: &ColdStoreHandle,
     target: &PublishTarget,
-    commit: &PartsCommit,
+    commit: &Commit,
     manifest: &PartsManifest,
     budget: Option<&BodyBudget>,
     sent_token: bool,
@@ -643,7 +701,7 @@ async fn run_commit(
             .0,
         incarnation: target.if_incarnation.unwrap_or(0),
     };
-    let parts = match resolve(cold_store, owner, manifest, MAX_SNAPSHOT_BYTES).await {
+    let parts = match resolve(cold_store, owner, manifest.parts(), MAX_SNAPSHOT_BYTES).await {
         Ok(parts) => parts,
         // A part is gone: a commit of the same key may have published the
         // snapshot and deleted its parts after this one's key check.
@@ -669,7 +727,7 @@ async fn run_commit(
             return (PartsRefusal::Busy.into_response(), None);
         }
     };
-    let assembled = assemble(cold_store, target, &parts, commit, pieces, fence).await;
+    let assembled = assemble(cold_store, target, &parts, commit.digest(), pieces, fence).await;
     drop(charged);
     let assembled = match assembled {
         Ok(assembled) => assembled,
@@ -683,7 +741,25 @@ async fn run_commit(
         }
         Err(refusal) => return (refusal.into_response(), None),
     };
-    let response = target.publish(SnapshotUpload::Cold(assembled)).await;
+    let packed = match commit {
+        Commit::Parts(_) => None,
+        Commit::Packed(packed) => match read_trailer(cold_store, &assembled.object, packed).await {
+            Ok(pack_ids) => Some(PackedPublishRequest {
+                base: packed.base.map(|base| base.get()),
+                pack_ids,
+                digest: assembled.digest.clone(),
+            }),
+            // The copy consumed the parts, as a digest mismatch's does.
+            Err(refusal) => {
+                delete_object(cold_store, &assembled.object.s3_path).await;
+                let spent = matches!(refusal, PartsRefusal::InvalidTrailer(_)).then_some(parts);
+                return (refusal.into_response(), spent);
+            }
+        },
+    };
+    let response = target
+        .publish(SnapshotUpload::Cold(assembled), packed)
+        .await;
     let response = match parts.first() {
         Some(part) => untokened(response, sent_token, &part.id),
         None => response,
@@ -698,7 +774,7 @@ async fn run_commit(
 /// otherwise.
 async fn recheck_key(
     target: &PublishTarget,
-    commit: &PartsCommit,
+    commit: &Commit,
     sent_token: bool,
     part: PartId,
 ) -> Response {
@@ -722,10 +798,10 @@ fn untokened(response: Response, sent_token: bool, part: &PartId) -> Response {
 
 /// The incarnation of a stream that parts are staged for.
 #[derive(Clone, Copy)]
-struct PartOwner<'a> {
-    stream_id: &'a BucketStreamId,
-    raft_group_id: u32,
-    incarnation: u64,
+pub(crate) struct PartOwner<'a> {
+    pub(crate) stream_id: &'a BucketStreamId,
+    pub(crate) raft_group_id: u32,
+    pub(crate) incarnation: u64,
 }
 
 impl PartOwner<'_> {
@@ -735,23 +811,22 @@ impl PartOwner<'_> {
 }
 
 /// One part a manifest names: its id, object and size.
-struct ResolvedPart {
-    id: PartId,
-    path: String,
-    size: u64,
+pub(crate) struct ResolvedPart {
+    pub(crate) id: PartId,
+    pub(crate) path: String,
+    pub(crate) size: u64,
 }
 
 /// Resolves every id of `manifest` for `owner` alone, so that a manifest
 /// cannot name another stream's part, and checks their sizes, a few at a
 /// time, against `limit` before anything is copied.
-async fn resolve(
+pub(crate) async fn resolve(
     cold_store: &ColdStoreHandle,
     owner: PartOwner<'_>,
-    manifest: &PartsManifest,
+    parts: &[PartId],
     limit: u64,
 ) -> Result<Vec<ResolvedPart>, PartsRefusal> {
-    if let Some(part) = manifest
-        .parts()
+    if let Some(part) = parts
         .iter()
         .find(|part| !is_snapshot_part_id(part.as_str()))
     {
@@ -759,8 +834,7 @@ async fn resolve(
     }
     // Owned inputs and futures: a stream of futures that borrow does not
     // prove `Send` for the handler.
-    let lookups = manifest
-        .parts()
+    let lookups = parts
         .iter()
         .map(|part| (part.clone(), owner.path(part.as_str())))
         .collect::<Vec<_>>();
@@ -801,12 +875,48 @@ async fn assemble(
     cold_store: &ColdStoreHandle,
     target: &PublishTarget,
     parts: &[ResolvedPart],
-    commit: &PartsCommit,
+    expected: DigestValue,
     pieces_in_flight: usize,
     fence: UploadFence,
 ) -> Result<ColdSnapshotBody, PartsRefusal> {
     let path = new_external_payload_path(&target.stream_id);
     let mut digest = SnapshotDigest::new(&target.content_type);
+    let (size, object_size) = copy_parts(
+        cold_store,
+        &path,
+        parts,
+        pieces_in_flight,
+        Some(&mut digest),
+    )
+    .await?;
+    let assembled = DigestValue::parse(names::STREAM_SNAPSHOT_DIGEST, &digest.finalize())
+        .map_err(PartsRefusal::Invariant)?;
+    if assembled != expected {
+        delete_object(cold_store, &path).await;
+        return Err(PartsRefusal::DigestMismatch { assembled });
+    }
+    Ok(ColdSnapshotBody {
+        object: ExternalPayloadRef {
+            s3_path: path,
+            payload_len: size,
+            object_size,
+        },
+        digest: assembled.to_string(),
+        upload: ProposedUpload::new(fence),
+    })
+}
+
+/// Copies `parts` in order into the new object `path`, feeding `digest`
+/// when given, and returns the bytes written and the object's size. Up to
+/// `pieces_in_flight` pieces are read ahead of the one written, which stay
+/// in order. A part that is gone answers [`PartsRefusal::UnknownPart`].
+pub(crate) async fn copy_parts(
+    cold_store: &ColdStoreHandle,
+    path: &str,
+    parts: &[ResolvedPart],
+    pieces_in_flight: usize,
+    digest: Option<&mut SnapshotDigest>,
+) -> Result<(u64, u64), PartsRefusal> {
     let piece_bytes = usize::try_from(COLD_SNAPSHOT_READ_PIECE_BYTES).unwrap_or(usize::MAX);
     let pieces = parts
         .iter()
@@ -835,40 +945,77 @@ async fn assemble(
             }
         })
         .buffered(pieces_in_flight);
-    let (size, object_size) = match stream_into_object(
-        cold_store,
-        &path,
-        Bytes::new(),
-        reads,
-        Some(&mut digest),
-        u64::MAX,
-    )
-    .await
-    {
-        Ok(written) => written,
-        Err(StreamIntoObjectError::Body(refusal)) => return Err(refusal),
-        Err(StreamIntoObjectError::ColdStore(err)) => return Err(PartsRefusal::ColdStore(err)),
+    match stream_into_object(cold_store, path, Bytes::new(), reads, digest, u64::MAX).await {
+        Ok(written) => Ok(written),
+        Err(StreamIntoObjectError::Body(refusal)) => Err(refusal),
+        Err(StreamIntoObjectError::ColdStore(err)) => Err(PartsRefusal::ColdStore(err)),
         // `resolve` checked the sizes against the snapshot limit.
-        Err(StreamIntoObjectError::TooLarge) => return Err(PartsRefusal::SnapshotTooLarge),
-    };
-    let assembled = DigestValue::parse(names::STREAM_SNAPSHOT_DIGEST, &digest.finalize())
-        .map_err(PartsRefusal::Invariant)?;
-    if assembled != commit.digest {
-        delete_object(cold_store, &path).await;
-        return Err(PartsRefusal::DigestMismatch { assembled });
+        Err(StreamIntoObjectError::TooLarge) => Err(PartsRefusal::SnapshotTooLarge),
     }
-    Ok(ColdSnapshotBody {
-        object: ExternalPayloadRef {
-            s3_path: path,
-            payload_len: size,
-            object_size,
-        },
-        digest: assembled.to_string(),
-        upload: ProposedUpload::new(fence),
-    })
 }
 
-async fn delete_object(cold_store: &ColdStoreHandle, path: &str) {
+/// The packs the trailer of the index in `object` lists: its last
+/// [`PACK_TRAILER_FIXED_BYTES`], then the entries before them, and nothing
+/// else of the index. Their number must be the commit's
+/// `Stream-Snapshot-Packs`.
+async fn read_trailer(
+    cold_store: &ColdStoreHandle,
+    object: &ExternalPayloadRef,
+    commit: &PackedCommit,
+) -> Result<Vec<String>, PartsRefusal> {
+    let invalid = |err: HeaderError| PartsRefusal::InvalidTrailer(err.to_string());
+    let index_len = object.payload_len;
+    let fixed = PACK_TRAILER_FIXED_BYTES as u64;
+    let Some(end_start) = index_len.checked_sub(fixed) else {
+        return Err(PartsRefusal::InvalidTrailer(
+            "the index is shorter than a trailer".to_owned(),
+        ));
+    };
+    let end = read_range(cold_store, object, end_start, fixed).await?;
+    let end = <[u8; PACK_TRAILER_FIXED_BYTES]>::try_from(end.as_ref())
+        .map_err(|_short| PartsRefusal::InvalidTrailer("short read".to_owned()))?;
+    let located = PackTrailer::locate(&end, index_len).map_err(invalid)?;
+    if located.count != commit.packs {
+        return Err(PartsRefusal::InvalidTrailer(format!(
+            "the trailer lists {} packs and Stream-Snapshot-Packs {}",
+            located.count, commit.packs
+        )));
+    }
+    let entries_len = u64::from(located.entries_len);
+    let entries = read_range(
+        cold_store,
+        object,
+        end_start.saturating_sub(entries_len),
+        entries_len,
+    )
+    .await?;
+    let trailer = PackTrailer::parse(located, &entries).map_err(invalid)?;
+    Ok(trailer
+        .packs()
+        .iter()
+        .map(|pack| pack.as_str().to_owned())
+        .collect())
+}
+
+/// `len` bytes of `object` from `start`, which lie inside it.
+async fn read_range(
+    cold_store: &ColdStoreHandle,
+    object: &ExternalPayloadRef,
+    start: u64,
+    len: u64,
+) -> Result<Bytes, PartsRefusal> {
+    read_piece(
+        cold_store,
+        &object.s3_path,
+        object.payload_len,
+        start,
+        piece_len(len),
+    )
+    .await
+    .map_err(PartsRefusal::ColdStore)
+}
+
+pub(crate) async fn delete_object(cold_store: &ColdStoreHandle, path: &str) {
     if let Err(err) = cold_store.delete_chunk(path).await {
         tracing::warn!(
             path = %path,
@@ -1187,11 +1334,11 @@ mod tests {
             ids.push(PartId::new(id).unwrap());
         }
         let manifest = PartsManifest::new(ids).unwrap();
-        let resolved = resolve(&cold_store, owner, &manifest, 30)
+        let resolved = resolve(&cold_store, owner, manifest.parts(), 30)
             .await
             .expect("30 bytes fit");
         assert_eq!(resolved.iter().map(|part| part.size).sum::<u64>(), 30);
-        let refused = resolve(&cold_store, owner, &manifest, 29).await;
+        let refused = resolve(&cold_store, owner, manifest.parts(), 29).await;
         assert!(matches!(refused, Err(PartsRefusal::SnapshotTooLarge)));
         let response = PartsRefusal::SnapshotTooLarge.into_response();
         assert_eq!(
@@ -1214,7 +1361,7 @@ mod tests {
             ..owner
         };
         assert!(matches!(
-            resolve(&cold_store, other, &manifest, 30).await,
+            resolve(&cold_store, other, manifest.parts(), 30).await,
             Err(PartsRefusal::UnknownPart { .. })
         ));
     }

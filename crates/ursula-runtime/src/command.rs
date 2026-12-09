@@ -14,6 +14,7 @@ use crate::request::DeleteStreamRequest;
 use crate::request::FlushColdRequest;
 use crate::request::PublishSnapshotRequest;
 use crate::request::PurgeBucketRequest;
+use crate::request::StagePacksRequest;
 
 /// A group's state as its snapshot holds it. The snapshot codec writes it
 /// as protobuf frames, so it has no serde form, and a backup exports only
@@ -118,6 +119,21 @@ impl From<AppendExternalRequest> for StreamCommand {
 
 impl From<PublishSnapshotRequest> for StreamCommand {
     fn from(request: PublishSnapshotRequest) -> Self {
+        if let Some(packed) = request.packed {
+            let command = Self::PublishSnapshotPacked {
+                stream_id: request.stream_id,
+                snapshot_offset: request.snapshot_offset,
+                content_type: request.content_type,
+                index: request.payload,
+                index_object: request.cold_body.map(|body| body.object),
+                digest: packed.digest,
+                base: packed.base,
+                pack_ids: packed.pack_ids,
+                now_ms: request.now_ms,
+                expected_incarnation: request.expected_incarnation,
+            };
+            return if_incarnation(command, request.if_incarnation);
+        }
         let command = match request.cold_body {
             Some(body) => Self::PublishSnapshotExternal {
                 stream_id: request.stream_id,
@@ -136,6 +152,19 @@ impl From<PublishSnapshotRequest> for StreamCommand {
                 now_ms: request.now_ms,
                 expected_incarnation: request.expected_incarnation,
             },
+        };
+        if_incarnation(command, request.if_incarnation)
+    }
+}
+
+impl From<StagePacksRequest> for StreamCommand {
+    fn from(request: StagePacksRequest) -> Self {
+        let command = Self::StagePacks {
+            stream_id: request.stream_id,
+            batch: request.batch,
+            packs: request.packs,
+            oldest_part_ms: request.oldest_part_ms,
+            now_ms: request.now_ms,
         };
         if_incarnation(command, request.if_incarnation)
     }

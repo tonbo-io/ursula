@@ -267,6 +267,7 @@ async fn f2_driver_deletes_the_replacement_of_a_rejected_compaction() {
                     now_ms: 0,
                     expected_incarnation: None,
                     if_incarnation: None,
+                    packed: None,
                 })
                 .await
                 .expect("publish checkpoint");

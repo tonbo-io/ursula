@@ -496,6 +496,14 @@ pub fn group_write_responses() -> Vec<GroupWriteResponse> {
             retired: 5,
             group_commit_index: 57,
         }),
+        GroupWriteResponse::StagePacks(_) => {
+            GroupWriteResponse::StagePacks(crate::request::StagePacksResponse {
+                placement: placement(),
+                pack_ids: vec!["pack-a".to_owned(), "pack-b".to_owned()],
+                group_commit_index: 58,
+                incarnation: INCARNATION,
+            })
+        },
     });
     responses.extend(
         every!(ProducerDelivery {
@@ -1223,6 +1231,7 @@ pub fn vary_response(response: GroupWriteResponse, mask: u64) -> GroupWriteRespo
             retired,
             group_commit_index,
         }),
+        GroupWriteResponse::StagePacks(response) => GroupWriteResponse::StagePacks(response),
     }
 }
 

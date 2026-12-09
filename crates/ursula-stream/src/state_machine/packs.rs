@@ -144,17 +144,6 @@ impl StreamStateMachine {
         if !is_batch_key(&batch) {
             return invalid("a pack batch key is 32 lowercase hexadecimal characters");
         }
-        if packs.is_empty() || packs.len() > MAX_SNAPSHOT_PACKS {
-            return invalid(format!(
-                "a pack batch creates 1 to {MAX_SNAPSHOT_PACKS} packs"
-            ));
-        }
-        let mut ids = BTreeSet::new();
-        for pack in &packs {
-            if !is_pack_id(&pack.id) || !ids.insert(pack.id.as_str()) {
-                return invalid(format!("pack id '{}' is malformed or repeated", pack.id));
-            }
-        }
         let slot = self
             .stream_slot(&stream_id)
             .expect("stream existence checked before staging packs");
@@ -209,6 +198,20 @@ impl StreamStateMachine {
                 );
             }
         }
+        // A repeat whose parts are gone proposes no packs, with the times its
+        // part ids carry: it learns the receipt, the consumed key or the
+        // floor above, and nothing else.
+        if packs.is_empty() || packs.len() > MAX_SNAPSHOT_PACKS {
+            return invalid(format!(
+                "a pack batch creates 1 to {MAX_SNAPSHOT_PACKS} packs"
+            ));
+        }
+        let mut ids = BTreeSet::new();
+        for pack in &packs {
+            if !is_pack_id(&pack.id) || !ids.insert(pack.id.as_str()) {
+                return invalid(format!("pack id '{}' is malformed or repeated", pack.id));
+            }
+        }
 
         let visible = slot.visible_snapshot.as_ref();
         if packs.iter().any(|pack| {
@@ -235,9 +238,10 @@ impl StreamStateMachine {
         if state.pending_bytes().saturating_add(added_bytes) > MAX_PENDING_PACK_BYTES
             || state.pending_inline_bytes().saturating_add(added_inline) > MAX_INLINE_PACKED_BYTES
         {
-            return StreamResponse::error(
+            return StreamResponse::error_with_context(
                 StreamErrorCode::PendingPacksLimit,
                 format!("stream '{stream_id}' pending pack bytes would exceed their bound"),
+                vec![StreamErrorContext::PendingPackBytes],
             );
         }
 

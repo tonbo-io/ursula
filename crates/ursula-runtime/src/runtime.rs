@@ -104,6 +104,8 @@ use crate::request::ReadStreamRequest;
 use crate::request::ReadStreamResponse;
 use crate::request::RouteWriteRequest;
 use crate::request::RoutedWrite;
+use crate::request::StagePacksRequest;
+use crate::request::StagePacksResponse;
 use crate::request::TidyStreamsPass;
 use crate::request::TidyStreamsRequest;
 use crate::request::TidyStreamsResponse;

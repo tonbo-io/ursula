@@ -721,6 +721,7 @@ async fn retention_gc_never_touches_the_boundary_page() {
                 now_ms: 0,
                 expected_incarnation: None,
                 if_incarnation: None,
+                packed: None,
             },
             placement,
         )

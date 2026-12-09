@@ -347,6 +347,7 @@ async fn retain_past_last_pack_reference() -> (Arc<ColdStore>, String) {
             now_ms: crate::runtime::unix_time_ms(),
             expected_incarnation: None,
             if_incarnation: None,
+            packed: None,
         })
         .await
         .expect("publish checkpoint");
@@ -425,6 +426,7 @@ async fn retention_reclaims_external_payloads_still_held_in_state() {
             now_ms: 0,
             expected_incarnation: None,
             if_incarnation: None,
+            packed: None,
         })
         .await
         .expect("publish checkpoint");
@@ -695,6 +697,7 @@ async fn g1_snapshot_body_and_delete_producers_queue_only_accepted_paths() {
                 now_ms: 0,
                 expected_incarnation: None,
                 if_incarnation: None,
+                packed: None,
             })
             .await
             .expect("publish snapshot body");

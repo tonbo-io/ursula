@@ -1393,6 +1393,7 @@ async fn lagging_follower_forwards_a_gone_offset_of_a_recreated_stream() {
                 now_ms: 0,
                 expected_incarnation: None,
                 if_incarnation: None,
+                packed: None,
             },
         )),
         RaftCommand::Stream(StreamCommand::from(
@@ -1510,6 +1511,7 @@ async fn a_leader_linearizes_what_may_hold_only_for_a_lagging_state() {
                 now_ms: 0,
                 expected_incarnation: None,
                 if_incarnation: None,
+                packed: None,
             },
         )),
         RaftCommand::Stream(StreamCommand::from(

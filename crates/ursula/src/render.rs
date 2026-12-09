@@ -452,7 +452,7 @@ pub(crate) fn insert_incarnation(headers: &mut HeaderMap, incarnation: u64) {
 /// and a snapshot digest is BLAKE3 hex.
 pub(crate) fn stream_head(
     response: &HeadStreamResponse,
-    max_snapshot_bytes: Option<u64>,
+    cold_store: bool,
 ) -> Result<StreamHead, HeaderError> {
     let snapshot = match (response.snapshot_offset, &response.snapshot_digest) {
         (Some(offset), Some(digest)) => Some(snapshot_ref(offset, digest)?),
@@ -475,7 +475,8 @@ pub(crate) fn stream_head(
     )?
     .with_closed(response.closed)
     .with_snapshot(snapshot)?
-    .with_max_snapshot_bytes(max_snapshot_bytes);
+    .with_max_snapshot_bytes(limits::max_snapshot_bytes(cold_store))
+    .with_max_packed_snapshot_bytes(limits::max_packed_snapshot_bytes(cold_store));
     // W5: what the stream's current history began from. Two histories give
     // one stream the same token with probability 2^-52; HEAD then reports
     // no predecessor rather than a previous token equal to the current one.
@@ -677,7 +678,8 @@ pub(crate) fn producer_refusal_answer(
         | StreamErrorContext::StreamIncarnation { .. }
         | StreamErrorContext::LatestSnapshot { .. }
         | StreamErrorContext::LastStreamSeq { .. }
-        | StreamErrorContext::RetryAfterMs { .. } => None,
+        | StreamErrorContext::RetryAfterMs { .. }
+        | StreamErrorContext::PendingPackBytes => None,
     })
 }
 
@@ -1301,6 +1303,14 @@ pub(crate) fn snapshot_head(
     }
     if let Ok(value) = HeaderValue::from_str(&snapshot_etag(&response.snapshot_digest)) {
         headers.insert(ETAG, value);
+    }
+    // A packed snapshot's body is its index (extensions Section 2.6).
+    if !response.packs.is_empty() {
+        insert_header_str(
+            &mut headers,
+            names::STREAM_SNAPSHOT_PACKS,
+            &response.packs.len().to_string(),
+        );
     }
     insert_static(&mut headers, names::ACCEPT_RANGES, ACCEPT_RANGES_BYTES);
     if let Some(range) = range {

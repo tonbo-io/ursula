@@ -1532,10 +1532,10 @@ async fn a_parts_commit_never_redirects_after_its_body() {
     let path = "/wout/commit-key";
     node.create(path, OCTET, b"abc").await;
     let part = node.stage(path, b"part").await;
-    let commit = PartsCommit::for_manifest(
+    let commit = crate::snapshot_parts::Commit::Parts(PartsCommit::for_manifest(
         &PartsManifest::new(vec![part]).expect("a manifest"),
         digest_of(b"part"),
-    );
+    ));
     let target = PublishTarget {
         state: node.state.clone(),
         request_target: format!("{path}/snapshot/3"),

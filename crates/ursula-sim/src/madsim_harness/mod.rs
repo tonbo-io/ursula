@@ -1571,6 +1571,7 @@ pub(super) async fn verify_runtime_raft_snapshot_publish(
             now_ms: 0,
             expected_incarnation: None,
             if_incarnation: None,
+            packed: None,
         })
         .await
         .expect("publish runtime raft snapshot");
