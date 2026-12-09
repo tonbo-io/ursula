@@ -142,6 +142,8 @@ pub enum HeaderError {
     InvalidPackTrailer,
     /// Entry `entry` (from 0) of a pack trailer repeats an earlier pack.
     DuplicatePack { entry: usize },
+    /// A pack batch names more than 4096 parts in all.
+    PackBatchParts { parts: usize },
 }
 
 impl fmt::Display for HeaderError {
@@ -342,6 +344,11 @@ impl fmt::Display for HeaderError {
             Self::DuplicatePack { entry } => {
                 write!(f, "entry {entry} of the pack trailer repeats a pack")
             }
+            Self::PackBatchParts { parts } => write!(
+                f,
+                "a pack batch names at most {} parts in all, not {parts}",
+                crate::snapshot::MAX_SNAPSHOT_PARTS
+            ),
             Self::ManifestPartCount { declared } => write!(
                 f,
                 "a parts manifest must list exactly {declared} parts, as {} says",

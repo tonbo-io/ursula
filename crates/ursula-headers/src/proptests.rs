@@ -332,7 +332,7 @@ fn routing_answer() -> impl Strategy<Value = RoutingAnswer> {
 
 // Fuzz strategies.
 
-const NAMES: [&str; 35] = [
+const NAMES: [&str; 42] = [
     names::PRODUCER_ID,
     names::PRODUCER_EPOCH,
     names::PRODUCER_SEQ,

@@ -23,6 +23,7 @@ use std::fmt;
 use crate::error::HeaderError;
 use crate::fields;
 use crate::names;
+use crate::snapshot::MAX_SNAPSHOT_PARTS;
 use crate::snapshot::PartCount;
 use crate::snapshot::PartId;
 use crate::snapshot::PartsManifest;
@@ -51,6 +52,9 @@ const ENTRY_MAX_BYTES: u64 = 1 + PACK_ID_MAX_BYTES as u64;
 /// byte and [`PACK_ID_MAX_BYTES`], and the fixed end.
 pub const MAX_PACK_TRAILER_BYTES: usize =
     (MAX_SNAPSHOT_PACKS as usize) * (1 + PACK_ID_MAX_BYTES) + PACK_TRAILER_FIXED_BYTES;
+
+/// The most parts one batch body names, all its packs together.
+const MAX_BATCH_PARTS: usize = MAX_SNAPSHOT_PARTS as usize;
 
 /// The `Stream-Snapshot-Pack-Batch-State` of a key that is consumed.
 pub const PACK_BATCH_CONSUMED: &str = "consumed";
@@ -81,6 +85,31 @@ impl PackId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The id with every byte other than an unreserved character (RFC 3986:
+    /// letters, digits, `-`, `.`, `_` and `~`) percent-encoded, so it is one
+    /// path segment and holds no `"`: what a pack's URL and `ETag` carry.
+    pub fn encoded(&self) -> String {
+        let mut encoded = String::with_capacity(self.0.len());
+        for byte in self.0.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                encoded.push(char::from(byte));
+            } else {
+                encoded.push('%');
+                encoded.push(hex_digit(byte >> 4));
+                encoded.push(hex_digit(byte & 0x0f));
+            }
+        }
+        encoded
+    }
+}
+
+/// The uppercase hex digit of a nibble, as RFC 3986 recommends for
+/// percent-encoding.
+fn hex_digit(nibble: u8) -> char {
+    char::from_digit(u32::from(nibble), 16)
+        .unwrap_or('0')
+        .to_ascii_uppercase()
 }
 
 impl fmt::Display for PackId {
@@ -151,13 +180,19 @@ impl fmt::Display for PackBatchKey {
 pub struct PackBatchManifest(Vec<Vec<PartId>>);
 
 impl PackBatchManifest {
-    /// At least one pack of 1 to 4096 parts, no part named twice.
+    /// At least one pack of 1 to 4096 parts, at most 4096 parts in all
+    /// ([`MAX_SNAPSHOT_PARTS`]), no part named twice.
     pub fn new(packs: Vec<Vec<PartId>>) -> Result<Self, HeaderError> {
         if packs.is_empty() {
             return Err(HeaderError::InvalidPackBatchLine { line: 1 });
         }
+        let mut parts = 0_usize;
         for pack in &packs {
             PartCount::try_from(pack.len())?;
+            parts = parts.saturating_add(pack.len());
+        }
+        if parts > MAX_BATCH_PARTS {
+            return Err(HeaderError::PackBatchParts { parts });
         }
         Self::check_distinct(&packs)?;
         Ok(Self(packs))
@@ -193,11 +228,16 @@ impl PackBatchManifest {
         };
         let mut packs: Vec<Vec<PartId>> = Vec::new();
         let mut owed = 0_usize;
+        let mut parts = 0_usize;
         for (index, line) in lines.split(|byte| *byte == b'\n').enumerate() {
             let number = index.saturating_add(1);
             if owed == 0 {
                 owed = count_line(line, b"pack ")
                     .ok_or(HeaderError::InvalidPackBatchLine { line: number })?;
+                parts = parts.saturating_add(owed);
+                if parts > MAX_BATCH_PARTS {
+                    return Err(HeaderError::PackBatchParts { parts });
+                }
                 packs.push(Vec::with_capacity(owed.min(64)));
                 continue;
             }
@@ -589,22 +629,23 @@ impl ImmutablePack {
         })
     }
 
-    /// The path after `{stream_url}`, starting with `/`.
+    /// The path after `{stream_url}`, starting with `/`, with the id
+    /// percent-encoded ([`PackId::encoded`]).
     pub fn path(&self) -> String {
         format!(
             "/{}/{}/{PACK_SEGMENT}/{}",
             crate::immutable::INCARNATION_SEGMENT,
             self.incarnation,
-            self.pack
+            self.pack.encoded()
         )
     }
 }
 
-/// A pack answer's `ETag`: a strong tag of the pack alone, its id in quotes,
-/// the same on `200`, `206` and both pack resources. An id is never reused
-/// within an incarnation, and the token is in both paths.
+/// A pack answer's `ETag`: a strong tag of the pack alone, its token and its
+/// encoded id ([`PackId::encoded`]) in quotes, the same on `200`, `206` and
+/// both pack resources. An id is never reused within an incarnation.
 pub fn pack_etag(incarnation: Incarnation, pack: &PackId) -> String {
-    format!("\"{incarnation}-{pack}\"")
+    format!("\"{incarnation}-{}\"", pack.encoded())
 }
 
 #[cfg(test)]
@@ -701,9 +742,32 @@ mod tests {
             (b"pack 1\na b\n", HeaderError::InvalidPackBatchLine {
                 line: 2,
             }),
+            (b"pack 4096\n", HeaderError::InvalidPackBatchLine {
+                line: 2,
+            }),
         ] {
             assert_eq!(PackBatchManifest::parse(body), Err(err), "{body:?}");
         }
+    }
+
+    #[test]
+    fn a_batch_names_at_most_4096_parts_in_all() {
+        let mut body = String::from("pack 4096\n");
+        for index in 0..4096 {
+            body.push_str(&format!("p{index}\n"));
+        }
+        assert!(PackBatchManifest::parse(body.as_bytes()).is_ok());
+        body.push_str("pack 1\nlast\n");
+        assert_eq!(
+            PackBatchManifest::parse(body.as_bytes()),
+            Err(HeaderError::PackBatchParts { parts: 4097 })
+        );
+        let mut packs = vec![vec![part("a")], vec![part("b")]];
+        packs.push((0..4095).map(|index| part(&format!("q{index}"))).collect());
+        assert_eq!(
+            PackBatchManifest::new(packs),
+            Err(HeaderError::PackBatchParts { parts: 4097 })
+        );
     }
 
     #[test]
@@ -923,6 +987,15 @@ mod tests {
         let resource = ImmutablePack::parse("4503599627370497", "p1").unwrap();
         assert_eq!(resource.path(), "/incarnation/4503599627370497/pack/p1");
         assert!(ImmutablePack::parse("4503599627370497", "a/b").is_err());
+        let reserved = ImmutablePack::parse("4503599627370497", "a?b\"%").unwrap();
+        assert_eq!(
+            reserved.path(),
+            "/incarnation/4503599627370497/pack/a%3Fb%22%25"
+        );
+        assert_eq!(
+            super::pack_etag(reserved.incarnation, &reserved.pack),
+            "\"4503599627370497-a%3Fb%22%25\""
+        );
         assert!(ImmutablePack::parse("04503599627370497", "p1").is_err());
     }
 }
