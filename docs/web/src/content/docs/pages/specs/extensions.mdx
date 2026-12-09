@@ -10,7 +10,7 @@ title: "Durable Streams Extensions"
 
 ## Abstract
 
-This document defines extensions to the [Durable Streams Protocol](/docs/specs/durable-stream). It adds bucket namespacing, snapshot and bootstrap semantics, snapshot upload in parts, byte ranges on snapshot reads, multipart bootstrap delivery, immutable reads that a shared cache can serve, write keys with typed answers, server metadata, error bodies, a JSON message text rule, and read path parameters.
+This document defines extensions to the [Durable Streams Protocol](/docs/specs/durable-stream). It adds bucket namespacing, snapshot and bootstrap semantics, snapshot upload in parts, packed snapshots, byte ranges on snapshot reads, multipart bootstrap delivery, immutable reads that a shared cache can serve, write keys with typed answers, server metadata, error bodies, a JSON message text rule, and read path parameters.
 
 The snapshot and bootstrap design in sections 2 and 3 is based on a proposal by [Loro](https://loro.dev/). Ursula implements part of it: there is no latest-snapshot redirect, no snapshot deletion and no conditional publish.
 
@@ -150,7 +150,7 @@ Stream-Snapshot-Digest: <digest>
 
 publishes the snapshot made of the listed parts, in order. `Stream-Snapshot-Parts` is a canonical decimal from 1 to 4096: a commit names at most 4096 parts (`MAX_SNAPSHOT_PARTS`), and no part id more than once. The body lists the part ids, each followed by one LF and nothing else; `Content-Type` is the snapshot's. The server MUST compute the digest of the assembled snapshot and refuse with `400 Bad Request` when it differs from `Stream-Snapshot-Digest`, when a part is unknown or staged for another stream, when the body does not list exactly `Stream-Snapshot-Parts` distinct ids, or when it is longer than any such list, and with `413` naming `Ursula-Max-Snapshot-Bytes` when the assembled snapshot exceeds it. Otherwise the request is a publish of the assembled snapshot, with the same answers and the same idempotency. A server SHOULD check the commit's key, its offset and digest, against the latest snapshot before it resolves the parts: a repeat of a published snapshot succeeds, and a commit whose offset holds another snapshot, or that a later snapshot supersedes, answers `409 Conflict` naming the latest, even after its parts are gone. Such a `409` comes before the retention check, so a superseded commit below the earliest retained offset answers `409`, where a single-request publish answers `410`. A server SHOULD keep the parts until the commit's answer is final for its key (`204`, `400`, `404`, `409`, `410` or `412`), so that a commit refused with a retryable answer such as `503` can be repeated. A server MAY discard a part that no publish used after a bounded time.
 
-> **Note (informative).** Ursula stages parts in its cold backend for the incarnation of the stream, and copies them into one object at the commit, reading a few pieces ahead while it writes. It deletes the parts once the commit's answer is final, and after a digest mismatch, whose copy used them up; it keeps them after a `400` that copied nothing. Its orphan sweep reclaims any part, of a live stream or of one since deleted or expired, once it is older than the sweep's grace, a day by default. The node owns a commit once it copies: a client that goes away cancels nothing, a repeat while the commit runs answers `503` with `Retry-After`, and a repeat after it answers from the key. A node copies at most two commits at once and answers another with `503` and `Retry-After`. A stream recreated during the copy is not published to: a commit without `Stream-Incarnation` then answers `400` for an unknown part, and one with it `412`. Without a cold backend Ursula answers parts, commits and discards with `501 Not Implemented` and sends no `Ursula-Max-Snapshot-Bytes`.
+> **Note (informative).** Ursula stages parts in its cold backend for the incarnation of the stream, and copies them into one object at the commit, reading a few pieces ahead while it writes. It deletes the parts once the commit's answer is final, and after a digest mismatch, whose copy used them up; it keeps them after a `400` that copied nothing. Its orphan sweep reclaims any part, of a live stream or of one since deleted or expired, once it is older than the sweep's grace, a day by default. The node owns a commit once it copies: a client that goes away cancels nothing, a repeat while the commit runs answers `503` with `Retry-After`, and a repeat after it answers from the key. A node copies at most two commits at once and answers another with `503` and `Retry-After`. A stream recreated during the copy is not published to: a commit without `Stream-Incarnation` then answers `400` for an unknown part, and one with it `412`. Without a cold backend Ursula answers a commit of parts with `501 Not Implemented` and sends no `Ursula-Max-Snapshot-Bytes`; it stages parts only for packed snapshots (Section 2.6).
 
 > **Note (informative).** Ursula bounds each stream to 8192 staged, unused parts and 2 GiB of them, twice what one commit can use, so an abandoned upload and a full retry fit. The parts of the stream's earlier incarnations count until they are deleted, so a delete and a recreate do not reset the bound. Ursula answers a part past either bound with `429`, `Ursula-Max-Staged-Parts: 8192` or `Ursula-Max-Staged-Bytes: 2147483648`, the stream's current `Stream-Incarnation` and the error code `STAGED_PARTS_LIMIT`. A part counts its `Content-Length` while it uploads, or 32 MiB without one, and its size once staged. The leader of the stream's group counts the parts in memory. It lists the stream's parts in the cold backend at the stream's first part after it starts to lead or after the orphan sweep reclaimed some of them, after every commit and discard, and at a refused part when its last listing is over a minute old. A part's or a discard's listing also deletes the parts of earlier incarnations staged more than a minute before its `HEAD`, a margin that assumes the nodes' clocks agree within a minute. A delete of the stream deletes the parts of the incarnations the leader knew before it at any age, and the stream's other parts staged more than a minute before the delete, after it answers. A commit's listing only counts. The orphan sweep reclaims the rest after its grace. A node runs one commit or discard per stream incarnation at a time and answers another with `503`, `Retry-After` and the error code `SNAPSHOT_COMMIT_IN_PROGRESS`. When a commit's delete of its parts fails, the parts stay until a discard, a delete of the stream or the sweep removes them. A discard whose delete fails answers `502` with `COLD_STORE_FAILED`. After a leader change the new leader does not see the parts that were still uploading to the old one, so a stream can hold more than the bound by those parts until a commit, a discard, a delete or the sweep removes them. Ursula reports the bytes of staged parts per bucket for each group in its usage export, with the leader's term, but sets no bound per bucket and charges nothing: bounding or billing them is the operator's policy.
 
@@ -260,6 +260,58 @@ Stream reads keep their offset protocol and ignore `Range`.
 - `304 Not Modified`: `If-None-Match` names the snapshot's `ETag`.
 - `404 Not Found`: Snapshot does not exist or has been garbage-collected.
 - `416 Range Not Satisfiable`: The requested byte range starts at or past the end of the snapshot.
+
+### 2.6. Packed Snapshots
+
+A packed snapshot is a snapshot whose body is an **index** that names immutable **packs**: objects that hold the rest of the snapshot's bytes and that later snapshots of the stream MAY keep instead of uploading them again. A client uploads only the packs that changed since the latest snapshot, and a reader fetches only the ranges of the packs it needs. The server does not interpret the index beyond a trailer that lists its packs (below). A server that supports packed snapshots sends `Ursula-Max-Packed-Snapshot-Bytes` on `HEAD` (Section 10) and accepts parts (Section 2.2).
+
+**Packs.** A pack is identified by a pack id that the server issues, 1 to 64 visible ASCII characters other than `/`, unique within the stream's incarnation and never reused in it. A pack is **pending** from the batch that created it until a packed snapshot names it or the server releases it, and **visible** while the latest visible snapshot names it. A pack's bytes never change while it is pending or visible. A pack belongs to the incarnation it was created in.
+
+**Pack batch.**
+
+```
+PUT {stream_url}/snapshot/packs
+Stream-Snapshot-Pack-Batch: <key>
+```
+
+turns staged parts (Section 2.2, Upload in Parts) into pending packs. `<key>` is 32 lowercase hexadecimal characters that the client draws at random for the batch and repeats only to repeat the same batch. The body is at most `Ursula-Max-Request-Bytes` and lists the packs in order: for each pack a line `pack <n>`, where `<n>` is a canonical decimal from 1 to 4096, followed by the ids of its `n` parts in order, each line ending in one LF. A part id appears at most once in a batch. On success the server answers `201 Created` with `Stream-Incarnation` and a body of one pack id per line, in the order of the request, each followed by one LF. A pack is the concatenation of its parts. The parts a batch used are consumed. It MAY carry the `Stream-Incarnation` precondition (Section 2.4).
+
+- `400 Bad Request`: the body does not parse, names a part twice, or names a part that is unknown or staged for another stream or incarnation.
+- `404 Not Found`: the stream does not exist.
+- `409 Conflict` with `Stream-Snapshot-Pack-Batch-State: consumed`: the key names a batch whose packs are no longer all pending, or one the server can no longer tell from a new batch (below). The client MUST NOT name that batch's packs again, and starts its publish over with new parts and a new key.
+- `413 Payload Too Large`: the batch's bytes exceed `Ursula-Max-Snapshot-Bytes`, or the stream's pending packs would exceed the server's bound, named by `Ursula-Max-Pending-Packs` (a number of packs) or `Ursula-Max-Pending-Pack-Bytes` (bytes).
+- `503 Service Unavailable` with `Retry-After`: an earlier request with the same key is still running.
+
+A repeat of a batch whose packs are all still pending MUST answer `201` with the same pack ids and change nothing. A server MUST answer a key whose packs are no longer all pending with `409` and `consumed`, and MUST NOT turn the parts of an earlier batch into pending packs a second time, even when some of them survived their deletion: when it no longer remembers a key, it MUST refuse every batch that could be a late repeat of a forgotten one, and MAY refuse a new batch for the same reason, with `Retry-After` when waiting and staging new parts makes it admissible. A server MAY release a pending pack after a bounded time; releasing one makes every batch it belonged to consumed.
+
+**Packed commit.**
+
+```
+PUT {stream_url}/snapshot/{snapshot_offset}
+Stream-Snapshot-Packs: <n>
+Stream-Snapshot-Base: <offset>
+Stream-Snapshot-Digest: <digest>
+```
+
+publishes a packed snapshot. `Stream-Snapshot-Packs` is a canonical decimal from 1 to 4096. `Stream-Snapshot-Base`, when present, names the offset of the latest visible snapshot whose packs this one keeps. `Content-Type` is the snapshot's. The body is at most `Ursula-Max-Request-Bytes`: a line `index <k>`, where `<k>` is a canonical decimal from 1 to 4096, followed by the ids of `k` staged parts, each line ending in one LF. The parts, in order, are the index. The index ends with a trailer that lists the snapshot's packs:
+
+```
+trailer = n x (u8 length | pack id) | u32 n (little-endian) | "UPKL"
+```
+
+The server MUST assemble the index, compute the digest of the snapshot's content type and index as for any publish (Section 2.2), and refuse with `400 Bad Request` when it differs from `Stream-Snapshot-Digest`, when the trailer does not parse, when its count differs from `Stream-Snapshot-Packs` or names a pack twice, when a part is unknown, or when a listed pack is neither pending nor, with `Stream-Snapshot-Base`, visible in the snapshot it names. A pack the trailer lists without `Stream-Snapshot-Base` MUST be pending. When `Stream-Snapshot-Base` is not the offset of the latest visible snapshot, it answers `409 Conflict` naming the latest. It answers `413` naming `Ursula-Max-Packed-Snapshot-Bytes` when the index and the listed packs exceed it. Otherwise the request is a publish of the snapshot at `snapshot_offset`, with the answers, the idempotency on `(snapshot_offset, digest)` and the retention effect of Section 2.2, and these checks are made atomically with the publish. The publish makes the listed pending packs visible. The packs of the superseded snapshot that the new one does not list are released. A server MAY delete a released pack after it can no longer be in the middle of a read (below).
+
+**Reading a packed snapshot.** Read Snapshot (Section 2.5) returns the index, with `Stream-Snapshot-Packs: <n>`, and honors byte ranges on it.
+
+```
+GET {stream_url}/snapshot/{snapshot_offset}/pack/{pack_id}
+```
+
+returns a pack of the latest visible snapshot at `snapshot_offset`, with `Content-Type: application/octet-stream`, `Stream-Incarnation`, `Stream-Snapshot-Offset`, `Stream-Snapshot-Digest` and an `ETag`, and honors a single byte range as Section 2.5 describes. A pack that the latest visible snapshot does not list, or a snapshot offset that is not the latest's, answers `404 Not Found` with `Stream-Incarnation`, as a superseded snapshot does. A client that meets that `404` reads `HEAD` and continues from the latest snapshot. Section 4.1 defines the same pack as an immutable resource.
+
+A server SHOULD let a read of a pack that began while the pack was visible complete for a bounded time after the pack is released, and a client SHOULD keep each ranged read small enough to finish within that time.
+
+> **Note (informative).** Ursula stores each pack as one object in the stream's group directory of its cold backend under a name unique to the upload attempt that wrote it, so two leaders that assemble the same parts write two objects and only the one the replicated state names is kept. It keeps a pack's bytes 300 s after release, the grace of every superseded cold object. It bounds a stream to 4,096 pending packs and to pending bytes equal to `Ursula-Max-Packed-Snapshot-Bytes`, so every publish within that bound can stage its packs, and releases a pending pack one day after its batch. It remembers the 1,024 most recently consumed batch keys and refuses a batch whose parts were all staged before the consumption time of the last key it forgot plus five minutes, with `Retry-After`. It counts the index, the visible packs and the pending packs in the stream's snapshot bytes. Without a cold backend it stages parts, packs and indexes inline in replicated state, up to 32 MiB per stream in all, so a client takes the same path with or without one.
 
 ---
 
@@ -396,18 +448,21 @@ A client that uses none of them sees no change.
 ```
 GET {stream_url}/incarnation/{token}/chunk/{offset}
 GET {stream_url}/incarnation/{token}/snapshot/{snapshot_offset}
+GET {stream_url}/incarnation/{token}/pack/{pack_id}
 ```
 
 `{token}` is a `Stream-Incarnation` value (Section 2.4). `{offset}` and `{snapshot_offset}` are offsets, encoded as Section 8 requires. The token in the path is the `Stream-Incarnation` precondition of Section 2.4, with the same evaluation: when the stream's current token differs, the server answers `412 Precondition Failed` with the current `Stream-Incarnation`, after `404`, `410` and `416`, which take precedence. Because the token and the offset are in the path, every cache key tells them apart. A `Stream-Incarnation` request header has no effect on these resources: the path names the token.
 
 - A chunk request returns the stream's bytes from `offset` to the end of the chunk that contains it (Section 4.2), or to the tail when the tail comes first.
 - A snapshot request returns the snapshot published at `snapshot_offset` (Section 2.5), or `404 Not Found` when it is not the latest visible snapshot. It honors a byte range as Section 2.5 describes.
+- A pack request returns a pack of the latest visible snapshot (Section 2.6), or `404 Not Found` when the latest visible snapshot does not list it. It honors a byte range as Section 2.5 describes. Because a pack's id is never reused within an incarnation, one URL names the same bytes for as long as it answers `200`, whichever snapshots keep the pack.
 - These resources define `GET` and `HEAD` only. A request with a query component, or with a token or offset that is not in the form the server issues them, MUST be rejected with `400 Bad Request`.
 
 **Response headers** on `200 OK`, on a snapshot's `206 Partial Content`, and on a `304 Not Modified` that stands for one of them:
 
 - Chunk: `Content-Type` (the stream's read representation, Section 9.4), `Stream-Incarnation`, `Stream-Offset` (the first offset the body holds, equal to the requested offset), `Stream-Next-Offset` (the offset after the last byte), `Stream-Closed: true` when the response ends at the tail of a closed stream, `Stream-Immutable: true` when marked (Section 4.3), and `ETag`.
 - Snapshot: `Content-Type` (stored at publish), `Stream-Incarnation`, `Stream-Snapshot-Offset`, `Stream-Snapshot-Digest`, `Stream-Next-Offset` (equal to the snapshot offset), `Stream-Immutable: true` and `ETag`, with the byte-range headers of Section 2.5.
+- Pack: `Content-Type: application/octet-stream`, `Stream-Incarnation`, `Stream-Immutable: true` and `ETag`, with the byte-range headers of Section 2.5.
 
 The body of a chunk response MUST be exactly the stream's bytes in `[Stream-Offset, Stream-Next-Offset)`. Responses of these resources MUST NOT carry `Stream-Up-To-Date` or `Stream-Cursor`.
 
@@ -657,16 +712,17 @@ On every successful `HEAD` of a stream it also sends:
 
 - `Ursula-Max-Request-Bytes: <bytes>`: the largest request body that any request to the stream may carry, as far as the server and the intermediaries that implement this section know.
 - `Ursula-Max-Snapshot-Bytes: <bytes>`, when the server accepts snapshots in parts (Section 2.2): the largest snapshot it accepts. A commit names at most 4096 parts (`MAX_SNAPSHOT_PARTS`), each at most `Ursula-Max-Request-Bytes`.
+- `Ursula-Max-Packed-Snapshot-Bytes: <bytes>`, when the server accepts packed snapshots (Section 2.6): the most bytes a packed snapshot's index and the packs it lists may hold. A client behind a request limit `L` can name at most `floor((L - 64) / 56)` parts in one batch or commit body, so at a small `L` its largest packed snapshot is smaller than this bound.
 
 Both values are canonical decimal integers: no sign and no leading zero.
 
 **Request limit.** The request limit of this protocol is 32 MiB (33,554,432 bytes). A server MUST accept a request body of up to that size on every route and MUST refuse a larger one as a size refusal (below). It MUST NOT send an `Ursula-Max-Request-Bytes` above that value. An intermediary MAY lower the limit for its own clients and MUST NOT raise it. A client SHOULD NOT send a request body larger than the `Ursula-Max-Request-Bytes` it last read, or than 32 MiB when it has read none.
 
-**Size refusals.** A server that refuses a request for its size MUST answer `413 Payload Too Large` with the header of the limit it applied, set to that limit: `Ursula-Max-Request-Bytes` for a request body, `Ursula-Max-Snapshot-Bytes` for a snapshot assembled from parts. It SHOULD decide the refusal from `Content-Length` before reading the body. A body without `Content-Length` is refused once it crosses the limit, after the server read that much, and the client may then see a reset instead of the `413`. Clients that want the typed answer send `Content-Length`.
+**Size refusals.** A server that refuses a request for its size MUST answer `413 Payload Too Large` with the header of the limit it applied, set to that limit: `Ursula-Max-Request-Bytes` for a request body, `Ursula-Max-Snapshot-Bytes` for a snapshot assembled from parts or a pack batch, `Ursula-Max-Packed-Snapshot-Bytes` for a packed snapshot, `Ursula-Max-Pending-Packs` or `Ursula-Max-Pending-Pack-Bytes` for a stream's pending packs. It SHOULD decide the refusal from `Content-Length` before reading the body. A body without `Content-Length` is refused once it crosses the limit, after the server read that much, and the client may then see a reset instead of the `413`. Clients that want the typed answer send `Content-Length`.
 
-**Intermediaries.** An intermediary that limits request bodies and implements this section MUST replace `Ursula-Max-Request-Bytes` on every response that carries it with the smaller of the received value and its own limit for that request, and MUST answer its own size refusals as above. It leaves `Ursula-Max-Snapshot-Bytes` alone. A `413` without either header comes from a layer that does not implement this section, such as a proxy with its own body limit. It tells the client only that some layer refused the size. The error body of a typed `413` (Section 11) is `REQUEST_TOO_LARGE` for `Ursula-Max-Request-Bytes` and `SNAPSHOT_TOO_LARGE` for `Ursula-Max-Snapshot-Bytes`. The header names the limit, and the body adds nothing to it.
+**Intermediaries.** An intermediary that limits request bodies and implements this section MUST replace `Ursula-Max-Request-Bytes` on every response that carries it with the smaller of the received value and its own limit for that request, and MUST answer its own size refusals as above. It leaves `Ursula-Max-Snapshot-Bytes`, `Ursula-Max-Packed-Snapshot-Bytes` and the pending-pack bounds alone. A `413` without either header comes from a layer that does not implement this section, such as a proxy with its own body limit. It tells the client only that some layer refused the size. The error body of a typed `413` (Section 11) is `REQUEST_TOO_LARGE` for `Ursula-Max-Request-Bytes`, `SNAPSHOT_TOO_LARGE` for `Ursula-Max-Snapshot-Bytes` and `Ursula-Max-Packed-Snapshot-Bytes`, and `PENDING_PACKS_LIMIT` for the pending-pack bounds. The header names the limit, and the body adds nothing to it.
 
-> **Note (informative).** An Ursula node sends `Ursula-Max-Request-Bytes: 33554432`. With a cold backend it accepts a snapshot of up to 1 GiB (1,073,741,824 bytes) in parts and sends `Ursula-Max-Snapshot-Bytes: 1073741824`. Without one it sends no `Ursula-Max-Snapshot-Bytes`. The Ursula gateway lowers `Ursula-Max-Request-Bytes` to the smaller of its `--max-request-body-bytes` and the tenant's `max_request_body_bytes`, and its own `413` names that limit. An Ursula cluster's id is set by its operator (`server.cluster_id`). A single node without one generates one at its first start and keeps it in its WAL.
+> **Note (informative).** An Ursula node sends `Ursula-Max-Request-Bytes: 33554432`. With a cold backend it accepts a snapshot of up to 1 GiB (1,073,741,824 bytes) in parts and sends `Ursula-Max-Snapshot-Bytes: 1073741824`. Every node sends `Ursula-Max-Packed-Snapshot-Bytes: 25769803776` (24 GiB), with or without a cold backend. Without one it sends no `Ursula-Max-Snapshot-Bytes`. The Ursula gateway lowers `Ursula-Max-Request-Bytes` to the smaller of its `--max-request-body-bytes` and the tenant's `max_request_body_bytes`, and its own `413` names that limit. An Ursula cluster's id is set by its operator (`server.cluster_id`). A single node without one generates one at its first start and keeps it in its WAL.
 
 ---
 
@@ -697,10 +753,10 @@ An intermediary that implements this section renders its own error answers with 
 | `404` | `STREAM_NOT_FOUND`, `BUCKET_NOT_FOUND`, `BUCKET_ERASED`, `SNAPSHOT_NOT_FOUND`, `NOT_FOUND` (no such route) |
 | `405` | `METHOD_NOT_ALLOWED`, `UNSUPPORTED` (the removed latest-snapshot path) |
 | `408` | `BODY_TOO_SLOW` (an intermediary) |
-| `409` | `STREAM_CLOSED`, `STREAM_SEQ_CONFLICT`, `CONTENT_TYPE_MISMATCH`, `STREAM_ALREADY_EXISTS_CONFLICT`, `PRODUCER_SEQ_CONFLICT`, `SNAPSHOT_CONFLICT`, `IMPORT_CONFLICT` |
+| `409` | `STREAM_CLOSED`, `STREAM_SEQ_CONFLICT`, `CONTENT_TYPE_MISMATCH`, `STREAM_ALREADY_EXISTS_CONFLICT`, `PRODUCER_SEQ_CONFLICT`, `SNAPSHOT_CONFLICT`, `IMPORT_CONFLICT`, `PACK_BATCH_CONSUMED` |
 | `410` | `STREAM_GONE` |
 | `412` | `INCARNATION_MISMATCH` |
-| `413` | `REQUEST_TOO_LARGE`, `SNAPSHOT_TOO_LARGE` |
+| `413` | `REQUEST_TOO_LARGE`, `SNAPSHOT_TOO_LARGE`, `PENDING_PACKS_LIMIT` |
 | `416` | `OFFSET_OUT_OF_RANGE`, `RANGE_NOT_SATISFIABLE` (a snapshot read's byte range) |
 | `429` | `PRODUCER_LIMIT`, `STAGED_PARTS_LIMIT`, and `RATE_LIMITED`, `LIVE_READS_EXHAUSTED`, `UPLOADS_EXHAUSTED`, `UPLOAD_BYTES_EXHAUSTED` (an intermediary) |
 | `500` | `INTERNAL`, `CREATED_AT_OUT_OF_RANGE`, `HISTORY_MISMATCH` |
@@ -717,7 +773,7 @@ A code says what refused the request. For a `408` or a `5xx` it also says whethe
 
 ### 11.1. Write Outcomes
 
-A write is every request that changes what a stream or a bucket holds: an append or a close, with or without producer headers, a create of a stream, a snapshot publish, a parts commit, a part staged, a discard of the staged parts (`DELETE {stream_url}/snapshot/parts`), a retention advance (`PUT {stream_url}/retention/{offset}`), a delete of a stream, and a create of a bucket. A client reads every answer to a write as one of five outcomes:
+A write is every request that changes what a stream or a bucket holds: an append or a close, with or without producer headers, a create of a stream, a snapshot publish, a parts commit, a pack batch, a part staged, a discard of the staged parts (`DELETE {stream_url}/snapshot/parts`), a retention advance (`PUT {stream_url}/retention/{offset}`), a delete of a stream, and a create of a bucket. A client reads every answer to a write as one of five outcomes:
 
 - **Applied**: a `2xx` that carries the typed answer of its write. The write holds.
 - **Repeat**: a producer `204` with its receipt, or with `Producer-Outcome: receipt-evicted` (Section 5.3). An earlier request with the same key applied the write. A close-only producer write answers `204` even when it applies now, so its receipt reads as a repeat either way, and both hold.
