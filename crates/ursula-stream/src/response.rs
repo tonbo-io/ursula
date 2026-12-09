@@ -266,6 +266,9 @@ pub enum StreamErrorContext {
     RetryAfterMs {
         ms: u64,
     },
+    /// A [`StreamErrorCode::PendingPacksLimit`] refusal for the pending
+    /// pack bytes, not their number.
+    PendingPackBytes,
 }
 
 /// What closed an epoch, the `by` of `epoch-closed`.

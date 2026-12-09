@@ -327,6 +327,7 @@ pub enum EngineOperation {
     PlanColdFlush,
     PlanGroupColdFlush,
     ColdHotBacklog,
+    StagePacks,
 }
 
 /// The cold-tier operation that failed ([`GroupInfraError::ColdStore`]).

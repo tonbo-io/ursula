@@ -1973,6 +1973,29 @@ impl GroupEngine for RaftGroupEngine {
         })
     }
 
+    fn stage_packs<'a>(
+        &'a mut self,
+        request: ursula_runtime::StagePacksRequest,
+        _placement: ShardPlacement,
+    ) -> ursula_runtime::GroupStagePacksFuture<'a> {
+        Box::pin(async move {
+            let command = StreamCommand::from(request.clone());
+            if let Some(response) = self.forward_write_to_leader_if_follower(command).await? {
+                return ursula_runtime::StagePacksResponse::try_from(response);
+            }
+            self.ensure_stream_access(request.stream_id.clone(), request.now_ms, false)
+                .await?;
+            let response = match request.upload.clone() {
+                Some(upload) => {
+                    self.write_upload(StreamCommand::from(request), &upload)
+                        .await?
+                }
+                None => self.write(StreamCommand::from(request)).await?,
+            };
+            ursula_runtime::StagePacksResponse::try_from(response)
+        })
+    }
+
     fn advance_retention<'a>(
         &'a mut self,
         request: AdvanceRetentionRequest,

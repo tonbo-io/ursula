@@ -148,6 +148,13 @@ macro_rules! runtime_operations {
                 }
                 client { pub stream fn publish_snapshot }
             }
+            op StagePacks {
+                fields { request: StagePacksRequest }
+                reply { response_tx: StagePacksResponse }
+                guard { none }
+                handle { call stage_packs(engine, metrics, request, placement) }
+                client { pub stream fn stage_packs }
+            }
             op AdvanceRetention {
                 fields { request: AdvanceRetentionRequest }
                 reply { response_tx: AdvanceRetentionResponse }

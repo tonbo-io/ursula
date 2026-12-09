@@ -49,6 +49,7 @@ mod http_time {
 mod removed_surface;
 mod render;
 mod response_metadata;
+mod snapshot_packs;
 mod snapshot_parts;
 mod staged_parts;
 mod stream_usage;
@@ -1860,6 +1861,15 @@ pub fn client_router_with_admission(state: HttpState, admission: IngressAdmissio
         .route(
             front_door::STAGED_PARTS_ROUTE,
             axum::routing::delete(snapshot_parts::discard_snapshot_parts),
+        )
+        .route(
+            front_door::PACK_BATCH_ROUTE,
+            put(snapshot_packs::stage_pack_batch),
+        )
+        .route(snapshot_packs::PACK_ROUTE, get(snapshot_packs::read_pack))
+        .route(
+            snapshot_packs::IMMUTABLE_PACK_ROUTE,
+            get(snapshot_packs::read_immutable_pack),
         )
         .route(
             "/{bucket}/{stream}/retention/{retained_offset}",
@@ -4131,10 +4141,7 @@ pub(crate) async fn head_stream_by_id(
             if let Some(refused) = read_precondition_failed(if_incarnation, response.incarnation) {
                 return refused;
             }
-            let head = match stream_head(
-                &response,
-                limits::max_snapshot_bytes(state.runtime.has_cold_store()),
-            ) {
+            let head = match stream_head(&response, state.runtime.has_cold_store()) {
                 Ok(head) => head,
                 Err(err) => {
                     tracing::error!(error = %err, "a stream's HEAD is outside the protocol's range");
@@ -4432,7 +4439,7 @@ pub(crate) async fn publish_snapshot(
         )
         .await
         {
-            Ok(upload) => snapshot.publish(upload).await,
+            Ok(upload) => snapshot.publish(upload, None).await,
             Err(response) => response,
         };
     };
@@ -4479,7 +4486,7 @@ pub(crate) async fn publish_snapshot(
         .0
         .as_ref()
         .map(admission::DeferredAdmission::budget);
-    let manifest_bytes = u64::try_from(ursula_headers::MAX_MANIFEST_BYTES).unwrap_or(u64::MAX);
+    let manifest_bytes = u64::try_from(commit.max_body_bytes()).unwrap_or(u64::MAX);
     let admission = admission
         .0
         .map(|admission| admission.capped(manifest_bytes));
@@ -4611,8 +4618,15 @@ pub(crate) struct PublishTarget {
 impl PublishTarget {
     /// Publishes a received body: proposes it, verifies a JSON boundary the
     /// apply could not, and deletes a staged object after a definite
-    /// refusal (F5).
-    pub(crate) async fn publish(&self, upload: cold_snapshot::SnapshotUpload) -> Response {
+    /// refusal (F5). With `packed`, the body is the index of a packed
+    /// snapshot (extensions Section 2.6), whose size refusal names
+    /// `Ursula-Max-Packed-Snapshot-Bytes`.
+    pub(crate) async fn publish(
+        &self,
+        upload: cold_snapshot::SnapshotUpload,
+        packed: Option<ursula_runtime::PackedPublishRequest>,
+    ) -> Response {
+        let is_packed = packed.is_some();
         let state = &self.state;
         let (payload, cold_body) = match upload {
             cold_snapshot::SnapshotUpload::Inline(payload) => (payload, None),
@@ -4630,6 +4644,7 @@ impl PublishTarget {
             now_ms: state.unix_time_ms(),
             expected_incarnation: None,
             if_incarnation: self.if_incarnation,
+            packed,
         };
         let mut result = state.runtime.publish_snapshot(request.clone()).await;
         if let Some(incarnation) = result.as_ref().err().and_then(json_boundary_unverified) {
@@ -4663,6 +4678,14 @@ impl PublishTarget {
                 &response.snapshot_digest,
                 response.incarnation,
             ),
+            Err(err)
+                if is_packed
+                    && err.stream_error_code() == Some(StreamErrorCode::SnapshotTooLarge) =>
+            {
+                limits::size_refusal(ursula_headers::SizeLimit::PackedSnapshot(
+                    ursula_headers::MAX_PACKED_SNAPSHOT_BYTES,
+                ))
+            }
             Err(err) => runtime_error_after_body(state, err),
         }
     }
@@ -5870,6 +5893,8 @@ mod history_tests;
 mod immutable_reads_tests;
 #[cfg(test)]
 mod server_metadata_tests;
+#[cfg(test)]
+mod snapshot_packs_tests;
 #[cfg(test)]
 mod snapshot_parts_tests;
 #[cfg(test)]

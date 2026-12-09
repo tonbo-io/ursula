@@ -187,6 +187,7 @@ fn stream_refusals() -> Vec<StreamRefusal> {
             seq: "seq".to_owned(),
         },
         StreamErrorContext::RetryAfterMs { .. } => StreamErrorContext::RetryAfterMs { ms: 300_001 },
+        StreamErrorContext::PendingPackBytes => StreamErrorContext::PendingPackBytes,
     });
     contexts.extend(
         producer_refusals
@@ -523,6 +524,7 @@ fn infra_errors() -> Vec<GroupInfraError> {
             PlanColdFlush,
             PlanGroupColdFlush,
             ColdHotBacklog,
+            StagePacks,
         })
         .into_iter()
         .map(|operation| GroupInfraError::Unsupported { operation }),
