@@ -90,8 +90,9 @@ jobs:
       matrix:
         size: ${{ fromJSON(needs.sizes.outputs.sizes) }}
     # A database of n MiB of snapshot takes about 4n MiB of file, three nodes' state, the staged
-    # parts and, in MinIO mode, the local object store: 1024 MiB filled the 29 GB root disk.
-    runs-on: runs-on=${{ github.run_id }}/cpu=8/ram=32/family=m7a+m8a/image=ubuntu24-full-x64/volume=80gb:gp3:125mbs:3000iops/extras=s3-cache
+    # parts and, in MinIO mode, the local object store: 1024 MiB filled the 29 GB root disk. gp3's
+    # most throughput and IOPS, so the volume does not cap what is measured (125 MB/s did).
+    runs-on: runs-on=${{ github.run_id }}/cpu=8/ram=32/family=m7a+m8a/image=ubuntu24-full-x64/volume=80gb:gp3:1000mbs:16000iops/extras=s3-cache
     timeout-minutes: 75
     permissions:
       contents: read
@@ -151,7 +152,14 @@ jobs:
           export LARGE_OUT="$E2E_LOG_DIR/large.jsonl"
           mkdir -p "$E2E_LOG_DIR"
           cd clients/sqlite-ursula
-          $NO_OIDC npx vitest --run test/large.e2e.ts
+          # The runner's CPU, memory, disk, network and processes once a second, and the VFS's
+          # `built` lines (stderr) in vitest.log, which the summary splits per open.
+          python3 test/large-sample.py sample "$E2E_LOG_DIR/samples.jsonl" &
+          sampler=$!
+          trap 'kill "$sampler" 2>/dev/null || true' EXIT
+          $NO_OIDC npx vitest --run test/large.e2e.ts 2>&1 | tee "$E2E_LOG_DIR/vitest.log"
+          kill "$sampler"
+          python3 test/large-sample.py summary "$E2E_LOG_DIR/samples.jsonl" "$LARGE_OUT" "$E2E_LOG_DIR/vitest.log" | tee -a "$GITHUB_STEP_SUMMARY"
           df -h "$RUNNER_TEMP" /tmp
 
       # Secret masking covers logs, not artifacts: the node logs can name the bucket.
