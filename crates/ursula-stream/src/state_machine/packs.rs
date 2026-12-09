@@ -187,19 +187,6 @@ impl StreamStateMachine {
         if state.consumed.iter().any(|entry| entry.batch == batch) {
             return consumed(&batch, None);
         }
-        // A repeat whose parts are gone proposes no packs: it learns the
-        // receipt or the consumed key above, and nothing else.
-        if packs.is_empty() || packs.len() > MAX_SNAPSHOT_PACKS {
-            return invalid(format!(
-                "a pack batch creates 1 to {MAX_SNAPSHOT_PACKS} packs"
-            ));
-        }
-        let mut ids = BTreeSet::new();
-        for pack in &packs {
-            if !is_pack_id(&pack.id) || !ids.insert(pack.id.as_str()) {
-                return invalid(format!("pack id '{}' is malformed or repeated", pack.id));
-            }
-        }
         // A key the stream does not remember may be a late repeat of one
         // the ring forgot: only parts staged past the floor's margin are new.
         if let Some(floor) = state.batch_floor_ms {
@@ -209,6 +196,20 @@ impl StreamStateMachine {
                     &batch,
                     Some(admit_after.saturating_sub(now_ms).saturating_add(1)),
                 );
+            }
+        }
+        // A repeat whose parts are gone proposes no packs, with the times its
+        // part ids carry: it learns the receipt, the consumed key or the
+        // floor above, and nothing else.
+        if packs.is_empty() || packs.len() > MAX_SNAPSHOT_PACKS {
+            return invalid(format!(
+                "a pack batch creates 1 to {MAX_SNAPSHOT_PACKS} packs"
+            ));
+        }
+        let mut ids = BTreeSet::new();
+        for pack in &packs {
+            if !is_pack_id(&pack.id) || !ids.insert(pack.id.as_str()) {
+                return invalid(format!("pack id '{}' is malformed or repeated", pack.id));
             }
         }
 

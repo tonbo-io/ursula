@@ -184,7 +184,11 @@ impl<T> GroupReadRoute<T> {
 pub type GroupPublishSnapshotFuture<'a> =
     Pin<Box<dyn Future<Output = Result<PublishSnapshotResponse, GroupEngineError>> + Send + 'a>>;
 pub type GroupStagePacksFuture<'a> = Pin<
-    Box<dyn Future<Output = Result<crate::request::StagePacksResponse, GroupEngineError>> + Send + 'a>,
+    Box<
+        dyn Future<Output = Result<crate::request::StagePacksResponse, GroupEngineError>>
+            + Send
+            + 'a,
+    >,
 >;
 pub type GroupAdvanceRetentionFuture<'a> =
     Pin<Box<dyn Future<Output = Result<AdvanceRetentionResponse, GroupEngineError>> + Send + 'a>>;

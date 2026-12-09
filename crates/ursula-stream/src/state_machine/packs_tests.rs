@@ -495,6 +495,11 @@ fn a_key_the_ring_forgot_is_refused_unless_its_parts_follow_the_floor() {
         now,
     );
     assert_eq!(code(&refused), Some(StreamErrorCode::PackBatchConsumed));
+    // So is that repeat once its parts are gone: it proposes no packs.
+    assert_eq!(
+        code(&stage(&mut machine, &key(0), Vec::new(), 500, now)),
+        Some(StreamErrorCode::PackBatchConsumed)
+    );
     let inside = stage(
         &mut machine,
         &key(9_999),

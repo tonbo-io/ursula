@@ -20,7 +20,7 @@ use ursula_headers::PartId;
 use ursula_headers::PartStaged;
 use ursula_headers::StreamHead;
 use ursula_headers::names;
-use ursula_headers::pack_etag;
+use ursula_headers::packs::pack_etag;
 use ursula_runtime::ColdStore;
 use ursula_runtime::InMemoryGroupEngineFactory;
 use ursula_runtime::RuntimeConfig;

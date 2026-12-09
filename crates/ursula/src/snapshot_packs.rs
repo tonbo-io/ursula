@@ -27,7 +27,6 @@
 //! parts are deleted after an answer that is final for its key (`201` and
 //! `409`). Without a cold store a batch answers `501`.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use axum::body::Body;
@@ -65,7 +64,7 @@ use ursula_headers::PacksStaged;
 use ursula_headers::PartId;
 use ursula_headers::PendingPacksLimit;
 use ursula_headers::names;
-use ursula_headers::pack_etag;
+use ursula_headers::packs::pack_etag;
 use ursula_runtime::ColdStoreHandle;
 use ursula_runtime::ExternalPayloadRef;
 use ursula_runtime::HeadStreamRequest;
@@ -425,17 +424,25 @@ impl Batch {
                 packs,
                 oldest_part_ms,
                 now_ms: self.state.unix_time_ms(),
-                upload: fence.map(|fence| Arc::new(ProposedUpload::new(fence))),
+                upload: fence.map(ProposedUpload::new),
                 if_incarnation: Some(self.incarnation),
             })
             .await
     }
 
-    /// The answer to a batch one of whose parts is gone, from its key: the
-    /// receipt of a batch whose packs are all pending, `409` with
-    /// `consumed`, and `400` for the unknown `part` otherwise.
+    /// The answer to a batch one of whose parts is gone, from its key and
+    /// the times its part ids carry: the receipt of a batch whose packs are
+    /// all pending, `409` with `consumed` for a consumed key or one the
+    /// floor cannot tell from a forgotten one, and `400` for the unknown
+    /// `part` otherwise.
     async fn probe(&self, part: PartId) -> Response {
-        let result = self.propose(Vec::new(), 0, None).await;
+        let oldest = self
+            .manifest
+            .parts()
+            .filter_map(|part| part_staged_ms(part.as_str()))
+            .min()
+            .unwrap_or(0);
+        let result = self.propose(Vec::new(), oldest, None).await;
         let unknown = match &result {
             Err(err) => match err.stream_error_code() {
                 Some(StreamErrorCode::InvalidSnapshot) => true,
