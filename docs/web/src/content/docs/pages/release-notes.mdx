@@ -9,7 +9,7 @@ description: Changes that affect clients and operators, newest first.
 
 ### `@tonbo/sqlite-ursula`
 
-- **`importSqlite()` imports into an existing empty stream without creating it.** The import sent its stream create even when its HEAD had found an empty stream of the VFS's content type, so a service that creates its streams itself and refuses a client's create (a `403`) refused every import into the streams it made. The import now claims such a stream under the token its HEAD named, with no create. A missing stream is created as before, and a stream that holds bytes or a snapshot, is closed or has another content type is still refused before anything is sent See [Import](/docs/examples/sqlite-vfs#import) (#966).
+- **`importSqlite()` imports into an existing empty stream without creating it.** The import sent its stream create even when its HEAD had found an empty stream of the VFS's content type, so a service that creates its streams itself and refuses a client's create (a `403`) refused every import into the streams it made. The import now claims such a stream under the token its HEAD named, with no create. A missing stream is created as before, and a stream that holds bytes or a snapshot, is closed or has another content type is still refused before any write is sent. See [Import](/docs/examples/sqlite-vfs#import) (#966).
 
 ### Known issues
 
