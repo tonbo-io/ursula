@@ -89,7 +89,9 @@ jobs:
       fail-fast: false
       matrix:
         size: ${{ fromJSON(needs.sizes.outputs.sizes) }}
-    runs-on: runs-on=${{ github.run_id }}/cpu=8/ram=32/family=m7a+m8a/image=ubuntu24-full-x64/extras=s3-cache
+    # A database of n MiB of snapshot takes about 4n MiB of file, three nodes' state, the staged
+    # parts and, in MinIO mode, the local object store: 1024 MiB filled the 29 GB root disk.
+    runs-on: runs-on=${{ github.run_id }}/cpu=8/ram=32/family=m7a+m8a/image=ubuntu24-full-x64/volume=80gb:gp3:125mbs:3000iops/extras=s3-cache
     timeout-minutes: 75
     permissions:
       contents: read
