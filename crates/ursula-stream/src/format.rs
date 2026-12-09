@@ -169,6 +169,11 @@
 //!   refuses what does not fit with `StreamSnapshotError::Usage`
 //!   (`UsageSnapshotError`, `UsageCounter`), in the group engine error.
 //!
+//! Epoch 8 is the format of Ursula 0.12:
+//!
+//! - every version number below reads 8, so 0.12 refuses the data and peers
+//!   of 0.11 as it refuses those of any other epoch.
+//!
 //! A binary reads exactly one epoch: it refuses data and peers from any
 //! other epoch loudly, before it writes anything, and it does not convert
 //! them.
@@ -203,19 +208,20 @@
 //! - There is no migration between epochs. Data of an older epoch moves by
 //!   `ursulactl` backup and restore when its backup format is this binary's,
 //!   and otherwise by export and re-import through the applications that own
-//!   it. Neither the server nor `ursulactl` converts it. 0.11 refuses every
-//!   epoch-6 data directory, object-storage prefix, peer and group snapshot.
-//!   It restores backups of backup format 5, which epochs 6 and 7 did not
+//!   it. Neither the server nor `ursulactl` converts it. 0.12 refuses every
+//!   epoch-7 data directory, object-storage prefix, peer and group snapshot.
+//!   It restores backups of backup format 5, which epochs 6, 7 and 8 did not
 //!   change.
 //! - Epoch 2 was frozen when 0.6.0 was tagged, epoch 3 when 0.7.0 was tagged,
 //!   epoch 4 when 0.8.0 was tagged, epoch 5 when 0.9.0 was tagged, epoch 6
-//!   when 0.10.0 was tagged. Epoch 7 is frozen when 0.11.0 is tagged.
+//!   when 0.10.0 was tagged, epoch 7 when 0.11.0 was tagged. Epoch 8 is
+//!   frozen when 0.12.0 is tagged.
 //!   Main builds before that tag are not supported on each other's data;
 //!   every deployment of such a build starts from fresh prefixes and empty
 //!   data directories.
 
 /// The format epoch this binary reads and writes.
-pub const FORMAT_EPOCH: u32 = 7;
+pub const FORMAT_EPOCH: u32 = 8;
 
 /// The backup format this binary reads and writes: the format epoch that last
 /// changed what a backup holds.

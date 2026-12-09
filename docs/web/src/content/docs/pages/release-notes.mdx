@@ -3,6 +3,15 @@ title: Release notes
 description: Changes that affect clients and operators, newest first.
 ---
 
+## 0.12.0
+
+**0.12.0 is a breaking release.** It moves the storage and protocol format to format epoch 8 for packed snapshots (CLD-2026). A 0.12 node refuses epoch-7 Raft WAL directories and object-storage prefixes at startup and refuses 0.11 peers, and a 0.11 node refuses 0.12 peers. There is no in-place upgrade, no rolling upgrade and no rollback. 0.11 patches ship from `release/0.11`.
+
+### Formats
+
+- **Format epoch 8.** The Raft WAL journals and state files, the meta journal, the WAL directory and object-storage markers, group snapshots and the Raft gRPC protocol carry format epoch 8. A node refuses data and peers of another epoch.
+- **Protocol line `12`.** A 0.12 SQLite extension refuses a 0.11 server and a 0.11 extension refuses a 0.12 server.
+
 ## 0.11.9
 
 0.11.9 is a patch of 0.11 and interoperates with 0.11.0 through 0.11.8: format epoch 7, backup format 5, protocol line `11` and every storage, wire and protocol format are unchanged, and the server, the gateway and `ursulactl` change only their version. Nodes, gateways and extensions of 0.11.0 through 0.11.9 run in one cluster and open, read and import the same streams. Upgrade a cluster in place with an ordinary rolling restart (`helm upgrade`), and the SQLite client by installing `@tonbo/sqlite-ursula` 0.11.9. Rolling back to any earlier 0.11 release is safe.
