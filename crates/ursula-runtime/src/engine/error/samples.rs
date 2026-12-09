@@ -488,6 +488,8 @@ fn infra_errors() -> Vec<GroupInfraError> {
             DeferColdGc,
             OffloadColdRefs,
             Sweep,
+            StagePacks,
+            ExpirePendingPacks,
             BucketCreated,
             BucketAlreadyExists,
             StreamError,
