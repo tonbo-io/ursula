@@ -122,6 +122,26 @@ pub enum HeaderError {
     /// `Stream-Read-Origin` is not an origin: a scheme of `https` or `http`,
     /// a host and an optional port, and nothing else.
     InvalidReadOrigin,
+    /// A pack id is not 1 to 64 visible ASCII characters other than `/`.
+    InvalidPackId,
+    /// `Stream-Snapshot-Pack-Batch` is not 32 lowercase hex characters.
+    InvalidPackBatchKey,
+    /// Line `line` (from 1) of a pack batch is not the `pack <n>` line or the
+    /// part id the grammar expects there.
+    InvalidPackBatchLine { line: usize },
+    /// Line `line` (from 1) of a pack batch's `201` is not a pack id.
+    InvalidPacksStagedLine { line: usize },
+    /// `Stream-Snapshot-Pack-Batch-State` is not `consumed`.
+    InvalidPackBatchState,
+    /// A packed commit's body does not start with `index <k>`.
+    InvalidIndexLine,
+    /// A request carries both `Stream-Snapshot-Packs` and
+    /// `Stream-Snapshot-Parts`.
+    PackedWithParts,
+    /// An index's pack trailer does not parse.
+    InvalidPackTrailer,
+    /// Entry `entry` (from 0) of a pack trailer repeats an earlier pack.
+    DuplicatePack { entry: usize },
 }
 
 impl fmt::Display for HeaderError {
@@ -289,6 +309,39 @@ impl fmt::Display for HeaderError {
                 "{} must be an https or http origin with no path",
                 names::STREAM_READ_ORIGIN
             ),
+            Self::InvalidPackId => {
+                f.write_str("a pack id is 1 to 64 visible ASCII characters other than /")
+            }
+            Self::InvalidPackBatchKey => write!(
+                f,
+                "{} must be 32 lowercase hexadecimal characters",
+                names::STREAM_SNAPSHOT_PACK_BATCH
+            ),
+            Self::InvalidPackBatchLine { line } => write!(
+                f,
+                "line {line} of the pack batch is not the pack line or part id expected there"
+            ),
+            Self::InvalidPacksStagedLine { line } => {
+                write!(f, "line {line} of the staged packs is not a pack id")
+            }
+            Self::InvalidPackBatchState => write!(
+                f,
+                "{} must be consumed",
+                names::STREAM_SNAPSHOT_PACK_BATCH_STATE
+            ),
+            Self::InvalidIndexLine => {
+                f.write_str("a packed commit's body must start with an index line")
+            }
+            Self::PackedWithParts => write!(
+                f,
+                "{} and {} must not be sent together",
+                names::STREAM_SNAPSHOT_PACKS,
+                names::STREAM_SNAPSHOT_PARTS
+            ),
+            Self::InvalidPackTrailer => f.write_str("the index's pack trailer does not parse"),
+            Self::DuplicatePack { entry } => {
+                write!(f, "entry {entry} of the pack trailer repeats a pack")
+            }
             Self::ManifestPartCount { declared } => write!(
                 f,
                 "a parts manifest must list exactly {declared} parts, as {} says",

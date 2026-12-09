@@ -46,6 +46,9 @@ pub(crate) fn size_refusal(limit: SizeLimit) -> Response {
         SizeLimit::Snapshot(bytes) => {
             format!("the snapshot is above the snapshot limit of {bytes} bytes")
         }
+        SizeLimit::PackedSnapshot(bytes) => {
+            format!("the packed snapshot is above the packed-snapshot limit of {bytes} bytes")
+        }
     };
     error_answer(
         StatusCode::PAYLOAD_TOO_LARGE,

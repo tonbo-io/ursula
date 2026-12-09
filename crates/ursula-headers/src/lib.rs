@@ -16,6 +16,9 @@
 //! - snapshot headers: the answers of a snapshot read and a snapshot publish,
 //!   and a snapshot uploaded in parts, with the grammar of the commit body
 //!   (Section 2.2);
+//! - packed snapshots: the pack batch, its answers, the packed commit, the
+//!   trailer that lists an index's packs, and the immutable pack resource
+//!   (Section 2.6);
 //! - byte ranges on a snapshot read: the one `Range` it honors and the
 //!   `Content-Range` of its `206` or `416` (Section 2.5);
 //! - the typed `413`, which names the limit it applied, and the `429` of a
@@ -72,6 +75,9 @@
 //!   stream's successful HEAD.
 //! - [`snapshot`]: [`SnapshotRead`], [`SnapshotPublishAnswer`], and the parts
 //!   upload: [`PartStaged`], [`PartsCommit`] and [`PartsManifest`].
+//! - [`packs`]: [`PackId`], [`PackBatchKey`], [`PackBatchManifest`],
+//!   [`PacksStaged`], [`PackBatchConsumed`], [`PackedCommit`],
+//!   [`IndexManifest`], [`PackTrailer`] and [`ImmutablePack`].
 //! - [`immutable`]: [`ImmutableResource`], the path of a chunk or a snapshot
 //!   of one incarnation, [`ChunkRead`] and [`ImmutableSnapshotRead`], their
 //!   answers, and [`ReadOrigin`], the read-origin hint.
@@ -81,7 +87,11 @@
 //!   [`MAX_SNAPSHOT_BYTES`], a node's snapshot limit,
 //!   [`answer_allowance`], the time a node's answer may take for the bytes
 //!   it stores first, at [`STORE_FLOOR_BYTES_PER_SECOND`],
-//!   [`SizeLimit`], the limit a `413` applied,
+//!   [`MAX_PACKED_SNAPSHOT_BYTES`] and [`MAX_INLINE_PACKED_SNAPSHOT_BYTES`],
+//!   its packed-snapshot limit with and without a cold store,
+//!   [`MAX_PENDING_PACKS`], its pending-pack count bound,
+//!   [`SizeLimit`], the limit a `413` applied, [`PendingPacksLimit`], the
+//!   pending-pack bound a `413` of a batch applied,
 //!   [`StagedPartsLimit`], the staged-parts limit a `429` applied, and
 //!   [`lowered_request_limit`], the request limit an intermediary forwards.
 //! - [`routing`]: [`RoutingAnswer`], the `307` or `503` of a node that does
@@ -103,6 +113,7 @@ pub mod head;
 pub mod immutable;
 pub mod limit;
 pub mod names;
+pub mod packs;
 pub mod range;
 pub mod refusal;
 pub mod request;
@@ -141,13 +152,32 @@ pub use immutable::ImmutableSnapshotRead;
 pub use immutable::OriginScheme;
 pub use immutable::ReadOrigin;
 pub use immutable::ResourceKind;
+pub use limit::MAX_INLINE_PACKED_SNAPSHOT_BYTES;
+pub use limit::MAX_PACKED_SNAPSHOT_BYTES;
+pub use limit::MAX_PENDING_PACKS;
 pub use limit::MAX_REQUEST_BYTES;
 pub use limit::MAX_SNAPSHOT_BYTES;
 pub use limit::STORE_FLOOR_BYTES_PER_SECOND;
+pub use limit::PendingPacksLimit;
 pub use limit::SizeLimit;
 pub use limit::StagedPartsLimit;
 pub use limit::answer_allowance;
 pub use limit::lowered_request_limit;
+pub use packs::ImmutablePack;
+pub use packs::IndexManifest;
+pub use packs::MAX_PACK_TRAILER_BYTES;
+pub use packs::MAX_SNAPSHOT_PACKS;
+pub use packs::PACK_ID_MAX_BYTES;
+pub use packs::PACK_TRAILER_FIXED_BYTES;
+pub use packs::PackBatchConsumed;
+pub use packs::PackBatchKey;
+pub use packs::PackBatchManifest;
+pub use packs::PackCount;
+pub use packs::PackId;
+pub use packs::PackTrailer;
+pub use packs::PackedCommit;
+pub use packs::PacksStaged;
+pub use packs::TrailerEnd;
 pub use range::ACCEPT_RANGES_BYTES;
 pub use range::ByteRange;
 pub use range::ByteSpan;

@@ -1253,7 +1253,8 @@ fn size_bound(limit: Option<SizeLimit>) -> SizeBound {
     match limit {
         Some(SizeLimit::Request(bytes)) => SizeBound::Request(bytes),
         Some(SizeLimit::Snapshot(bytes)) => SizeBound::Snapshot(bytes),
-        None => SizeBound::Unnamed,
+        // The VFS publishes no packed snapshot yet, so no `413` names this limit to it.
+        Some(SizeLimit::PackedSnapshot(_)) | None => SizeBound::Unnamed,
     }
 }
 

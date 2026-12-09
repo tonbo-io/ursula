@@ -217,6 +217,7 @@ pub struct StreamHead {
     inherited: Option<Inherited>,
     max_request_bytes: u64,
     max_snapshot_bytes: Option<u64>,
+    max_packed_snapshot_bytes: Option<u64>,
 }
 
 impl StreamHead {
@@ -243,6 +244,7 @@ impl StreamHead {
             inherited: None,
             max_request_bytes,
             max_snapshot_bytes: None,
+            max_packed_snapshot_bytes: None,
         })
     }
 
@@ -270,6 +272,15 @@ impl StreamHead {
     #[must_use]
     pub const fn with_max_snapshot_bytes(mut self, max_snapshot_bytes: Option<u64>) -> Self {
         self.max_snapshot_bytes = max_snapshot_bytes;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_max_packed_snapshot_bytes(
+        mut self,
+        max_packed_snapshot_bytes: Option<u64>,
+    ) -> Self {
+        self.max_packed_snapshot_bytes = max_packed_snapshot_bytes;
         self
     }
 
@@ -332,6 +343,12 @@ impl StreamHead {
         self.max_snapshot_bytes
     }
 
+    /// `Ursula-Max-Packed-Snapshot-Bytes`: present when the server accepts
+    /// packed snapshots.
+    pub const fn max_packed_snapshot_bytes(&self) -> Option<u64> {
+        self.max_packed_snapshot_bytes
+    }
+
     pub fn parse<'a, I>(headers: I) -> Result<Self, HeaderError>
     where I: IntoIterator<Item = (&'a str, &'a [u8])> {
         let [
@@ -345,6 +362,7 @@ impl StreamHead {
             inherited,
             max_request,
             max_snapshot,
+            max_packed,
         ] = fields::collect(headers, [
             names::STREAM_INCARNATION,
             names::STREAM_NEXT_OFFSET,
@@ -356,6 +374,7 @@ impl StreamHead {
             names::STREAM_INHERITED_OFFSET,
             names::URSULA_MAX_REQUEST_BYTES,
             names::URSULA_MAX_SNAPSHOT_BYTES,
+            names::URSULA_MAX_PACKED_SNAPSHOT_BYTES,
         ])?;
         let inherited = fields::pair(
             (
@@ -395,6 +414,10 @@ impl StreamHead {
             names::URSULA_MAX_SNAPSHOT_BYTES,
             max_snapshot,
         )?)
+        .with_max_packed_snapshot_bytes(fields::decimal(
+            names::URSULA_MAX_PACKED_SNAPSHOT_BYTES,
+            max_packed,
+        )?)
         .with_inherited(inherited)
     }
 
@@ -430,6 +453,12 @@ impl StreamHead {
             emit(
                 names::URSULA_MAX_SNAPSHOT_BYTES,
                 &max_snapshot_bytes.to_string(),
+            );
+        }
+        if let Some(max_packed_snapshot_bytes) = self.max_packed_snapshot_bytes {
+            emit(
+                names::URSULA_MAX_PACKED_SNAPSHOT_BYTES,
+                &max_packed_snapshot_bytes.to_string(),
             );
         }
     }
@@ -638,6 +667,7 @@ mod tests {
             .with_snapshot(Some(snapshot))
             .unwrap()
             .with_max_snapshot_bytes(Some(1_073_741_824))
+            .with_max_packed_snapshot_bytes(Some(25_769_803_776))
             .with_inherited(Some(Inherited {
                 previous_incarnation: token(4_503_599_627_370_496),
                 offset: offset(6000),

@@ -25,6 +25,19 @@ pub const MAX_REQUEST_BYTES: u64 = 32 << 20;
 /// parts (extensions Section 10). A node without a cold store sends none.
 pub const MAX_SNAPSHOT_BYTES: u64 = 1 << 30;
 
+/// The packed-snapshot limit of an Ursula node with a cold store,
+/// `Ursula-Max-Packed-Snapshot-Bytes` (24 GiB): the most bytes a packed
+/// snapshot's index and the packs it lists may hold, and the most bytes of
+/// pending packs a stream may hold (extensions Sections 2.6 and 10).
+pub const MAX_PACKED_SNAPSHOT_BYTES: u64 = 24 << 30;
+
+/// The packed-snapshot limit of an Ursula node without a cold store (32
+/// MiB), which holds parts, packs and indexes inline in replicated state.
+pub const MAX_INLINE_PACKED_SNAPSHOT_BYTES: u64 = 32 << 20;
+
+/// The most pending packs a stream may hold, `Ursula-Max-Pending-Packs`.
+pub const MAX_PENDING_PACKS: u64 = 4096;
+
 /// The slowest pace at which a node is expected to store or copy the bytes
 /// a request makes it write before it answers (8 MiB/s): a body it writes
 /// to object storage whole, or the parts a commit copies. Whoever waits for
@@ -48,9 +61,12 @@ pub fn answer_allowance(body_bytes: u64, commit: Option<PartCount>) -> Duration 
 pub enum SizeLimit {
     /// `Ursula-Max-Request-Bytes`: a request body exceeded it.
     Request(u64),
-    /// `Ursula-Max-Snapshot-Bytes`: a snapshot assembled from parts
-    /// exceeded it.
+    /// `Ursula-Max-Snapshot-Bytes`: a snapshot assembled from parts, or a
+    /// pack batch, exceeded it.
     Snapshot(u64),
+    /// `Ursula-Max-Packed-Snapshot-Bytes`: a packed snapshot's index and
+    /// packs exceeded it.
+    PackedSnapshot(u64),
 }
 
 impl SizeLimit {
@@ -60,7 +76,7 @@ impl SizeLimit {
     /// The limit, in bytes.
     pub fn bytes(self) -> u64 {
         match self {
-            Self::Request(bytes) | Self::Snapshot(bytes) => bytes,
+            Self::Request(bytes) | Self::Snapshot(bytes) | Self::PackedSnapshot(bytes) => bytes,
         }
     }
 
@@ -68,7 +84,7 @@ impl SizeLimit {
     pub fn error_code(self) -> ErrorCode {
         match self {
             Self::Request(_) => ErrorCode::RequestTooLarge,
-            Self::Snapshot(_) => ErrorCode::SnapshotTooLarge,
+            Self::Snapshot(_) | Self::PackedSnapshot(_) => ErrorCode::SnapshotTooLarge,
         }
     }
 
@@ -76,6 +92,7 @@ impl SizeLimit {
         match self {
             Self::Request(_) => names::URSULA_MAX_REQUEST_BYTES,
             Self::Snapshot(_) => names::URSULA_MAX_SNAPSHOT_BYTES,
+            Self::PackedSnapshot(_) => names::URSULA_MAX_PACKED_SNAPSHOT_BYTES,
         }
     }
 
@@ -89,21 +106,24 @@ impl SizeLimit {
         if status != Self::STATUS {
             return Ok(None);
         }
-        let [request, snapshot] = fields::collect(headers, [
+        let [request, snapshot, packed] = fields::collect(headers, [
             names::URSULA_MAX_REQUEST_BYTES,
             names::URSULA_MAX_SNAPSHOT_BYTES,
+            names::URSULA_MAX_PACKED_SNAPSHOT_BYTES,
         ])?;
-        match (
-            fields::decimal(names::URSULA_MAX_REQUEST_BYTES, request)?,
-            fields::decimal(names::URSULA_MAX_SNAPSHOT_BYTES, snapshot)?,
-        ) {
-            (None, None) => Ok(None),
-            (Some(bytes), None) => Ok(Some(Self::Request(bytes))),
-            (None, Some(bytes)) => Ok(Some(Self::Snapshot(bytes))),
-            (Some(_), Some(_)) => Err(HeaderError::AmbiguousLimit {
-                first: names::URSULA_MAX_REQUEST_BYTES,
-                second: names::URSULA_MAX_SNAPSHOT_BYTES,
+        let named = [
+            fields::decimal(names::URSULA_MAX_REQUEST_BYTES, request)?.map(Self::Request),
+            fields::decimal(names::URSULA_MAX_SNAPSHOT_BYTES, snapshot)?.map(Self::Snapshot),
+            fields::decimal(names::URSULA_MAX_PACKED_SNAPSHOT_BYTES, packed)?
+                .map(Self::PackedSnapshot),
+        ];
+        let mut named = named.into_iter().flatten();
+        match (named.next(), named.next()) {
+            (Some(first), Some(second)) => Err(HeaderError::AmbiguousLimit {
+                first: first.header_name(),
+                second: second.header_name(),
             }),
+            (first, _) => Ok(first),
         }
     }
 
@@ -180,6 +200,71 @@ impl StagedPartsLimit {
     }
 }
 
+/// The pending-pack bound a `413 Payload Too Large` of a pack batch applied
+/// (extensions Sections 2.6 and 10): the stream's pending packs would
+/// exceed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingPacksLimit {
+    /// `Ursula-Max-Pending-Packs`: a number of packs.
+    Packs(u64),
+    /// `Ursula-Max-Pending-Pack-Bytes`: bytes of pending packs.
+    Bytes(u64),
+}
+
+impl PendingPacksLimit {
+    /// The status of a pending-pack refusal.
+    pub const STATUS: u16 = 413;
+
+    /// The limit: a number of packs or of bytes.
+    pub fn value(self) -> u64 {
+        match self {
+            Self::Packs(value) | Self::Bytes(value) => value,
+        }
+    }
+
+    /// The code of the refusal's error body.
+    pub fn error_code(self) -> ErrorCode {
+        ErrorCode::PendingPacksLimit
+    }
+
+    pub fn header_name(self) -> &'static str {
+        match self {
+            Self::Packs(_) => names::URSULA_MAX_PENDING_PACKS,
+            Self::Bytes(_) => names::URSULA_MAX_PENDING_PACK_BYTES,
+        }
+    }
+
+    /// Parses the bound a `413` names. `Ok(None)` for any other status, and
+    /// for a `413` that names no pending-pack bound.
+    pub fn parse<'a, I>(status: u16, headers: I) -> Result<Option<Self>, HeaderError>
+    where I: IntoIterator<Item = (&'a str, &'a [u8])> {
+        if status != Self::STATUS {
+            return Ok(None);
+        }
+        let [packs, bytes] = fields::collect(headers, [
+            names::URSULA_MAX_PENDING_PACKS,
+            names::URSULA_MAX_PENDING_PACK_BYTES,
+        ])?;
+        match (
+            fields::decimal(names::URSULA_MAX_PENDING_PACKS, packs)?,
+            fields::decimal(names::URSULA_MAX_PENDING_PACK_BYTES, bytes)?,
+        ) {
+            (None, None) => Ok(None),
+            (Some(packs), None) => Ok(Some(Self::Packs(packs))),
+            (None, Some(bytes)) => Ok(Some(Self::Bytes(bytes))),
+            (Some(_), Some(_)) => Err(HeaderError::AmbiguousLimit {
+                first: names::URSULA_MAX_PENDING_PACKS,
+                second: names::URSULA_MAX_PENDING_PACK_BYTES,
+            }),
+        }
+    }
+
+    /// Emits the header that names the bound.
+    pub fn render(self, mut emit: impl FnMut(&'static str, &str)) {
+        emit(self.header_name(), &self.value().to_string());
+    }
+}
+
 /// The `Ursula-Max-Request-Bytes` an intermediary forwards on a response
 /// that carries it (Section 10): the smaller of the received value and
 /// `limit`, the intermediary's own limit for the request. `Ok(None)` when the
@@ -194,6 +279,7 @@ where I: IntoIterator<Item = (&'a str, &'a [u8])> {
 
 #[cfg(test)]
 mod tests {
+    use super::PendingPacksLimit;
     use super::SizeLimit;
     use super::StagedPartsLimit;
     use super::lowered_request_limit;
@@ -228,6 +314,7 @@ mod tests {
             SizeLimit::Request(0),
             SizeLimit::Snapshot(1_073_741_824),
             SizeLimit::Snapshot(u64::MAX),
+            SizeLimit::PackedSnapshot(25_769_803_776),
         ] {
             let mut pairs = Vec::new();
             limit.render(|name, value| pairs.push((name, value.to_owned())));
@@ -293,6 +380,53 @@ mod tests {
         ] {
             assert_eq!(parse(pairs), Err(expected), "{pairs:?}");
         }
+    }
+
+    #[test]
+    fn a_packed_snapshot_limit_is_one_more_size_limit() {
+        assert_eq!(
+            parse(&[
+                ("ursula-max-snapshot-bytes", "1"),
+                ("ursula-max-packed-snapshot-bytes", "2"),
+            ]),
+            Err(HeaderError::AmbiguousLimit {
+                first: "ursula-max-snapshot-bytes",
+                second: "ursula-max-packed-snapshot-bytes",
+            })
+        );
+        // A pending-pack bound is not a size limit of the body.
+        assert_eq!(parse(&[("ursula-max-pending-packs", "4096")]), Ok(None));
+    }
+
+    #[test]
+    fn pending_pack_limits_round_trip() {
+        for limit in [
+            PendingPacksLimit::Packs(4096),
+            PendingPacksLimit::Bytes(25_769_803_776),
+        ] {
+            let mut pairs = Vec::new();
+            limit.render(|name, value| pairs.push((name, value.to_owned())));
+            let pairs: Vec<(&str, &[u8])> = pairs
+                .iter()
+                .map(|(name, value)| (*name, value.as_bytes()))
+                .collect();
+            assert_eq!(
+                PendingPacksLimit::parse(413, pairs.iter().copied()),
+                Ok(Some(limit))
+            );
+            assert_eq!(SizeLimit::parse(413, pairs.iter().copied()), Ok(None));
+            assert_eq!(PendingPacksLimit::parse(429, pairs), Ok(None));
+        }
+        assert_eq!(
+            PendingPacksLimit::parse(413, [
+                ("ursula-max-pending-packs", b"1".as_slice()),
+                ("ursula-max-pending-pack-bytes", b"2".as_slice()),
+            ]),
+            Err(HeaderError::AmbiguousLimit {
+                first: "ursula-max-pending-packs",
+                second: "ursula-max-pending-pack-bytes",
+            })
+        );
     }
 
     #[test]

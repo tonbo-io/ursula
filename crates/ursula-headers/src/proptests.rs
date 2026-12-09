@@ -32,9 +32,18 @@ use crate::immutable::ImmutableSnapshotRead;
 use crate::immutable::OriginScheme;
 use crate::immutable::ReadOrigin;
 use crate::immutable::ResourceKind;
+use crate::limit::PendingPacksLimit;
 use crate::limit::SizeLimit;
 use crate::limit::StagedPartsLimit;
 use crate::names;
+use crate::packs::IndexManifest;
+use crate::packs::PACK_TRAILER_FIXED_BYTES;
+use crate::packs::PackBatchConsumed;
+use crate::packs::PackBatchKey;
+use crate::packs::PackBatchManifest;
+use crate::packs::PackTrailer;
+use crate::packs::PackedCommit;
+use crate::packs::PacksStaged;
 use crate::refusal::IncarnationMismatch;
 use crate::refusal::StreamClosedConflict;
 use crate::request::IncarnationPrecondition;
@@ -345,12 +354,19 @@ const NAMES: [&str; 35] = [
     names::STREAM_SNAPSHOT_DIGEST,
     names::STREAM_SNAPSHOT_PART,
     names::STREAM_SNAPSHOT_PARTS,
+    names::STREAM_SNAPSHOT_PACK_BATCH,
+    names::STREAM_SNAPSHOT_PACK_BATCH_STATE,
+    names::STREAM_SNAPSHOT_PACKS,
+    names::STREAM_SNAPSHOT_BASE,
     names::STREAM_IMMUTABLE,
     names::STREAM_READ_ORIGIN,
     names::URSULA_PROTOCOL,
     names::URSULA_CLUSTER_ID,
     names::URSULA_MAX_REQUEST_BYTES,
     names::URSULA_MAX_SNAPSHOT_BYTES,
+    names::URSULA_MAX_PACKED_SNAPSHOT_BYTES,
+    names::URSULA_MAX_PENDING_PACKS,
+    names::URSULA_MAX_PENDING_PACK_BYTES,
     names::URSULA_MAX_STAGED_PARTS,
     names::URSULA_MAX_STAGED_BYTES,
     names::X_URSULA_RAFT_LEADER_ID,
@@ -554,6 +570,7 @@ proptest! {
         limit in prop_oneof![
             any::<u64>().prop_map(SizeLimit::Request),
             any::<u64>().prop_map(SizeLimit::Snapshot),
+            any::<u64>().prop_map(SizeLimit::PackedSnapshot),
         ],
         routing in routing_answer(),
         current in option::of(incarnation()),
@@ -614,6 +631,13 @@ proptest! {
         let _commit = PartsCommit::parse(fuzz_iter(&headers));
         let _limit = SizeLimit::parse(status, fuzz_iter(&headers));
         let _staged_limit = StagedPartsLimit::parse(status, fuzz_iter(&headers));
+        let _pending_limit = PendingPacksLimit::parse(status, fuzz_iter(&headers));
+        let _batch = PackBatchKey::parse(fuzz_iter(&headers));
+        let _consumed = PackBatchConsumed::parse(status, fuzz_iter(&headers));
+        if let Ok(Some(parsed)) = PackedCommit::parse(fuzz_iter(&headers)) {
+            let pairs = rendered(|emit| parsed.render(emit));
+            prop_assert_eq!(PackedCommit::parse(iter(&pairs)), Ok(Some(parsed)));
+        }
         let _routing = RoutingAnswer::parse(status, fuzz_iter(&headers));
         let _mismatch = IncarnationMismatch::parse(status, fuzz_iter(&headers));
         let _closed = StreamClosedConflict::parse(status, fuzz_iter(&headers));
@@ -645,6 +669,48 @@ proptest! {
         if let Ok(manifest) = PartsManifest::parse(count, &body) {
             prop_assert_eq!(manifest.count(), count);
             prop_assert_eq!(manifest.render().into_bytes(), body);
+        }
+    }
+
+    #[test]
+    fn pack_bodies_never_panic_and_round_trip(
+        body in prop_oneof![
+            vec(any::<u8>(), 0..256),
+            vec(
+                prop_oneof![
+                    Just(b'\n'), Just(b' '), Just(b'a'), Just(b'b'), Just(b'1'), Just(b'2'),
+                    Just(b'p'), Just(b'c'), Just(b'k'), Just(b'i'), Just(b'n'), Just(b'd'),
+                    Just(b'e'), Just(b'x'),
+                ],
+                0..64,
+            ),
+        ],
+    ) {
+        if let Ok(batch) = PackBatchManifest::parse(&body) {
+            prop_assert_eq!(batch.render().into_bytes(), body.clone());
+        }
+        if let Ok(index) = IndexManifest::parse(&body) {
+            prop_assert_eq!(index.render().into_bytes(), body.clone());
+        }
+        if let Ok(staged) = PacksStaged::parse(&body) {
+            prop_assert_eq!(staged.render().into_bytes(), body.clone());
+        }
+        let len = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        let end = body
+            .len()
+            .checked_sub(PACK_TRAILER_FIXED_BYTES)
+            .and_then(|start| body.get(start..))
+            .and_then(|end| <[u8; PACK_TRAILER_FIXED_BYTES]>::try_from(end).ok());
+        if let Some(end) = end
+            && let Ok(located) = PackTrailer::locate(&end, len)
+        {
+            let start = body.len().saturating_sub(usize::try_from(located.trailer_len()).unwrap_or(usize::MAX));
+            let entries = body
+                .get(start..start.saturating_add(usize::try_from(located.entries_len).unwrap_or(0)))
+                .unwrap_or_default();
+            if let Ok(trailer) = PackTrailer::parse(located, entries) {
+                prop_assert_eq!(trailer.render(), body.get(start..).unwrap_or_default().to_vec());
+            }
         }
     }
 

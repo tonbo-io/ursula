@@ -19,15 +19,17 @@ use crate::model::PendingPack;
 use crate::model::StreamPackState;
 use crate::usage::StreamEnd;
 
-/// The most packs one packed snapshot lists, and one batch creates.
-pub const MAX_SNAPSHOT_PACKS: usize = 4096;
+/// The most packs one packed snapshot lists, and one batch creates
+/// (`ursula_headers::MAX_SNAPSHOT_PACKS`).
+pub const MAX_SNAPSHOT_PACKS: usize = ursula_headers::MAX_SNAPSHOT_PACKS as usize;
 
-/// The most pending packs a stream holds.
-pub const MAX_PENDING_PACKS: usize = 4096;
+/// The most pending packs a stream holds (`ursula_headers::MAX_PENDING_PACKS`).
+pub const MAX_PENDING_PACKS: usize = ursula_headers::MAX_PENDING_PACKS as usize;
 
 /// The most bytes a packed snapshot's index and the packs it lists hold
-/// (decision D4: twice a 10 GiB promise plus slack).
-pub const MAX_PACKED_SNAPSHOT_BYTES: u64 = 24 * 1024 * 1024 * 1024;
+/// (decision D4: twice a 10 GiB promise plus slack;
+/// `ursula_headers::MAX_PACKED_SNAPSHOT_BYTES`).
+pub const MAX_PACKED_SNAPSHOT_BYTES: u64 = ursula_headers::MAX_PACKED_SNAPSHOT_BYTES;
 
 /// The most bytes of a stream's pending packs: equal to
 /// [`MAX_PACKED_SNAPSHOT_BYTES`], so every publish within that bound can
@@ -37,7 +39,7 @@ pub const MAX_PENDING_PACK_BYTES: u64 = MAX_PACKED_SNAPSHOT_BYTES;
 /// The most bytes a stream holds inline for packed snapshots on a node
 /// without a cold backend: its pending packs, and separately a packed
 /// snapshot's inline index and packs.
-pub const MAX_INLINE_PACKED_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_INLINE_PACKED_BYTES: u64 = ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES;
 
 /// The consumed batch keys a stream remembers.
 pub const CONSUMED_BATCH_RING: usize = 1024;
@@ -57,20 +59,14 @@ pub(super) struct PackedPublish {
     pub pack_ids: Vec<String>,
 }
 
-/// A batch key: 32 lowercase hexadecimal characters.
+/// A batch key, by the protocol's one grammar.
 pub(super) fn is_batch_key(key: &str) -> bool {
-    key.len() == 32
-        && key
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    ursula_headers::PackBatchKey::valid(key.as_bytes())
 }
 
-/// A pack id: 1 to 64 visible ASCII characters other than `/`.
+/// A pack id, by the protocol's one grammar.
 pub(super) fn is_pack_id(id: &str) -> bool {
-    (1..=64).contains(&id.len())
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_graphic() && byte != b'/')
+    ursula_headers::PackId::valid(id.as_bytes())
 }
 
 fn invalid(message: impl Into<String>) -> StreamResponse {
