@@ -21,6 +21,7 @@ thiserror = { workspace = true }
 slotmap = { workspace = true }
 ursula-shard = { workspace = true }
 ursula-proto = { workspace = true }
+ursula-headers = { workspace = true }
 
 [target.'cfg(madsim)'.dependencies]
 madsim = { workspace = true }

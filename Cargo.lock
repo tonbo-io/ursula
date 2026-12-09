@@ -4426,6 +4426,7 @@ dependencies = [
  "serde_json",
  "slotmap",
  "thiserror 1.0.69",
+ "ursula-headers",
  "ursula-proto",
  "ursula-shard",
 ]

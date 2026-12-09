@@ -64,6 +64,19 @@ pub const STREAM_READ_ORIGIN: &str = "stream-read-origin";
 pub const STREAM_SNAPSHOT_PART: &str = "stream-snapshot-part";
 /// The number of parts a snapshot commit lists. Request.
 pub const STREAM_SNAPSHOT_PARTS: &str = "stream-snapshot-parts";
+/// A pack batch's key. Request of `PUT {stream}/snapshot/packs`.
+pub const STREAM_SNAPSHOT_PACK_BATCH: &str = "stream-snapshot-pack-batch";
+/// `consumed` on the `409` of a pack batch whose key is consumed.
+pub const STREAM_SNAPSHOT_PACK_BATCH_STATE: &str = "stream-snapshot-pack-batch-state";
+/// The number of packs a packed snapshot lists: a packed commit's request,
+/// and the read of a packed snapshot's index.
+pub const STREAM_SNAPSHOT_PACKS: &str = "stream-snapshot-packs";
+/// The offset of the latest snapshot whose packs a packed commit keeps.
+/// Request.
+pub const STREAM_SNAPSHOT_BASE: &str = "stream-snapshot-base";
+/// Seconds to wait before a retry: on a `503`, and on the `409` of a pack
+/// batch key the server can no longer tell from a new batch.
+pub const RETRY_AFTER: &str = "retry-after";
 
 /// The version of the Ursula protocol contract. Every HEAD.
 pub const URSULA_PROTOCOL: &str = "ursula-protocol";
@@ -75,6 +88,14 @@ pub const URSULA_MAX_REQUEST_BYTES: &str = "ursula-max-request-bytes";
 /// The largest snapshot the server accepts in parts. HEAD with a cold store,
 /// and a `413` that applied it.
 pub const URSULA_MAX_SNAPSHOT_BYTES: &str = "ursula-max-snapshot-bytes";
+/// The most bytes a packed snapshot's index and packs may hold. Every HEAD of
+/// a stream, and a `413` that applied it.
+pub const URSULA_MAX_PACKED_SNAPSHOT_BYTES: &str = "ursula-max-packed-snapshot-bytes";
+/// The most pending packs a stream may hold. A `413` that applied it.
+pub const URSULA_MAX_PENDING_PACKS: &str = "ursula-max-pending-packs";
+/// The most bytes of pending packs a stream may hold. A `413` that applied
+/// it.
+pub const URSULA_MAX_PENDING_PACK_BYTES: &str = "ursula-max-pending-pack-bytes";
 /// The most snapshot parts a stream may hold staged and unused. A `429` that
 /// applied it.
 pub const URSULA_MAX_STAGED_PARTS: &str = "ursula-max-staged-parts";
