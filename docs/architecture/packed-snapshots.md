@@ -282,7 +282,8 @@ Unchanged: single writer by claims, the output gate, L1 to L5, F1 to F3, the `41
 | corrupt pack bytes | crc32c or zstd checksum fails, the read is retried, then `IOERR_READ` | segment checks |
 | history event during a fill | `412`: history path | [History](sqlite-vfs.md#history) |
 | a fenced owner's snapshot thread publishes | `409` superseded | apply rules; only the new owner's snapshots are later |
-| too many packs or stored bytes | `413` naming the bound | compaction, sized against the bound |
+| a commit naming more than 4,096 packs | `400`: the count is malformed | compaction keeps the count far below it |
+| too many stored bytes in a commit, or too many pending packs or pending bytes | `413` naming the bound | compaction, sized against the bound |
 | disk full during a fill | the fill fails, the read returns `IOERR_READ`, nothing marked | page map order |
 
 ## Test plan
