@@ -974,7 +974,7 @@ pub(crate) enum ProposalFence {
 
 /// The committed leader OpenRaft must still find when it takes `command`
 /// under `fence`, if any. A command that names as new an object this node
-/// uploaded ([`ursula_runtime::uploaded_object`]) but carries no fence is a
+/// uploaded ([`ursula_runtime::uploaded_objects`]) but carries no fence is a
 /// bug of its proposer: it is refused before proposal and logged, so its
 /// uploader deletes the object rather than commit it under another
 /// leadership. Both the single write and the batch path ask here.
@@ -989,7 +989,7 @@ pub(crate) fn proposal_leader(
     }
     // A meta command names no object.
     let uploaded = match command {
-        RaftCommand::Stream(command) => ursula_runtime::uploaded_object(command),
+        RaftCommand::Stream(command) => ursula_runtime::uploaded_objects(command).first().copied(),
         RaftCommand::Meta(_) => None,
     };
     match (fence, uploaded) {

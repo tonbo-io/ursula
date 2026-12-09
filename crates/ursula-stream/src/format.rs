@@ -191,7 +191,7 @@
 //! pages and the cold key layout), in encoding and in meaning. It is the
 //! format epoch that last changed one of them, so it never exceeds
 //! [`FORMAT_EPOCH`]. Backup format 4 is written by 0.8, backup format 5 by
-//! 0.9, 0.10 and 0.11. From backup format 5 on, a group object's first field
+//! 0.9, 0.10 and 0.11, backup format 8 by 0.12, whose snapshots carry packs. From backup format 5 on, a group object's first field
 //! is its backup format.
 //!
 //! Policy:
@@ -209,9 +209,9 @@
 //!   `ursulactl` backup and restore when its backup format is this binary's,
 //!   and otherwise by export and re-import through the applications that own
 //!   it. Neither the server nor `ursulactl` converts it. 0.12 refuses every
-//!   epoch-7 data directory, object-storage prefix, peer and group snapshot.
-//!   It restores backups of backup format 5, which epochs 6, 7 and 8 did not
-//!   change.
+//!   epoch-7 data directory, object-storage prefix, peer and group snapshot,
+//!   and every backup of backup format 5: data moves from 0.11 by export and
+//!   re-import.
 //! - Epoch 2 was frozen when 0.6.0 was tagged, epoch 3 when 0.7.0 was tagged,
 //!   epoch 4 when 0.8.0 was tagged, epoch 5 when 0.9.0 was tagged, epoch 6
 //!   when 0.10.0 was tagged, epoch 7 when 0.11.0 was tagged. Epoch 8 is
@@ -225,14 +225,14 @@ pub const FORMAT_EPOCH: u32 = 8;
 
 /// The backup format this binary reads and writes: the format epoch that last
 /// changed what a backup holds.
-pub const BACKUP_FORMAT_VERSION: u32 = 5;
+pub const BACKUP_FORMAT_VERSION: u32 = 8;
 
 const _: () = assert!(BACKUP_FORMAT_VERSION <= FORMAT_EPOCH);
 
 /// The text of every refusal of data of another format epoch:
 /// `{subject} {found}`, the epoch this binary reads, that nothing converts
 /// between epochs, and how data moves instead: by backup and restore when
-/// its backup format is this binary's, as epoch-6 data's is, and otherwise
+/// its backup format is this binary's, and otherwise
 /// by export and re-import. Messages name epochs, never the binary's own
 /// crate version.
 pub fn format_epoch_refusal(subject: &str, found: &str) -> String {

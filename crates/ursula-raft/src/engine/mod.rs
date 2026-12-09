@@ -1109,7 +1109,7 @@ impl RaftGroupEngine {
             UploadFence::Leader(leader) => {
                 #[cfg(madsim)]
                 {
-                    if let Some(object) = ursula_runtime::uploaded_object(&command) {
+                    for object in ursula_runtime::uploaded_objects(&command) {
                         ursula_runtime::cold_uploads::fence_ledger::note_proposed(object, leader);
                     }
                 }

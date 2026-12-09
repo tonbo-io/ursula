@@ -330,6 +330,104 @@ pub struct StreamVisibleSnapshot {
     pub digest: String,
     /// Cold-tier object holding the whole body (bounded-state F16). `payload_len` is the body length.
     pub object: Option<ExternalPayloadRef>,
+    /// The packs a packed snapshot's index names, in the order of its
+    /// trailer. Empty for a snapshot that is one body.
+    pub packs: Vec<PackRef>,
+}
+
+/// One immutable pack of a packed snapshot: its logical id, unique within
+/// the stream's incarnation and never reused in it, and where its bytes are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackRef {
+    pub id: String,
+    pub body: PackBody,
+}
+
+/// Where a pack's bytes are: a cold-tier object, or inline in replicated
+/// state on a node without a cold backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PackBody {
+    Object(ExternalPayloadRef),
+    Inline(Vec<u8>),
+}
+
+impl PackRef {
+    /// The pack's length in bytes.
+    pub fn size(&self) -> u64 {
+        match &self.body {
+            PackBody::Object(object) => object.payload_len,
+            PackBody::Inline(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        }
+    }
+
+    /// The bytes the pack holds inline in replicated state.
+    pub fn inline_len(&self) -> u64 {
+        match &self.body {
+            PackBody::Object(_) => 0,
+            PackBody::Inline(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        }
+    }
+
+    /// The cold-tier path of the pack's object, if it has one.
+    pub fn object_path(&self) -> Option<&str> {
+        match &self.body {
+            PackBody::Object(object) => Some(object.s3_path.as_str()),
+            PackBody::Inline(_) => None,
+        }
+    }
+}
+
+/// A pack a batch created that no snapshot names yet. It carries its
+/// batch's receipt: the batch key, its place in the batch and the batch's
+/// pack count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPack {
+    pub pack: PackRef,
+    pub batch: String,
+    pub place: u16,
+    pub batch_len: u16,
+    pub expires_at_ms: u64,
+}
+
+/// A batch key whose last pending pack left, with the `now_ms` of the
+/// replicated command that consumed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsumedBatch {
+    pub batch: String,
+    pub consumed_at_ms: u64,
+}
+
+/// A stream's pack staging state: its pending packs, the ring of the most
+/// recently consumed batch keys and the floor of the keys the ring forgot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamPackState {
+    pub pending: Vec<PendingPack>,
+    pub consumed: std::collections::VecDeque<ConsumedBatch>,
+    /// The latest consumption time of a key the ring forgot, a running
+    /// maximum. `None` while the ring forgot none.
+    pub batch_floor_ms: Option<u64>,
+}
+
+impl StreamPackState {
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.consumed.is_empty() && self.batch_floor_ms.is_none()
+    }
+
+    /// The bytes of the pending packs.
+    pub fn pending_bytes(&self) -> u64 {
+        self.pending
+            .iter()
+            .map(|pending| pending.pack.size())
+            .fold(0, u64::saturating_add)
+    }
+
+    /// The pending bytes held inline in replicated state.
+    pub fn pending_inline_bytes(&self) -> u64 {
+        self.pending
+            .iter()
+            .map(|pending| pending.pack.inline_len())
+            .fold(0, u64::saturating_add)
+    }
 }
 
 /// Incremental form of the snapshot digest: BLAKE3 over the content type's

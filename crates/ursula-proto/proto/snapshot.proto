@@ -159,6 +159,41 @@ message StreamSnapshotEntryV1 {
   // The version's usage (F20). Required: a stream frame without it is
   // refused as corruption.
   StreamUsageV1 usage = 24;
+  // Pending packs, batch receipts and the consumed ring of packed
+  // snapshots. Absent for a stream that never staged a pack.
+  StreamPackStateV1 packs = 25;
+}
+
+// A stream's pack staging state (docs/architecture/packed-snapshots.md).
+message StreamPackStateV1 {
+  repeated PendingPackV1 pending = 1;
+  // Oldest first.
+  repeated ConsumedBatchV1 consumed = 2;
+  // The latest consumption time of a key the ring forgot. Absent while it
+  // forgot none.
+  optional uint64 batch_floor_ms = 3;
+}
+
+message PendingPackV1 {
+  PackRefV1 pack = 1;
+  string batch = 2;
+  uint32 place = 3;
+  uint32 batch_len = 4;
+  uint64 expires_at_ms = 5;
+}
+
+message ConsumedBatchV1 {
+  string batch = 1;
+  uint64 consumed_at_ms = 2;
+}
+
+// A pack: its id and its bytes, in a cold-tier object or inline.
+message PackRefV1 {
+  string id = 1;
+  oneof body {
+    ExternalPayloadRefV1 object = 2;
+    bytes inline = 3;
+  }
 }
 
 // A live version's usage (F20).
@@ -270,6 +305,8 @@ message StreamVisibleSnapshotV1 {
   // Cold-tier object holding the whole body (bounded-state F16). Absent for
   // inline snapshots.
   ExternalPayloadRefV1 object = 5;
+  // The packs a packed snapshot's index lists, in the order of its trailer.
+  repeated PackRefV1 packs = 6;
 }
 
 message ProducerSnapshotV1 {

@@ -676,7 +676,9 @@ impl InMemoryGroupEngine {
                 context,
             )),
             other @ (StreamResponse::BucketCreated { .. }
-            | StreamResponse::BucketAlreadyExists { .. }) => Err(GroupEngineError::Infra(
+            | StreamResponse::BucketAlreadyExists { .. }
+            | StreamResponse::PacksStaged { .. }
+            | StreamResponse::PendingPacksExpired { .. }) => Err(GroupEngineError::Infra(
                 GroupInfraError::UnexpectedResponse {
                     expected,
                     actual: ResponseKind::from(&other),
@@ -2341,6 +2343,9 @@ fn command_stream_id(command: &StreamCommand) -> Option<BucketStreamId> {
         | StreamCommand::AppendExternal { stream_id, .. }
         | StreamCommand::PublishSnapshot { stream_id, .. }
         | StreamCommand::PublishSnapshotExternal { stream_id, .. }
+        | StreamCommand::PublishSnapshotPacked { stream_id, .. }
+        | StreamCommand::StagePacks { stream_id, .. }
+        | StreamCommand::ExpirePendingPacks { stream_id, .. }
         | StreamCommand::AdvanceRetention { stream_id, .. }
         | StreamCommand::TouchStreamAccess { stream_id, .. }
         | StreamCommand::FlushCold { stream_id, .. }

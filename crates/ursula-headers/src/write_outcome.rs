@@ -476,7 +476,9 @@ pub fn proves_refusal(status: u16, code: &ErrorCode) -> bool {
         | ErrorCode::LiveReadsExhausted
         | ErrorCode::UploadsExhausted
         | ErrorCode::UploadBytesExhausted
-        | ErrorCode::StagedPartsLimit => None,
+        | ErrorCode::StagedPartsLimit
+        | ErrorCode::PackBatchConsumed
+        | ErrorCode::PendingPacksLimit => None,
     };
     proving_status == Some(status)
 }

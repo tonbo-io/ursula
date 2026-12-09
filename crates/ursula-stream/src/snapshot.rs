@@ -11,6 +11,7 @@ use crate::model::HotPayloadSegment;
 use crate::model::ObjectPayloadRef;
 use crate::model::ProducerSnapshot;
 use crate::model::StreamMetadata;
+use crate::model::StreamPackState;
 use crate::model::StreamVisibleSnapshot;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +143,8 @@ pub struct StreamSnapshotEntry {
     /// Independent destructive-retention floor.
     pub retained_offset: u64,
     pub visible_snapshot: Option<StreamVisibleSnapshot>,
+    /// Pending packs, batch receipts and the consumed ring.
+    pub packs: StreamPackState,
     pub producer_states: Vec<ProducerSnapshot>,
     /// The stream's epoch floor: the highest epoch of any producer record it
     /// retired.

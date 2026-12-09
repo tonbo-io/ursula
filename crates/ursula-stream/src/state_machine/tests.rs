@@ -2633,6 +2633,7 @@ fn snapshot_entry(
         cold_chunks: Vec::new(),
         external_segments: Vec::new(),
         visible_snapshot: None,
+        packs: crate::model::StreamPackState::default(),
         producer_states,
         retired_epoch_watermark: None,
         history: 0,

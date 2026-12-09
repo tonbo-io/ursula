@@ -129,7 +129,16 @@ pub use self::flush_planner::ColdFlushPass;
 pub use self::flush_planner::ColdFlushPassRequest;
 pub use self::flush_planner::ColdFlushPlanStats;
 pub use self::flush_planner::ColdFlushPressure;
+pub use self::packs::CONSUMED_BATCH_RING;
+pub use self::packs::MAX_INLINE_PACKED_BYTES;
+pub use self::packs::MAX_PACKED_SNAPSHOT_BYTES;
+pub use self::packs::MAX_PENDING_PACK_BYTES;
+pub use self::packs::MAX_PENDING_PACKS;
+pub use self::packs::MAX_SNAPSHOT_PACKS;
+pub use self::packs::PACK_BATCH_FLOOR_MARGIN_MS;
+pub use self::packs::PENDING_PACK_TTL_MS;
 mod lifecycle;
+mod packs;
 mod persist;
 mod producer_record;
 mod producers;
@@ -238,6 +247,9 @@ struct StreamSlot {
     cold: StreamColdState,
     retained_offset: u64,
     visible_snapshot: Option<StreamVisibleSnapshot>,
+    /// Pending packs, batch receipts and the consumed ring of packed
+    /// snapshots.
+    packs: crate::model::StreamPackState,
     producers: HashMap<String, ProducerState>,
     /// The highest epoch of any producer record the stream retired: its
     /// epoch floor (#581 section 2.3). `None` when it never retired one.
@@ -584,6 +596,7 @@ impl StreamStateMachine {
                 cold::SnapshotBody::Inline(payload.into()),
                 now_ms,
                 expected_incarnation,
+                None,
             ),
             StreamCommand::PublishSnapshotExternal {
                 stream_id,
@@ -600,7 +613,47 @@ impl StreamStateMachine {
                 cold::SnapshotBody::Object { object, digest },
                 now_ms,
                 expected_incarnation,
+                None,
             ),
+            StreamCommand::StagePacks {
+                stream_id,
+                batch,
+                packs,
+                oldest_part_ms,
+                now_ms,
+            } => self.stage_packs(stream_id, batch, packs, oldest_part_ms, now_ms),
+            StreamCommand::ExpirePendingPacks { stream_id, now_ms } => {
+                self.expire_pending_packs(stream_id, now_ms)
+            }
+            StreamCommand::PublishSnapshotPacked {
+                stream_id,
+                snapshot_offset,
+                content_type,
+                index,
+                index_object,
+                digest,
+                base,
+                pack_ids,
+                now_ms,
+                expected_incarnation,
+            } => {
+                let body = match index_object {
+                    Some(object) => cold::SnapshotBody::Object { object, digest },
+                    None => cold::SnapshotBody::InlineKeyed {
+                        payload: index.into(),
+                        digest,
+                    },
+                };
+                self.publish_snapshot(
+                    stream_id,
+                    snapshot_offset,
+                    content_type,
+                    body,
+                    now_ms,
+                    expected_incarnation,
+                    Some(packs::PackedPublish { base, pack_ids }),
+                )
+            }
             StreamCommand::AdvanceRetention {
                 stream_id,
                 retained_offset,
@@ -896,6 +949,8 @@ mod external_locators_tests;
 mod history_tests;
 #[cfg(test)]
 mod hygiene_tests;
+#[cfg(test)]
+mod packs_tests;
 #[cfg(test)]
 mod producer_record_tests;
 #[cfg(test)]

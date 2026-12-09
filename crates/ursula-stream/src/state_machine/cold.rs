@@ -25,6 +25,12 @@ pub const RETENTION_COLD_GC_GRACE_MS: u64 = 300_000;
 /// object with the digest its proposer computed (F16).
 pub(super) enum SnapshotBody {
     Inline(Vec<u8>),
+    /// Inline bytes with the digest the proposer named: the publish is
+    /// answered from that key first, and the bytes must match it.
+    InlineKeyed {
+        payload: Vec<u8>,
+        digest: String,
+    },
     Object {
         object: super::ExternalPayloadRef,
         digest: String,
@@ -106,6 +112,7 @@ impl StreamStateMachine {
         body: SnapshotBody,
         now_ms: u64,
         expected_incarnation: Option<u64>,
+        packed: Option<super::packs::PackedPublish>,
     ) -> StreamResponse {
         if let Err(response) = self.validate_stream_scope(&stream_id) {
             return response;
@@ -151,11 +158,13 @@ impl StreamStateMachine {
                 tail_offset,
             );
         }
+        let keyed_inline = matches!(body, SnapshotBody::InlineKeyed { .. });
         let (payload, object, digest) = match body {
             SnapshotBody::Inline(payload) => {
                 let digest = super::snapshot_digest(&content_type, &payload);
                 (payload, None, digest)
             }
+            SnapshotBody::InlineKeyed { payload, digest } => (payload, None, digest),
             SnapshotBody::Object { object, digest } => (Vec::new(), Some(object), digest),
         };
         let current_snapshot = self
@@ -211,6 +220,13 @@ impl StreamStateMachine {
                 );
             }
         }
+        // Answered from its key above; a new keyed body must match its key.
+        if keyed_inline && super::snapshot_digest(&content_type, &payload) != digest {
+            return StreamResponse::error(
+                StreamErrorCode::InvalidSnapshot,
+                "snapshot body does not match its digest",
+            );
+        }
         if let Err(response) = self.check_json_boundary(
             &stream_id,
             snapshot_offset,
@@ -219,25 +235,59 @@ impl StreamStateMachine {
         ) {
             return response;
         }
+        // A packed publish: its packs must be pending or kept from its base,
+        // checked in the order the protocol answers them.
+        let packs = match &packed {
+            Some(packed) => {
+                let (index_len, index_inline) = match &object {
+                    Some(object) => (object.payload_len, false),
+                    None => (u64::try_from(payload.len()).unwrap_or(u64::MAX), true),
+                };
+                match self.check_packed_publish(
+                    &stream_id,
+                    packed,
+                    index_len,
+                    index_inline,
+                    tail_offset,
+                ) {
+                    Ok(packs) => packs,
+                    Err(response) => return response,
+                }
+            }
+            None => Vec::new(),
+        };
+        if packed.is_some() {
+            self.take_published_pending(&stream_id, &packs, now_ms);
+        }
 
-        let superseded = self
+        let slot = self
             .stream_slot_mut(&stream_id)
-            .expect("stream existence checked before snapshot publish")
-            .visible_snapshot
-            .replace(StreamVisibleSnapshot {
-                offset: snapshot_offset,
-                content_type,
-                payload,
-                digest: digest.clone(),
-                object,
-            });
+            .expect("stream existence checked before snapshot publish");
+        let superseded = slot.visible_snapshot.replace(StreamVisibleSnapshot {
+            offset: snapshot_offset,
+            content_type,
+            payload,
+            digest: digest.clone(),
+            object,
+            packs,
+        });
+        // A superseded cold body, and the superseded packs the new snapshot
+        // does not keep, stay readable for the grace, so a read planned
+        // before this publish still finds them (F16, as F14i).
+        let released = superseded.map(|superseded| {
+            let kept = slot
+                .visible_snapshot
+                .as_ref()
+                .map_or(&[][..], |visible| visible.packs.as_slice());
+            let mut paths = super::packs::released_pack_paths(&superseded.packs, kept);
+            paths.extend(superseded.object.map(|object| object.s3_path));
+            paths
+        });
         self.usage_on_size_change(&stream_id);
-        // A superseded cold body stays readable for the grace, so a read
-        // planned before this publish still finds it (F16, as F14i).
-        if let Some(superseded) = superseded.and_then(|snapshot| snapshot.object) {
+        if let Some(paths) = released.filter(|paths| !paths.is_empty()) {
             self.cold_gc.enqueue_after(
                 stream_id.bucket_id.clone(),
-                ColdGcTarget::Paths(vec![superseded.s3_path]),
+                ColdGcTarget::Paths(paths),
                 now_ms.saturating_add(RETENTION_COLD_GC_GRACE_MS),
             );
         }

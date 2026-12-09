@@ -226,6 +226,8 @@ pub enum ResponseKind {
     DeferColdGc,
     OffloadColdRefs,
     Sweep,
+    StagePacks,
+    ExpirePendingPacks,
     /// A state-machine answer that no group write answers.
     BucketCreated,
     BucketAlreadyExists,
@@ -251,7 +253,10 @@ impl ResponseKind {
             }
             StreamCommand::Append { .. } | StreamCommand::AppendExternal { .. } => Self::Append,
             StreamCommand::PublishSnapshot { .. }
-            | StreamCommand::PublishSnapshotExternal { .. } => Self::PublishSnapshot,
+            | StreamCommand::PublishSnapshotExternal { .. }
+            | StreamCommand::PublishSnapshotPacked { .. } => Self::PublishSnapshot,
+            StreamCommand::StagePacks { .. } => Self::StagePacks,
+            StreamCommand::ExpirePendingPacks { .. } => Self::ExpirePendingPacks,
             StreamCommand::AdvanceRetention { .. } => Self::AdvanceRetention,
             StreamCommand::TouchStreamAccess { .. } => Self::TouchStreamAccess,
             StreamCommand::FlushCold { .. } => Self::FlushCold,
@@ -285,6 +290,8 @@ impl From<&StreamResponse> for ResponseKind {
             StreamResponse::ColdFlushed { .. } => Self::FlushCold,
             StreamResponse::ColdCompacted { .. } => Self::CompactCold,
             StreamResponse::SnapshotPublished { .. } => Self::PublishSnapshot,
+            StreamResponse::PacksStaged { .. } => Self::StagePacks,
+            StreamResponse::PendingPacksExpired { .. } => Self::ExpirePendingPacks,
             StreamResponse::RetentionAdvanced { .. } => Self::AdvanceRetention,
             StreamResponse::Accessed { .. } => Self::TouchStreamAccess,
             StreamResponse::ColdGcAcked { .. } => Self::AckColdGc,
@@ -995,6 +1002,9 @@ fn stream_refusal_status(code: StreamErrorCode) -> ErrorStatus {
         | StreamErrorCode::ProducerLimit
         | StreamErrorCode::CreatedAtOutOfRange
         | StreamErrorCode::IncarnationMismatch
-        | StreamErrorCode::HistoryMismatch => ErrorStatus::Permanent,
+        | StreamErrorCode::HistoryMismatch
+        | StreamErrorCode::PackBatchConsumed
+        | StreamErrorCode::PendingPacksLimit
+        | StreamErrorCode::SnapshotTooLarge => ErrorStatus::Permanent,
     }
 }
