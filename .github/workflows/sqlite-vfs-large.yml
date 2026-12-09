@@ -1,0 +1,180 @@
+name: sqlite-vfs large database
+
+# A measurement, not a gate: how a large SQLite database over the VFS behaves on this release, per
+# size of compressed snapshot (clients/sqlite-ursula/test/large.e2e.ts). Three nodes behind a
+# gateway with the request limit given, the CI S3 as the cold store (AWS S3 on main, MinIO on other
+# branches). The job summary holds, per size: import, cold open in an empty cache root before and
+# after a snapshot publish, the owner's commit latencies, and the time from a snapshot falling due
+# to its publication. Only by hand:
+#   gh workflow run sqlite-vfs-large.yml -f sizes="512 1024"
+
+on:
+  workflow_dispatch:
+    inputs:
+      sizes:
+        description: Compressed snapshot sizes in MiB, space separated (the node's limit is 1024)
+        default: "512 1024"
+      max_request_bytes:
+        description: The gateway's request body limit in bytes
+        default: "8388608"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # One job per size, so each stays inside the CI role's one-hour credentials.
+  sizes:
+    name: Sizes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sizes: ${{ steps.sizes.outputs.sizes }}
+    steps:
+      - id: sizes
+        env:
+          SIZES: ${{ github.event.inputs.sizes }}
+        run: |
+          json="$(python3 -c 'import json, os, sys; s = [int(x) for x in os.environ["SIZES"].split()]; assert s and all(0 < x <= 1024 for x in s), s; print(json.dumps(s))')"
+          echo "sizes=$json" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build release ursula and the extension
+    runs-on: runs-on=${{ github.run_id }}/cpu=8/ram=32/family=m7a+m8a/image=ubuntu24-full-x64/extras=s3-cache
+    timeout-minutes: 40
+    env:
+      # Keeps libsqlite3-sys from probing (and linking) a system libsqlite3.
+      SQLITE3_LIB_DIR: /nonexistent
+    steps:
+      # Sends actions/cache to the RunsOn S3 cache.
+      - name: Use the RunsOn cache
+        uses: runs-on/action@17b59092eb37ebfdbb034460892887c09100eaa3 # v2.5.0
+
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+        with:
+          rustflags: ""
+          cache-workspaces: |
+            .
+            clients/sqlite-vfs
+
+      - name: Build
+        run: |
+          cargo build --locked --release -p ursula --bin ursula
+          (cd clients/sqlite-vfs && cargo build --locked --release)
+          mkdir -p out
+          cp target/release/ursula clients/sqlite-vfs/target/release/libsqlite_ursula_vfs.so out/
+
+      - name: Upload
+        uses: actions/upload-artifact@v6
+        with:
+          name: sqlite-vfs-large-bin
+          path: out
+          if-no-files-found: error
+          retention-days: 1
+
+  large:
+    name: Large database (${{ matrix.size }} MiB)
+    needs: [sizes, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        size: ${{ fromJSON(needs.sizes.outputs.sizes) }}
+    runs-on: runs-on=${{ github.run_id }}/cpu=8/ram=32/family=m7a+m8a/image=ubuntu24-full-x64/extras=s3-cache
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # Keeps the job's OIDC request variables out of npm and test processes: a speed bump against
+      # env-scraping code, not a boundary.
+      NO_OIDC: env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN
+    steps:
+      # Sends actions/cache to the RunsOn S3 cache.
+      - name: Use the RunsOn cache
+        uses: runs-on/action@17b59092eb37ebfdbb034460892887c09100eaa3 # v2.5.0
+
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Download
+        uses: actions/download-artifact@v7
+        with:
+          name: sqlite-vfs-large-bin
+          path: ${{ runner.temp }}/bin
+
+      # Before any AWS credential exists.
+      - name: Install and build the package
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/ursula"
+          df -h "$RUNNER_TEMP" /tmp
+          cd clients/sqlite-ursula
+          $NO_OIDC npm ci --ignore-scripts
+          $NO_OIDC npm run build
+
+      # AWS S3 through the CI role (one prefix per job) on main, MinIO on other branches.
+      - name: S3 backend
+        id: s3
+        uses: ./.github/actions/ci-s3
+        with:
+          role-arn: ${{ secrets.URSULA_CI_AWS_ROLE_ARN }}
+          bucket: ${{ secrets.URSULA_CI_S3_BUCKET }}
+          region: ${{ vars.URSULA_CI_S3_REGION || 'us-east-1' }}
+          job-key: large-${{ matrix.size }}
+
+      - name: Measure
+        timeout-minutes: 55
+        env:
+          E2E_SERVER: ursula
+          E2E_NODES: "3"
+          URSULA_COLD: s3
+          E2E_GATEWAY_MAX_REQUEST_BYTES: ${{ github.event.inputs.max_request_bytes }}
+          LARGE_SIZES: ${{ matrix.size }}
+        run: |
+          export E2E_LOG_DIR="$RUNNER_TEMP/large-logs" URSULA_BIN="$RUNNER_TEMP/bin/ursula" SQLITE_URSULA_VFS="$RUNNER_TEMP/bin/libsqlite_ursula_vfs.so"
+          export LARGE_OUT="$E2E_LOG_DIR/large.jsonl"
+          mkdir -p "$E2E_LOG_DIR"
+          cd clients/sqlite-ursula
+          $NO_OIDC npx vitest --run test/large.e2e.ts
+          df -h "$RUNNER_TEMP" /tmp
+
+      # Secret masking covers logs, not artifacts: the node logs can name the bucket.
+      - name: Redact and check the artifact for AWS credentials and identifiers
+        id: leak
+        if: always() && env.URSULA_S3_PREFIX != ''
+        uses: ./.github/actions/ci-s3-artifact-guard
+        with:
+          dir: ${{ runner.temp }}/large-logs
+          role-arn: ${{ secrets.URSULA_CI_AWS_ROLE_ARN }}
+
+      - name: Upload the results and the server logs
+        if: always() && (steps.leak.outcome == 'success' || env.URSULA_S3_PREFIX == '')
+        uses: actions/upload-artifact@v6
+        with:
+          name: sqlite-vfs-large-${{ matrix.size }}
+          path: ${{ runner.temp }}/large-logs
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Delete this job's S3 prefix
+        if: always() && env.URSULA_S3_PREFIX != ''
+        continue-on-error: true
+        timeout-minutes: 10
+        env: { AWS_EC2_METADATA_DISABLED: "true" }
+        run: |
+          case "$URSULA_S3_PREFIX" in ci/*/*) ;; *) echo "::error::refusing to delete '$URSULA_S3_PREFIX'"; exit 1 ;; esac
+          aws s3 rm "s3://$URSULA_S3_BUCKET/$URSULA_S3_PREFIX/" --recursive --only-show-errors
