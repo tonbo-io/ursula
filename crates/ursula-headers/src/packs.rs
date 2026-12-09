@@ -756,7 +756,7 @@ mod tests {
         for index in 0..4096 {
             body.push_str(&format!("p{index}\n"));
         }
-        assert!(PackBatchManifest::parse(body.as_bytes()).is_ok());
+        PackBatchManifest::parse(body.as_bytes()).expect("4096 parts in all");
         body.push_str("pack 1\nlast\n");
         assert_eq!(
             PackBatchManifest::parse(body.as_bytes()),
@@ -900,7 +900,8 @@ mod tests {
     }
 
     fn located(index: &[u8]) -> Result<PackTrailer, HeaderError> {
-        let len = u64::try_from(index.len()).unwrap();
+        let invalid = |_: std::num::TryFromIntError| HeaderError::InvalidPackTrailer;
+        let len = u64::try_from(index.len()).map_err(invalid)?;
         let end: [u8; PACK_TRAILER_FIXED_BYTES] = index
             .get(index.len().saturating_sub(PACK_TRAILER_FIXED_BYTES)..)
             .and_then(|end| end.try_into().ok())
@@ -908,9 +909,9 @@ mod tests {
         let end = PackTrailer::locate(&end, len)?;
         let start = index
             .len()
-            .saturating_sub(usize::try_from(end.trailer_len()).unwrap());
+            .saturating_sub(usize::try_from(end.trailer_len()).map_err(invalid)?);
         let entries =
-            &index[start..start.saturating_add(usize::try_from(end.entries_len).unwrap())];
+            &index[start..start.saturating_add(usize::try_from(end.entries_len).map_err(invalid)?)];
         PackTrailer::parse(end, entries)
     }
 
@@ -986,7 +987,7 @@ mod tests {
     fn an_immutable_pack_path_names_its_token_and_its_id() {
         let resource = ImmutablePack::parse("4503599627370497", "p1").unwrap();
         assert_eq!(resource.path(), "/incarnation/4503599627370497/pack/p1");
-        assert!(ImmutablePack::parse("4503599627370497", "a/b").is_err());
+        ImmutablePack::parse("4503599627370497", "a/b").unwrap_err();
         let reserved = ImmutablePack::parse("4503599627370497", "a?b\"%").unwrap();
         assert_eq!(
             reserved.path(),
@@ -996,6 +997,6 @@ mod tests {
             super::pack_etag(reserved.incarnation, &reserved.pack),
             "\"4503599627370497-a%3Fb%22%25\""
         );
-        assert!(ImmutablePack::parse("04503599627370497", "p1").is_err());
+        ImmutablePack::parse("04503599627370497", "p1").unwrap_err();
     }
 }
