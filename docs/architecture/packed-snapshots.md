@@ -84,9 +84,9 @@ body = "index <k>" and the k part ids holding the index; at most L bytes
 ```
 
 - The leader answers from the key `(W, digest)` first, as a parts commit does today: a repeat of the published snapshot is `204`, another snapshot at `W` or a later one is `409` naming the latest.
-- The leader assembles the index into a new object under the stream's `external/` prefix as it assembles bodies today, checks its digest, and reads the snapshot's pack list from the object's **trailer**: the index ends with `n x (u8 len | pack id)`, `u32 n` and the magic `UPKL`, a server-defined section the server parses without knowing the client's format. Every pack must be pending or in the pack set of the snapshot `Stream-Snapshot-Base` names, which must be the latest visible snapshot; otherwise `409` naming the latest. A kept pack without a base, a trailer that does not parse, or `n` other than `Stream-Snapshot-Packs`, is `400`. Then it proposes `PublishSnapshotPacked`, fenced (F14j).
-- Bounds: at most 4,096 packs, and stored bytes (index plus packs) at most `MAX_PACKED_SNAPSHOT_BYTES` (D4); past either, `413` naming it.
-- `HEAD` advertises `Ursula-Max-Packed-Snapshot-Bytes` on every node of the release, with or without a cold store. Without a cold store, packs and the index are held inline in state, at most 32 MiB in all, as inline bodies are today; this keeps one client path.
+- The leader assembles the index into a new object under the stream's `external/` prefix as it assembles bodies today, checks its digest, and reads the snapshot's pack list from the object's **trailer**: the index ends with `n x (u8 len | pack id)`, `u32 m` (the byte length of those entries, so the trailer is found from the end), `u32 n` and the magic `UPKL`, a server-defined section the server parses without knowing the client's format. Every pack must be pending or in the pack set of the snapshot `Stream-Snapshot-Base` names, which must be the latest visible snapshot; otherwise `409` naming the latest. A pack of the latest snapshot named without a base, a trailer that does not parse, or `n` other than `Stream-Snapshot-Packs`, is `400`; the `400`s come before the `409`s of base and membership. Then it proposes `PublishSnapshotPacked`, fenced (F14j).
+- Bounds: at most 4,096 packs, a protocol constant (a larger `Stream-Snapshot-Packs` is malformed, `400`), and stored bytes (index plus packs) at most `MAX_PACKED_SNAPSHOT_BYTES` (D4); past it, `413` naming it.
+- `HEAD` advertises `Ursula-Max-Packed-Snapshot-Bytes` on every node of the release, with or without a cold store. Without a cold store, parts, packs and the index are held inline in state, as inline bodies are today, and the advertised bound, the pending-byte bound and the staged-part bytes are 32 MiB; this keeps one client path.
 
 Reads:
 
@@ -136,7 +136,7 @@ prefix  = "USS4" | u64 W | u64 epoch | [16] lineage | u64 position | u32 pages |
         | u32 crc32c(prefix)                                                       56 bytes
 header  = u16 pages_per_segment=64 | u32 segment_count
 segment = u32 pack | u64 offset | u32 length | u8 pages | u32 crc32c(compressed)   21 bytes
-trailer = n x (u8 len | pack id) | u32 n | "UPKL"            the server's pack list (Protocol)
+trailer = n x (u8 len | pack id) | u32 m | u32 n | "UPKL"    the server's pack list (Protocol)
 ```
 
 A segment's `pack` is its pack's place in the trailer's list.
