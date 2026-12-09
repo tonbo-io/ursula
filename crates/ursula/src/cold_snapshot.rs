@@ -251,7 +251,7 @@ async fn object_stream(
     (pieces_in_flight, permit): (usize, Option<AdmissionPermit>),
 ) -> io::Result<impl futures_util::Stream<Item = io::Result<Bytes>> + Send + 'static> {
     let end = start.saturating_add(len).min(object.payload_len);
-    // At least one piece, empty when the range is: it still finds the object.
+    // At least one piece: an empty one when the range is empty, as before.
     let mut pieces = Vec::new();
     let mut at = start;
     loop {
