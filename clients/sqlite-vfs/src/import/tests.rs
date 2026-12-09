@@ -429,6 +429,31 @@ impl Transport for Hooked {
     }
 }
 
+fn is_create(request: &Request) -> bool {
+    request.method == Method::Put && request.target == Target::Stream
+}
+
+// An existing empty stream is claimed under the token its HEAD named, with no create. Catches an
+// import that always creates: a service that creates its streams itself and refuses a client's
+// create (403) would refuse every import into the streams it made.
+#[test]
+fn an_existing_empty_stream_is_imported_into_without_a_create() {
+    let dir = TempDir::new("import-no-create");
+    let path = write_db(dir.path(), &image(2));
+    let server = server();
+    server.lock().unwrap().handle(PATH, &Request {
+        content_type: Some(CONTENT_TYPE.to_owned()),
+        ..Request::new(Method::Put, Target::Stream)
+    });
+    let mut transport = Hooked::new(&server, |_| false, |_| {});
+    transport.answer = Some(|request| is_create(request).then(|| RawAnswer::new(403)));
+    let imported = import(&transport, &path).unwrap();
+    assert_eq!(
+        head(&server).snapshot().map(|snapshot| snapshot.offset),
+        Some(imported.offset)
+    );
+}
+
 fn is_claim(request: &Request) -> bool {
     request.method == Method::Post && request.keys.producer.is_some()
 }

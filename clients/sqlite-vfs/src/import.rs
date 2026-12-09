@@ -13,8 +13,10 @@
 //!    `stream_format`, `stream_state`). An answer without `Ursula-Protocol` and
 //!    `Ursula-Cluster-Id` is `no_server_identity`, never a missing stream: a gateway's concealing
 //!    `404` creates nothing;
-//! 3. the create, and the claim of epoch 1 under the create's token with the reserved activation
-//!    `IMPORT_ACTIVATION`. The claim is resent unchanged, keyed by the producer, until a definite
+//! 3. the create of a missing stream, and the claim of epoch 1 under the stream's token with the
+//!    reserved activation `IMPORT_ACTIVATION`. An existing empty stream is claimed under the token
+//!    its HEAD named, with no create: a service that creates its streams itself, as one that
+//!    refuses every client's create does, takes the import. The claim is resent unchanged, keyed by the producer, until a definite
 //!    answer (I5). Its receipt must start at offset 0: no byte came before it. Its end is `W`,
 //!    above 0 (I3), since builds skip a snapshot at offset 0, and the first open then claims above
 //!    epoch 1;
@@ -603,8 +605,8 @@ fn rejected(what: &'static str, answer: &Answer) -> ImportError {
     }
 }
 
-/// The create: the token of the stream, ours or one that was created meanwhile (the claim's
-/// receipt proves it empty).
+/// The create of a stream the HEAD found missing: the token of the stream, ours or one that was
+/// created meanwhile (the claim's receipt proves it empty).
 fn create(remote: &Remote<'_>, deadline: Instant) -> Result<Incarnation, ImportError> {
     let request = Request {
         content_type: Some(CONTENT_TYPE.to_owned()),
@@ -702,8 +704,13 @@ fn steps(
         &Request::new(Method::Head, Target::Stream),
         deadline,
     )?;
-    let (cluster_id, _) = check_new(&head)?;
-    let incarnation = create(&probe, deadline)?;
+    let (cluster_id, existing) = check_new(&head)?;
+    // The claim carries the token as its precondition, so a stream replaced after the HEAD
+    // refuses it (`Replaced`), and its receipt from offset 0 proves the stream still empty.
+    let incarnation = match existing {
+        Some(stream) => stream.incarnation(),
+        None => create(&probe, deadline)?,
+    };
     let w = claim(&probe, incarnation, deadline)?;
     let lineage = Lineage(random16().map_err(io("read", Path::new(crate::ids::URANDOM)))?);
     let fields = SnapshotFields {
