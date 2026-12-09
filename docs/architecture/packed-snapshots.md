@@ -48,7 +48,9 @@ The server feature is generic: it knows indexes and packs, not pages. A packed s
 
 ### Protocol
 
-A pack is one or more parts staged exactly as today (`POST {stream}/snapshot/{W}/parts`, `201` with a part id; the same staged-parts bounds, discard and sweep), so the request limit `L` may be as low as today's 4 KiB floor: a pack or an index larger than `L` is several parts, assembled by the existing in-order copy (`snapshot_parts.rs`), and a pack of one part may use the store's server-side copy instead.
+A pack is one or more parts staged exactly as today (`POST {stream}/snapshot/{W}/parts`, `201` with a part id; the same staged-parts bounds, discard and sweep): a pack or an index larger than the request limit `L` is several parts, assembled by the existing in-order copy (`snapshot_parts.rs`), and a pack of one part may use the store's server-side copy instead.
+
+**Control bodies fit `L`.** Every request body, the batch and commit manifests included, is at most `L`, as a parts commit's id list is today. A part id is at most 56 bytes with its newline, so a manifest names at most `P = floor((L - 64) / 56)` parts: a pack and an index are each at most `P · L` bytes. The commit names no packs in its body; the server reads them from the index object's trailer (below). So the largest packed snapshot a client behind limit `L` can publish has stored bytes at most `min(MAX_PACKED_SNAPSHOT_BYTES, 4,096 · P · L)` and an index of at most `P · L`. At `L` = 8 MiB (the cloud's smallest plan) and at 1 MiB this is `MAX_PACKED_SNAPSHOT_BYTES`; at 64 KiB, about 4 GiB of packs; at 4 KiB, packs of at most 288 KiB and about 1.1 GiB in all, with an index for about 2.9 GiB of database. A client whose database outgrows the capacity at its `L` fails the publish `too_large` naming `L`, as a snapshot above `MAX_SNAPSHOT_BYTES` fails today; the database stays usable and its tail grows. The 10 GB promise assumes `L` of at least 1 MiB.
 
 **Pack batch.** Commits staged parts into pending packs:
 
@@ -56,12 +58,13 @@ A pack is one or more parts staged exactly as today (`POST {stream}/snapshot/{W}
 PUT {stream}/snapshot/packs
 Stream-Snapshot-Pack-Batch: <batch id>      client-chosen, 16 random bytes in hex: the batch's key
 Stream-Incarnation: <token>
-body = lines "pack <n>" followed by n part ids, one pack after another
+body = lines "pack <n>" followed by n part ids, one pack after another; at most L bytes
 answer 201: one line per pack, its logical pack id
 ```
 
-- The leader assembles each pack into a new physical object of the stream's pack directory (below), fenced to the leadership that admitted the batch (F14j), and proposes `StagePacks { batch, packs: [PackRef { id, object, size }] }`. A repeat of a batch whose proposal applied answers from the batch key with the same ids; a repeat while it runs answers `503` with `Retry-After`, as a parts commit does.
-- Bounds: pending packs per stream at most 4,096 and `MAX_PENDING_PACK_BYTES` (decision D4); past either, `413` naming it. A batch moves at most `MAX_SNAPSHOT_BYTES` (1 GiB), so a copy stays within today's allowance and the parts it consumes within today's staged bounds.
+- The leader assembles each pack into a new physical object of the stream's pack directory (below), fenced to the leadership that admitted the batch (F14j), and proposes `StagePacks { batch, packs: [PackRef { id, object, size }] }`.
+- **Repeats.** The batch's receipt is its pending packs: each carries the batch key, its place in the batch and the batch's pack count. A repeat of a batch whose packs are all still pending answers `201` with the same ids. A repeat while the batch runs answers `503` with `Retry-After`, as a parts commit does. A repeat after any of its packs left the pending set (published or expired) answers `409` with `Stream-Snapshot-Pack-Batch-State: consumed`, and no receipt outlives its packs, so the receipts are bounded by the pending bound. A client repeats a batch only when it has no answer; it names packs in a commit only after the batch's `201`, so a `409 consumed` means an earlier attempt of its own was abandoned (expired after a day, or a crash), and the client restarts the publish with new batch keys and new parts.
+- Bounds: pending packs per stream at most 4,096 and `MAX_PENDING_PACK_BYTES`, equal to `MAX_PACKED_SNAPSHOT_BYTES` (decision D4); past either, `413` naming it. Since a publish never uploads more than the whole image, which stays under `MAX_PACKED_SNAPSHOT_BYTES`, every publish the commit bound admits, a first snapshot, an import or a full upload after a re-key included, fits the pending bound. A batch moves at most `MAX_SNAPSHOT_BYTES` (1 GiB), so a copy stays within today's allowance and the parts it consumes within today's staged bounds.
 
 **Packed commit.**
 
@@ -73,12 +76,11 @@ Stream-Snapshot-Digest: <digest>            BLAKE3 of the content type and the i
 Content-Type: <the snapshot's content type>
 Stream-Incarnation: <token>
 
-body = n lines "pack <id>" in the index's pack order, then "index <k>" and k part ids holding the index
+body = "index <k>" and the k part ids holding the index; at most L bytes
 ```
 
 - The leader answers from the key `(W, digest)` first, as a parts commit does today: a repeat of the published snapshot is `204`, another snapshot at `W` or a later one is `409` naming the latest.
-- Every pack must be pending or in the pack set of the snapshot `Stream-Snapshot-Base` names, which must be the latest visible snapshot; otherwise `409` naming the latest. A kept pack without a base is `400`.
-- The leader assembles the index into a new object under the stream's `external/` prefix as it assembles bodies today, checks its digest, and proposes `PublishSnapshotPacked`, fenced (F14j).
+- The leader assembles the index into a new object under the stream's `external/` prefix as it assembles bodies today, checks its digest, and reads the snapshot's pack list from the object's **trailer**: the index ends with `n x (u8 len | pack id)`, `u32 n` and the magic `UPKL`, a server-defined section the server parses without knowing the client's format. Every pack must be pending or in the pack set of the snapshot `Stream-Snapshot-Base` names, which must be the latest visible snapshot; otherwise `409` naming the latest. A kept pack without a base, a trailer that does not parse, or `n` other than `Stream-Snapshot-Packs`, is `400`. Then it proposes `PublishSnapshotPacked`, fenced (F14j).
 - Bounds: at most 4,096 packs, and stored bytes (index plus packs) at most `MAX_PACKED_SNAPSHOT_BYTES` (D4); past either, `413` naming it.
 - `HEAD` advertises `Ursula-Max-Packed-Snapshot-Bytes` on every node of the release, with or without a cold store. Without a cold store, packs and the index are held inline in state, at most 32 MiB in all, as inline bodies are today; this keeps one client path.
 
@@ -97,15 +99,15 @@ A pack answers `200` or `206` only while it is in the latest visible snapshot's 
 Packs live in the group's pack directory of the bucket, as parts do (`cold_store.rs:1975-2003`): `{bucket}/_packs/{group:08x}/{stream:032x}-{incarnation:016x}-{nanos:032x}-{nonce:016x}.bin`, with the stream hash of `snapshot_part_stream_prefix`.
 
 - The name carries the incarnation, as exclusive chunk names do (F14g), and a fresh `nanos-nonce` per physical write, so two assemblies of the same parts, by an old leader and its successor, write two objects. A refused proposal deletes only the object its own attempt wrote. The logical pack id is separate from the object name and appears in state and in indexes.
-- The cold store's path parser (`cold_store.rs:2079`) gains this shape, and nothing else may name it.
+- The cold store's path parser (`cold_store.rs:2079`) gains this shape, and nothing else may name it. So do the orphan sweep's file-name filter (`orphan_sweep.rs:137-140`, today `is_external_payload_file_name`) and its age decoder (`cold_refs.rs:197-208`, which today refuses a `.bin` name of widths `[32, 16, 32, 16]`); without both, the sweep would skip pack orphans or fail to date them.
 - Release is by exact path through `ColdGcTarget::Paths`, as superseded snapshot bodies are today.
 - The orphan sweep (F14h) lists each pack directory with the part directories at the start of a cycle, so it finds the packs of deleted and recreated streams as it finds their parts, and deletes those older than a day that no state ref or GC entry names. A stream delete releases the deleted incarnation's pending packs and pack set by exact path at apply, as it releases its snapshot body (`lifecycle.rs:509`).
 
 ### Replicated state and apply
 
-`StreamVisibleSnapshot` gains its pack set, `packs: Vec<PackRef { id, object, size }>`, empty for an unpacked body, and the stream slot gains `pending_packs: Vec<PendingPack { pack: PackRef, batch, expires_at_ms }>`.
+`StreamVisibleSnapshot` gains its pack set, `packs: Vec<PackRef { id, object, size }>`, empty for an unpacked body, and the stream slot gains `pending_packs: Vec<PendingPack { pack: PackRef, batch, place: u16, batch_len: u16, expires_at_ms }>`.
 
-- **`StagePacks`** adds the batch's packs as pending with `expires_at_ms = now_ms + 1 day`. A batch key already applied changes nothing and answers with its ids. The leader's sweep proposes `ExpirePendingPacks` for packs past their time, which releases them with the grace.
+- **`StagePacks`** adds the batch's packs as pending with `expires_at_ms = now_ms + 1 day`. A batch key whose packs are all pending changes nothing and answers with their ids; one with some of its packs gone answers `consumed` (Repeats). The leader's sweep proposes `ExpirePendingPacks` for packs past their time, which releases them with the grace.
 - **`PublishSnapshotPacked`** applies by the rules of `publish_snapshot` (`cold.rs:101-246`), plus:
   1. **Base.** When `base` is set it must equal the visible snapshot's offset; every pack must be pending or in that snapshot's pack set; otherwise `SnapshotConflict` naming the latest. The leader checked this before assembling the index; apply checks it again.
   2. **Pending to visible.** The pending packs the snapshot names leave `pending_packs`.
@@ -119,24 +121,26 @@ A publish names only pending packs and packs of the snapshot latest at its apply
 
 - **Cold GC** deletes released packs after the grace, through the existing queue, worker and deferral (F14b, F14i).
 - **Fenced uploads** (F14j): every pack and index object is written by one attempt of one leadership and named in state only by that leadership's proposal. A refused proposal deletes the attempt's own objects (F14e); an unknown outcome leaves them to the sweep.
-- **Bounded state** (I1): a stream holds at most 4,096 visible and 4,096 pending pack refs of about 120 B, at most about 1 MiB, the same order as an inline snapshot body of the default 1 MiB threshold. Packing keeps it far lower.
+- **Bounded state** (I1): a stream holds at most 4,096 visible and 4,096 pending pack refs of about 140 B, batch receipts included, at most about 1.1 MiB, the same order as an inline snapshot body of the default 1 MiB threshold. Packing keeps it far lower.
 - **Backups and import.** A backup holds the pack set and the pending packs with the stream and references their objects as it references snapshot objects today; `ImportSnapshot` copies the references.
 
 ## The VFS's snapshot format: `USS4`
 
 ```text
-index   = prefix | header | packs | segments
+index   = prefix | header | segments | trailer
 prefix  = "USS4" | u64 W | u64 epoch | [16] lineage | u64 position | u32 pages | u32 crc32c(rest)
         | u32 crc32c(prefix)                                                       56 bytes
-header  = u16 pages_per_segment=64 | u32 segment_count | u32 pack_count
-packs   = pack_count x (u8 len | pack id)                     in the commit's order
-segment = u32 pack | u64 offset | u32 length | u8 pages | u32 crc32c(compressed)
+header  = u16 pages_per_segment=64 | u32 segment_count
+segment = u32 pack | u64 offset | u32 length | u8 pages | u32 crc32c(compressed)   21 bytes
+trailer = n x (u8 len | pack id) | u32 n | "UPKL"            the server's pack list (Protocol)
 ```
+
+A segment's `pack` is its pack's place in the trailer's list.
 
 - The 56-byte prefix keeps `USS3`'s field offsets and its own checksum, with the image checksum's slot holding the checksum of the rest of the index. The `410` rule's ranged read of bytes 0 to 55 (`wire.rs:64`, `replicator/mod.rs:1940`) is unchanged; its parser takes `USS4` in place of `USS3` (D1).
 - Each segment is a zstd frame that declares `pages x 4096` bytes and carries a content checksum, with a window of at most 2^22, as commit frames. A segment records its own page count, so the last segment of a shrunk database is a segment of its own length.
 - The index's integrity is the snapshot digest the server and the client check. A segment's integrity is its crc32c in the index and its zstd checksum.
-- At 10 GiB the index holds 40,960 segments of 25 bytes, about 1 MiB, plus its pack list.
+- At 10 GiB the index holds 40,960 segments of 21 bytes, about 840 KiB, plus its pack list.
 
 ## Incremental publish
 
@@ -153,7 +157,7 @@ The snapshot thread keeps its window, its batch boundary at `k`, ACK(`k`, `W`) b
 
 **Compaction, pay as you go.** Each publish rewrites, as dirty, live segments of kept packs whose live bytes are below half their size, and of the smallest packs while the snapshot holds more than `2 · ceil(live / 8 MiB) + 16` packs, at least twice as many bytes as the publish leaves dead in kept packs. So stored bytes stay below twice the live compressed image plus one publish's dead bytes, and the pack count near `2 · live / 8 MiB`. `MAX_PACKED_SNAPSHOT_BYTES` is set above twice the promised size, so compaction keeps every publish under it.
 
-**Due rule.** A snapshot is due when the frame bytes acknowledged since the latest one exceed `max(8 MiB, min(new, 64 MiB))`, where `new` estimates the compressed bytes of the dirty segments. The tail a fresh open replays is then at most about 64 MiB of frames plus one commit, whatever the database's size. A snapshot's new bytes have no per-snapshot limit below `MAX_PENDING_PACK_BYTES`: a legal 32 MiB commit that changes one page in each of 8,192 segments needs about 2 GiB of new segments, which go up in two batches. The constants are decided by the measurements (M3).
+**Due rule.** A snapshot is due when the frame bytes acknowledged since the latest one exceed `max(8 MiB, min(new, 64 MiB))`, where `new` estimates the compressed bytes of the dirty segments. The tail a fresh open replays is then at most about 64 MiB of frames plus one commit, whatever the database's size. A snapshot's new bytes have no per-snapshot limit below the whole image: a legal commit (128 MiB by default) that changes one page in each of 32,768 segments needs about 8 GiB of new segments, which go up in eight batches and fit the pending bound. The constants are decided by the measurements (M3).
 
 ## On-demand pages
 
@@ -184,18 +188,26 @@ A build of a fresh generation from a packed snapshot:
 2. Creates `gen-<id32>.tmp` with a sparse db file of `pages x 4096` bytes, fetches the segment holding page 1, writes it, and writes the page map with every other page absent, `fetch_limit = pages`, and the snapshot as base and reference with `pos_R` the position before the generation's first record.
 3. Replays the tail from `W` as today, marking pages present and segments written, fsyncs, writes its first segment and publishes the generation.
 
-Its time is a `HEAD`, the index, one segment, the tail (at most about 64 MiB by the due rule) and the publish, independent of the database's size except for the index, about 25 bytes per 256 KiB of database.
+Its time is a `HEAD`, the index, one segment, the tail (at most about 64 MiB by the due rule) and the publish, independent of the database's size except for the index, about 21 bytes per 256 KiB of database.
 
-A trusted generation with absent pages resumes and catches up as today. A re-key keeps its pages and drops its reference (`has_ref = 0`), since a history event may make an older snapshot latest again; its next snapshot uploads every segment. 0.12 reads only `USS4` (D1).
+A trusted generation with absent pages resumes and catches up as today. 0.12 reads only `USS4` (D1).
+
+**Re-key of a generation with absent pages.** A re-key keeps the generation's pages and drops its reference (`has_ref = 0`), since a history event may make an older snapshot latest again; its next snapshot uploads every segment. Its absent pages also need a source under the new token, because the packs of its base may be gone. The history inherits the generation, so the new stream's bytes below the inherited offset, and with them the state at every offset up to the generation's acknowledged offset `A`, are the old stream's. Before the re-key:
+
+1. When the new latest snapshot `S` has `base_offset ≤ W_S ≤ A`, it qualifies (V2) and the re-key proceeds: absent pages are fetched from `S`.
+2. When `W_S < base_offset`, the driver builds a **donor**: a lazy generation in a temporary directory from `S` and the stream from `W_S` to `A`, for which `S` qualifies. It fills the generation's absent pages from the donor's pages at `A` (the donor fetching its own absent ones from `S`), fdatasyncs, sets their bits, removes the donor, and then re-keys with no absent page left. Meanwhile `synced()` waits as for any re-key, and a read of an absent page waits for the donor within `pageFetchMs`. A donor that cannot finish (the stream refuses or is unreachable) is retried with backoff, and the re-key does not happen until it completes; at open, the open's signal bounds it.
+3. When `W_S > A`, the generation first catches up to `S` as any trusted generation behind a snapshot does: through the log when it is retained, after which case 1 holds, otherwise by the rebuild and salvage of [History](sqlite-vfs.md#history), whose salvage of a sparse generation is D7.
+
+So no re-key leaves an absent page without a qualifying source.
 
 **Copies.** [Reopen from a copy](sqlite-vfs.md#materialize) runs after the binding reset, which stops the old binding's filler and refuses fills for it, and then copies the page map before the db file, so a page filled between the two copies is present in the copy's db but absent in its map and is fetched again with the same bytes (V2). A fill that a reader of the old handles asks for after the reset fails its read; the old handles serve only pages they hold.
 
 ### Reads
 
-- `xRead` of the main db at a page that is absent and at or below `fetch_limit` asks the driver for its segment and waits. The driver dedupes requests for one segment, reads it with one ranged read of its pack, checks its crc32c and zstd checksum, and has a disk job write every absent page of it, fdatasync and set their bits; the read then proceeds from the db file. Page 1 is stamped with the marker as the Applier does.
+- `xRead` of the main db at a page that is absent and at or below `fetch_limit` asks the driver for its segment and waits. The driver dedupes requests for one segment, reads it with ranged reads of its pack (one when the segment is at most `L`, as it is from `L` = 256 KiB up), checks its crc32c and zstd checksum, and has a disk job write every absent page of it, fdatasync and set their bits; the read then proceeds from the db file. Page 1 is stamped with the marker as the Applier does.
 - `xFetch` maps nothing while any page at or below `fetch_limit` is absent, so SQLite reads every page through `xRead`.
 - **Which snapshot.** An absent page may be fetched from any snapshot `S` of the stream's current token with `base_offset ≤ W_S ≤` the generation's durable acknowledged offset (a reader's: the offset it caught up to) (V2). The driver uses the latest snapshot when it qualifies, else the base.
-- **A pack that answers `404`** (released after a newer snapshot): `HEAD`, and fetch from the latest index when it qualifies. An owner's latest snapshot always qualifies unless another owner published, which only a takeover causes, and then its requests are fenced. A reader's latest qualifies only if the reader caught up to it, which a bound reader does not do: the read fails with `refused: { kind: "stale", action: "reopen" }`, and a reopen builds or catches up a reader generation as today. So a lazy reader keeps its open-time view only while its base or a later qualifying snapshot holds the pages it lacks; `fill: "background"` makes that window short.
+- **A pack that answers `404`** (released after a newer snapshot): `HEAD`, and fetch from the latest index when it qualifies. Within one token an owner's latest snapshot always qualifies: snapshots of a token only move forward from the base, and the owner acknowledged every frame below its own snapshots; another owner's snapshot needs a takeover, and then this owner's requests are fenced. Across a token change, the re-key rules above leave a qualifying source or no absent page. A reader's latest qualifies only if the reader caught up to it, which a bound reader does not do: the read fails with `refused: { kind: "stale", action: "reopen" }`, and a reopen builds or catches up a reader generation as today. So a lazy reader keeps its open-time view only while its base or a later qualifying snapshot holds the pages it lacks; `fill: "background"` makes that window short.
 - **Network failure mid-read.** The fetch retries with the replicator's backoff for at most `pageFetchMs` (30 s by default, an `open` option). Past it, `xRead` returns `SQLITE_IOERR_READ` and records `refused: { kind: "unavailable", action: "retry" }`: the statement fails, SQLite rolls back its transaction, nothing is logged, nothing resets and the database stays usable. A provisional open on an unreachable stream reads the pages it holds and fails the same way on the others.
 - A token change or a `401` follows [Transport](sqlite-vfs.md#transport); `412`, or a `404` naming another token, is a history event and takes the history path.
 
@@ -209,7 +221,7 @@ The generation's db file is the cache: a sparse file of the database's full size
 
 ### Salvage
 
-A salvage moves a generation aside so its commits are not lost ([History](sqlite-vfs.md#history); `salvage.rs:1-21`), and today its db is a plain SQLite database. A generation with absent pages is not: its missing pages live only in packs a history event may already have released. So a salvage of such a generation first fetches its absent pages while the stream still serves them (before the publish that supersedes it), and when that fails records `plain: false` with `absent_pages` in `manifest.json`: its log and its present pages are kept, and it is not a database SQLite can open alone. This is a contract change of [History](sqlite-vfs.md#history), named in decision D7.
+A salvage moves a generation aside so its commits are not lost ([History](sqlite-vfs.md#history); `salvage.rs:1-21`), and today its db is a plain SQLite database. A generation with absent pages is not: its missing pages live only in packs a history event may already have released. So a salvage of such a generation first fetches its absent pages while the stream still serves them (before the publish that supersedes it), and when that fails records `plain: false` with `absent_pages` in `manifest.json`: its log and its present pages are kept, and it is not a database SQLite can open alone. Its db file keeps the generation's marker in place of SQLite's magic, so nothing opens it as SQLite: salvage completion (`salvage.rs:421-438`), which today restores the magic whenever the marker is there, restores it only when `plain` is true, also when it runs again after a crash. This is a contract change of [History](sqlite-vfs.md#history), named in decision D7.
 
 ## Invariants
 
@@ -247,7 +259,9 @@ Unchanged: single writer by claims, the output gate, L1 to L5, F1 to F3, the `41
 | leader change during a batch or a commit | the proposal is refused by its fence, its own objects deleted | F14j; the client repeats under the same key |
 | batches never committed | pending packs held, billed | expiry after a day, released with the grace |
 | a publish races another | apply refuses the stale base | apply rule 1; the client re-reads `HEAD` (step 6) |
-| a backup restore or accepted loss makes an older snapshot latest | the reference no longer covers the dirty set | the token check of step 2, a re-key drops the reference |
+| a backup restore or accepted loss makes an older snapshot latest | the reference no longer covers the dirty set; a sparse generation's base packs may be gone | the token check of step 2, a re-key drops the reference; a donor fills absent pages before the re-key (Re-key of a generation with absent pages) |
+| a batch repeated after its packs were published or expired | no receipt left | `409 consumed`; the client restarts the publish |
+| a database larger than the capacity at the client's `L` | the publish fails `too_large` | Control bodies fit `L`; the tail grows, the database stays usable |
 | shrink, regrow without images | segment lengths and zero pages change | size changes mark segments written and pages present |
 | an owner reads a released pack | `404` with the token | fetch from the latest index |
 | a bound reader reads a released pack | the read fails `stale`, action `reopen` | Reads |
@@ -270,11 +284,11 @@ Unchanged: single writer by claims, the output gate, L1 to L5, F1 to F3, the `41
 
 Ursula CI and its deterministic simulation; no cloud staging slot.
 
-- **ursula-stream** (unit and proptest in `state_machine/tests.rs`): batches and their keys, expiry, publish with and without base, a stale base and a foreign pack refused, release by set difference with the grace, repeats queue only their own objects, `snapshot_bytes`, bounds, delete releasing visible and pending packs. A proptest over batches, publishes, expiries and deletes checks P1, P2 and P4 against a model of live packs. Negative control: a release without the grace fails P1 for a planned read. Fixtures in `crates/ursula-raft/src/fixtures` regenerated for epoch 8, every new variant sampled.
-- **ursula** (HTTP): batch and commit answers in order (key, base, bounds, digest); assemblies fenced and deleting only their own objects (`upload_fence_tests.rs`), including two leaders assembling the same parts; pack reads `200`, `206`, `404` after release, `416`; the immutable route; `HEAD`; no cold store keeps packs inline.
-- **ursula-runtime**: the pack path shape, the sweep of pack directories (visible and pending kept, orphans and a deleted stream's packs reclaimed after the grace); the S3 cold-path test (`s3_cold_path.rs`) exercises assembly and server-side copy on real S3.
+- **ursula-stream** (unit and proptest in `state_machine/tests.rs`): batches and their keys, a repeat answered while all its packs are pending and `consumed` after one left, expiry, publish with and without base, a stale base and a foreign pack refused, release by set difference with the grace, repeats queue only their own objects, `snapshot_bytes`, bounds, delete releasing visible and pending packs. A proptest over batches, publishes, expiries and deletes checks P1, P2 and P4 against a model of live packs. Negative control: a release without the grace fails P1 for a planned read. Fixtures in `crates/ursula-raft/src/fixtures` regenerated for epoch 8, every new variant sampled.
+- **ursula** (HTTP): batch and commit answers in order (key, base, bounds, digest, the index trailer, manifests at `L`); assemblies fenced and deleting only their own objects (`upload_fence_tests.rs`), including two leaders assembling the same parts; pack reads `200`, `206`, `404` after release, `416`; the immutable route; `HEAD`; no cold store keeps packs inline.
+- **ursula-runtime**: the pack path shape in the path parser, the sweep's name filter and its age decoder, the sweep of pack directories (visible and pending kept, orphans and a deleted stream's packs reclaimed after the grace); the S3 cold-path test (`s3_cold_path.rs`) exercises assembly and server-side copy on real S3.
 - **DST** (`ursula-sim`, DST Nightly): a scenario of batches, packed publishes and pack reads under leader churn, partitions and restarts, with invariants P1 (every read of a pack in the visible set succeeds), P2, P3 (Invariant 13 extended to pack assemblies) and P4. Negative controls: `Defence::UploadFence` off commits an assembly under a later leadership; a shared physical name lets a refused attempt delete a live pack.
-- **VFS unit and proptest** (`clients/sqlite-vfs`): `USS4` and `UPM1` codecs with frozen vectors and every prefix and header bit flip refused; the materialization proptest extended with lazy builds, fills, shrinks, regrows, re-keys, copies and crashes, asserting that every page read equals the same page of a full build at the same position (V1, V2, V4); a dirty-set proptest asserting that a packed snapshot's image equals a full image at `k` across shrinks, rebases, re-keys, restores that make an older snapshot latest, and crashes before the reference moves (V3). Negative controls: fetching from a snapshot above the acknowledged offset, ignoring size changes in `last_written`, keeping the reference across a re-key, copying the db before the map.
+- **VFS unit and proptest** (`clients/sqlite-vfs`): `USS4` and `UPM1` codecs with frozen vectors and every prefix and header bit flip refused; the materialization proptest extended with lazy builds, fills, shrinks, regrows, re-keys, copies and crashes, asserting that every page read equals the same page of a full build at the same position (V1, V2, V4); a dirty-set proptest asserting that a packed snapshot's image equals a full image at `k` across shrinks, rebases, re-keys, restores that make an older snapshot latest, and crashes before the reference moves (V3). Negative controls: fetching from a snapshot above the acknowledged offset, ignoring size changes in `last_written`, keeping the reference across a re-key, re-keying a sparse generation behind a restore to a snapshot below its base without a donor, copying the db before the map, restoring SQLite's magic in a sparse salvage.
 - **Model server** (`clients/sqlite-vfs/src/model`): batches, pending packs, packed commits, pack reads, release and `404`, so the replicator world and every e2e suite run against it.
 - **e2e** (`clients/sqlite-ursula/test`): a lazy open serves a query before the fill; a full fill equals a full build; an owner behind a released pack recovers; a reader behind one fails `stale` and its reopen works; `unavailable` during an outage then recovery; a salvage of a sparse generation; the crash matrix gains `fill_written`, `fill_synced`, `map_renamed`, `ref_moved`, `copy_map`; the parts job runs packed snapshots through the gateway with a 4 MiB limit and S3, and one suite with a 64 KiB limit.
 - **Size bench** (a dispatched workflow on Ursula's runners with the CI S3): open time, first-query time, fetch latency and fill rate at 1, 4 and 10 GiB, incremental publish cost per changed page, and stored bytes under random and Pi-shaped writes. It reports and does not gate.
@@ -296,8 +310,8 @@ The cloud's promise rises toward 10 GB only on these, measured on the cell path 
 - **D1, read `USS3` in 0.12?** (a) No: 0.12 starts fresh, databases move by export and import, one client format. (b) Yes: keep the whole-image build beside the packed one. Recommendation: (a), Ursula's clean-break rule; (b) only matters if 0.11 data moved into 0.12 by restore, which the backup format change rules out.
 - **D2, how the cells get 10 GB** (founder). (a) The cells stay frozen on 0.11; packed snapshots ship in Ursula 0.12 and reach the cells at their next planned line move, databases moved by export and import. (b) Lift the freeze for 0.12 once it is released and measured, with a per-database export and import run. (c) Backport into 0.11 behind a one-way cluster activation and an opt-in client, which the format policy allows only as "a narrowly scoped gate" and which needs dual encodings of the state machine before activation: about 12 more engineer-days and a one-way switch on customer cells. Recommendation: (a), with D3 meanwhile.
 - **D3, the promise on 0.11 meanwhile.** Run the large-database check at 512 MiB and 1 GiB and raise the promise to what passes (cold open about 35 s at 1 GiB by extrapolation). Recommendation: yes; it needs no code.
-- **D4, constants.** 64 pages per segment, packs of about 8 MiB, `MAX_PACKED_SNAPSHOT_BYTES` 24 GiB (twice a 10 GiB promise plus slack), `MAX_PENDING_PACK_BYTES` 4 GiB, 4,096 packs, the due rule's 64 MiB tail, a fill of 32 MiB/s. Recommendation: these, revised by M3 to M5.
-- **D5, pending packs.** Needed for imports and first snapshots above 1 GiB, for full uploads after a re-key, and for commits whose dirty segments exceed 1 GiB; billed as snapshot bytes and expired after a day. Recommendation: in scope, as designed.
+- **D4, constants.** 64 pages per segment, packs of about 8 MiB, `MAX_PACKED_SNAPSHOT_BYTES` 24 GiB (twice a 10 GiB promise plus slack), `MAX_PENDING_PACK_BYTES` equal to it, 4,096 packs, the due rule's 64 MiB tail, a fill of 32 MiB/s. Recommendation: these, revised by M3 to M5.
+- **D5, pending packs.** Needed for imports and first snapshots above 1 GiB, for full uploads after a re-key, and for commits whose dirty segments exceed 1 GiB; bounded like a whole snapshot, receipts only while their packs are pending, billed as snapshot bytes and expired after a day. Recommendation: in scope, as designed.
 - **D6, where main develops.** Main moves to 0.12 with the first format PR, and 0.11 patches the cells take come from `release/0.11` from then on. Recommendation: yes, at PR 2 below; preparatory PRs without format changes may land on 0.11 main.
 - **D7, sparse salvage.** (a) Fetch before salvaging, else an incomplete salvage (`plain: false`, `absent_pages`), a change of the salvage contract. (b) Pin a generation's base packs on the server while any sparse generation of it may exist, which the server cannot know. Recommendation: (a), with `fill: "background"` by default so most generations are complete.
 
@@ -323,18 +337,18 @@ One owner Codex review each; merged on green; released through Ursula's release 
 | 2 | `chore`: workspace to 0.12, `FORMAT_EPOCH` 8, backup format 8, `release/0.11` cut (D6) | 0.5 |
 | 3 | `feat(ursula-stream)`: pack set, pending packs, `StagePacks`, `ExpirePendingPacks`, `PublishSnapshotPacked`, apply rules, usage, bounds, proptest, fixtures | 5 |
 | 4 | `feat(ursula)`: pack batches and packed commit (assembly, unique names, fence, index), pack reads and immutable route, `HEAD`, inline without a cold store | 6 |
-| 5 | `feat(ursula-runtime)`: pack path shape, sweep of pack directories, delete, server-side copy | 2.5 |
+| 5 | `feat(ursula-runtime)`: pack path shape (parser, sweep filter, age decoder), sweep of pack directories, delete, server-side copy | 2.5 |
 | 6 | `test(ursula-sim)`: packed scenario, invariants P1 to P4, negative controls | 3 |
 | 7 | `feat(ursula-gateway)`: forward pack routes and headers, sizing | 1 |
 | 8 | `feat(sqlite-vfs)`: `USS4` codec, `410` prefix parser, `UPM1` page map, frozen vectors | 2.5 |
 | 9 | `feat(sqlite-vfs)`: model server batches, pending packs and packed snapshots | 3.5 |
 | 10 | `feat(sqlite-vfs)`: lazy build, `xRead` fetch through the driver, `xFetch`, errors, reader `stale`, status | 5 |
-| 11 | `feat(sqlite-vfs)`: page map durability with F2, size changes, materialize, copies, re-key, crash steps | 5 |
+| 11 | `feat(sqlite-vfs)`: page map durability with F2, size changes, materialize, copies, re-key with the donor, crash steps | 6 |
 | 12 | `feat(sqlite-vfs)`: incremental publish, batches, compaction, due rule, reference checks | 5 |
-| 13 | `feat(sqlite-vfs)`: background filler, rate limit, `404` fallback, sparse salvage | 3 |
+| 13 | `feat(sqlite-vfs)`: background filler, rate limit, `404` fallback, sparse salvage and its completion | 3 |
 | 14 | `test(sqlite-ursula)`: e2e suites, crash matrix, parts jobs with packs | 3 |
 | 15 | `ci`: size bench workflow (M1 to M5 on Ursula's runners) | 2 |
 | 16 | `docs`: architecture, user docs, upgrade notes | 2 |
-| | total | 51 |
+| | total | 52 |
 
-With review rounds (about a fifth), about 61 engineer-days. PRs 3 to 7 (server) and 8 to 13 (client) can run in two parallel lanes after PR 2, with PR 9 unblocking the client lane's tests early.
+With review rounds (about a fifth), about 62 engineer-days. PRs 3 to 7 (server) and 8 to 13 (client) can run in two parallel lanes after PR 2, with PR 9 unblocking the client lane's tests early.
