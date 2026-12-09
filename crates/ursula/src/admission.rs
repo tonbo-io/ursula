@@ -156,6 +156,9 @@ where
 
     fn call(&mut self, mut request: Request<Body>) -> Self::Future {
         let Some(body_bytes) = request_write_body_bytes(&request) else {
+            request
+                .extensions_mut()
+                .insert(ReadBudget(Some(self.admission.body_bytes.clone())));
             return Box::pin(self.inner.call(request));
         };
         // Size first: the head alone decides it (#581 section 6.1). One
@@ -217,8 +220,8 @@ impl IngressAdmission {
 }
 
 /// The node's in-flight body budget (`server.http_inflight_body_size`):
-/// the bytes of write bodies, and of a parts commit's copy buffers, that
-/// the node holds at once.
+/// the bytes of write bodies, of a parts commit's copy buffers, and of what
+/// cold snapshot reads read ahead, that the node holds at once.
 #[derive(Clone)]
 pub(crate) struct BodyBudget {
     permits: Arc<tokio::sync::Semaphore>,
@@ -284,6 +287,23 @@ pub(crate) struct AdmissionPermit {
 pub(crate) struct DeferredAdmission {
     admission: IngressAdmission,
     body_bytes: u64,
+}
+
+/// The in-flight body budget the layer hands a read: what a cold snapshot
+/// body reads ahead is charged to it ([`crate::cold_snapshot`]). Empty when
+/// admission does not run.
+#[derive(Clone, Default)]
+pub(crate) struct ReadBudget(pub(crate) Option<BodyBudget>);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ReadBudget {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(parts.extensions.remove::<Self>().unwrap_or_default())
+    }
 }
 
 /// The [`DeferredAdmission`] the layer left for a handler, taken out of
@@ -369,4 +389,41 @@ pub(crate) fn retry_after_json(code: ErrorCode) -> Response {
         HeaderValue::from_static("1"),
     );
     fixed_error_answer(StatusCode::SERVICE_UNAVAILABLE, code, headers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BodyBudget;
+    use super::ReadBudget;
+    use crate::cold_snapshot::COLD_SNAPSHOT_READ_PIECE_BYTES;
+    use crate::cold_snapshot::read_ahead;
+    use crate::limits::MAX_REQUEST_BYTES;
+
+    const READ: u64 = 32 << 20;
+
+    /// What a cold read reads ahead is charged to the in-flight body budget
+    /// while the read lives, leaving one request's worth free, and a budget
+    /// that cannot spare it keeps the read to one piece: the bytes a node
+    /// holds for reads stay bounded, and no read is refused for them.
+    #[test]
+    fn a_cold_reads_read_ahead_is_charged_to_the_body_budget() {
+        let ahead = COLD_SNAPSHOT_READ_PIECE_BYTES.saturating_mul(3);
+        let capacity = MAX_REQUEST_BYTES.saturating_add(ahead);
+        let reads = ReadBudget(Some(BodyBudget::new(
+            usize::try_from(capacity).expect("the budget fits usize"),
+        )));
+        let (pieces, permit) = read_ahead(&reads, READ);
+        assert_eq!((pieces, permit.is_some()), (4, true));
+        let (pieces, second) = read_ahead(&reads, READ);
+        assert_eq!((pieces, second.is_none()), (1, true));
+        drop(permit);
+        let (pieces, again) = read_ahead(&reads, READ);
+        assert_eq!((pieces, again.is_some()), (4, true));
+        drop(again);
+        // A read of one piece has nothing to read ahead.
+        let (pieces, none) = read_ahead(&reads, COLD_SNAPSHOT_READ_PIECE_BYTES);
+        assert_eq!((pieces, none.is_none()), (1, true));
+        // Without admission nothing bounds it.
+        assert_eq!(read_ahead(&ReadBudget(None), 1 << 30).0, 4);
+    }
 }

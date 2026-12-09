@@ -38,6 +38,7 @@ use crate::READ_MAX_RESPONSE_BYTES;
 use crate::SnapshotAnswer;
 use crate::SnapshotBody;
 use crate::SnapshotResource;
+use crate::admission::ReadBudget;
 use crate::read_at_token;
 use crate::read_error_or_leader_redirect_async;
 use crate::read_precondition_failed;
@@ -166,6 +167,7 @@ pub(crate) async fn read_immutable_snapshot(
     method: Method,
     OriginalUri(uri): OriginalUri,
     Path(path): Path<ImmutablePath>,
+    budget: ReadBudget,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
@@ -181,6 +183,7 @@ pub(crate) async fn read_immutable_snapshot(
             if_incarnation: Some(resource.incarnation.get()),
             resource: SnapshotResource::Immutable,
             body: SnapshotBody::of(&method),
+            budget,
         },
         &headers,
         &request_target(&uri),

@@ -195,6 +195,7 @@ use ursula_shard::RaftGroupId;
 use wal_disk::WalDiskMonitor;
 
 use crate::admission::PendingAdmission;
+use crate::admission::ReadBudget;
 use crate::front_door::BodyState;
 use crate::front_door::HeadDecision;
 use crate::render::COMPRESS_MIN_BYTES;
@@ -4757,6 +4758,7 @@ pub(crate) async fn read_snapshot(
     method: Method,
     OriginalUri(uri): OriginalUri,
     Path(path): Path<SnapshotPath>,
+    budget: ReadBudget,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
@@ -4782,6 +4784,7 @@ pub(crate) async fn read_snapshot(
             if_incarnation,
             resource: SnapshotResource::Stream,
             body: SnapshotBody::of(&method),
+            budget,
         },
         &headers,
         &request_target(&uri),
@@ -4807,6 +4810,8 @@ pub(crate) struct SnapshotAnswer {
     pub(crate) if_incarnation: Option<u64>,
     pub(crate) resource: SnapshotResource,
     pub(crate) body: SnapshotBody,
+    /// What a cold body's read-ahead is charged to.
+    pub(crate) budget: ReadBudget,
 }
 
 /// Whether a snapshot answer carries its body.
@@ -4911,7 +4916,9 @@ pub(crate) async fn snapshot_answer(
             }
             let body = match object {
                 Some(object) if len > 0 => {
-                    match cold_snapshot::cold_snapshot_body(state, object, start, len).await {
+                    match cold_snapshot::cold_snapshot_body(state, &read.budget, object, start, len)
+                        .await
+                    {
                         Ok(body) => body,
                         Err(response) => return response,
                     }
@@ -4945,6 +4952,7 @@ pub(crate) async fn bootstrap_stream(
     State(state): State<HttpState>,
     OriginalUri(uri): OriginalUri,
     Path(path): Path<StreamPath>,
+    budget: ReadBudget,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
@@ -4979,7 +4987,9 @@ pub(crate) async fn bootstrap_stream(
             }
             match response.snapshot_object.clone() {
                 None => bootstrap_response(response),
-                Some(object) => cold_snapshot::bootstrap_response(&state, response, object).await,
+                Some(object) => {
+                    cold_snapshot::bootstrap_response(&state, &budget, response, object).await
+                }
             }
         }
         Err(err) => read_error_or_leader_redirect_async(&state, err, &request_target(&uri)).await,
