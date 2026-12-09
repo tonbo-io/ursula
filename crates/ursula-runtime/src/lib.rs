@@ -151,7 +151,7 @@ pub use cold_uploads::CommittedLeader;
 pub use cold_uploads::ProposedUpload;
 pub use cold_uploads::UploadFence;
 pub use cold_uploads::upload_not_leading;
-pub use cold_uploads::uploaded_object;
+pub use cold_uploads::uploaded_objects;
 pub use cold_worker::spawn_cold_compaction_worker_if_configured;
 pub use cold_worker::spawn_cold_flush_worker_if_configured;
 pub use cold_worker::spawn_cold_gc_worker_if_configured;

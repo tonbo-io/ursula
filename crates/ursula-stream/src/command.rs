@@ -11,6 +11,7 @@ use crate::history::BackupDigest;
 use crate::model::ColdChunkRef;
 use crate::model::ExternalPayloadRef;
 use crate::model::ObjectPayloadRef;
+use crate::model::PackRef;
 use crate::model::ProducerRequest;
 use crate::snapshot::StreamSnapshot;
 
@@ -90,6 +91,36 @@ pub enum StreamCommand {
         content_type: String,
         object: ExternalPayloadRef,
         digest: String,
+        now_ms: u64,
+        expected_incarnation: Option<u64>,
+    },
+    /// Turns staged parts the proposer assembled into a batch's pending
+    /// packs (docs/architecture/packed-snapshots.md). `oldest_part_ms` is
+    /// the earliest staging time of the parts the batch names.
+    StagePacks {
+        stream_id: BucketStreamId,
+        batch: String,
+        packs: Vec<PackRef>,
+        oldest_part_ms: u64,
+        now_ms: u64,
+    },
+    /// Releases the stream's pending packs whose time passed at `now_ms`.
+    ExpirePendingPacks {
+        stream_id: BucketStreamId,
+        now_ms: u64,
+    },
+    /// Publishes a packed snapshot: an index, inline in `index` or staged as
+    /// the cold-tier `index_object` with the digest its proposer computed,
+    /// and the packs its trailer lists, pending or kept from `base`.
+    PublishSnapshotPacked {
+        stream_id: BucketStreamId,
+        snapshot_offset: u64,
+        content_type: String,
+        index: Bytes,
+        index_object: Option<ExternalPayloadRef>,
+        digest: String,
+        base: Option<u64>,
+        pack_ids: Vec<String>,
         now_ms: u64,
         expected_incarnation: Option<u64>,
     },
@@ -261,6 +292,10 @@ pub const COMMAND_LOG_OVERHEAD_BYTES: u64 = 128;
 /// carries.
 const CHUNK_REF_LOG_BYTES: u64 = 160;
 
+/// Allowance per pack id a packed publish carries: up to 64 bytes and its
+/// length.
+const PACK_ID_LOG_BYTES: u64 = 72;
+
 pub(crate) fn len_u64(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
 }
@@ -284,6 +319,15 @@ impl StreamCommand {
             Self::Append { payload, .. } | Self::PublishSnapshot { payload, .. } => {
                 len_u64(payload.len())
             }
+            Self::StagePacks { packs, .. } => packs
+                .iter()
+                .map(|pack| pack.inline_len().saturating_add(CHUNK_REF_LOG_BYTES))
+                .fold(0, u64::saturating_add),
+            Self::PublishSnapshotPacked {
+                index, pack_ids, ..
+            } => len_u64(index.len())
+                .saturating_add(CHUNK_REF_LOG_BYTES)
+                .saturating_add(len_u64(pack_ids.len()).saturating_mul(PACK_ID_LOG_BYTES)),
             Self::CompactCold { old_chunks, .. } => len_u64(old_chunks.len())
                 .saturating_add(1)
                 .saturating_mul(CHUNK_REF_LOG_BYTES),
@@ -298,11 +342,16 @@ impl StreamCommand {
                 .streams
                 .iter()
                 .map(|stream| {
-                    let visible = stream
-                        .visible_snapshot
-                        .as_ref()
-                        .map_or(0, |visible| visible.payload.len());
-                    let bodies = len_u64(stream.payload.len()).saturating_add(len_u64(visible));
+                    let visible = stream.visible_snapshot.as_ref().map_or(0, |visible| {
+                        visible
+                            .packs
+                            .iter()
+                            .map(PackRef::inline_len)
+                            .fold(len_u64(visible.payload.len()), u64::saturating_add)
+                    });
+                    let bodies = len_u64(stream.payload.len())
+                        .saturating_add(visible)
+                        .saturating_add(stream.packs.pending_inline_bytes());
                     COMMAND_LOG_OVERHEAD_BYTES
                         .saturating_add(bodies.saturating_mul(2))
                         .saturating_add(
@@ -363,6 +412,25 @@ impl fmt::Display for StreamCommand {
                 f,
                 "publish_snapshot_external:{stream_id}:{snapshot_offset}:{} bytes",
                 object.payload_len
+            ),
+            Self::StagePacks {
+                stream_id,
+                batch,
+                packs,
+                ..
+            } => write!(f, "stage_packs:{stream_id}:{batch}:{} packs", packs.len()),
+            Self::ExpirePendingPacks { stream_id, now_ms } => {
+                write!(f, "expire_pending_packs:{stream_id}:now_ms={now_ms}")
+            }
+            Self::PublishSnapshotPacked {
+                stream_id,
+                snapshot_offset,
+                pack_ids,
+                ..
+            } => write!(
+                f,
+                "publish_snapshot_packed:{stream_id}:{snapshot_offset}:{} packs",
+                pack_ids.len()
             ),
             Self::AdvanceRetention {
                 stream_id,

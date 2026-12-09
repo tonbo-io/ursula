@@ -219,8 +219,9 @@ impl StreamStateMachine {
     }
 
     /// Object paths one stream's replicated state references directly:
-    /// shared and exclusive chunk refs, external payload refs and a cold
-    /// snapshot body (F16). Pages hold the rest; the orphan sweep reads them
+    /// shared and exclusive chunk refs, external payload refs, a cold
+    /// snapshot body (F16), and the objects of its packs and the pending
+    /// packs. Pages hold the rest; the orphan sweep reads them
     /// separately.
     pub fn stream_referenced_cold_paths(&self, stream_id: &BucketStreamId) -> Vec<String> {
         let Some(slot) = self.stream_slot(stream_id) else {
@@ -241,6 +242,14 @@ impl StreamStateMachine {
                     .as_ref()
                     .and_then(|snapshot| snapshot.object.as_ref())
                     .map(|object| object.s3_path.clone()),
+            )
+            .chain(
+                slot.visible_snapshot
+                    .iter()
+                    .flat_map(|snapshot| snapshot.packs.iter())
+                    .chain(slot.packs.pending.iter().map(|pending| &pending.pack))
+                    .filter_map(crate::model::PackRef::object_path)
+                    .map(str::to_owned),
             )
             .collect()
     }

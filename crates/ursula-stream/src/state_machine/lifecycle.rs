@@ -175,6 +175,7 @@ impl StreamStateMachine {
             cold: StreamColdState::with_generation(created_at_ms),
             retained_offset: 0,
             visible_snapshot: None,
+            packs: crate::model::StreamPackState::default(),
             producers: HashMap::new(),
             retired_epoch_watermark: None,
             history: self.history_id(),
@@ -296,6 +297,7 @@ impl StreamStateMachine {
             cold,
             retained_offset: 0,
             visible_snapshot: None,
+            packs: crate::model::StreamPackState::default(),
             producers: HashMap::new(),
             retired_epoch_watermark: None,
             history: self.history_id(),
@@ -506,15 +508,36 @@ impl StreamStateMachine {
                 );
             }
         }
-        // A cold snapshot body is referenced only by state (F16).
-        if let Some(object) = slot
+        // A cold snapshot body, its packs and the stream's pending packs are
+        // referenced only by state (F16).
+        let snapshot_paths = slot
             .visible_snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.object.as_ref())
-        {
+            .iter()
+            .flat_map(|snapshot| {
+                snapshot
+                    .object
+                    .iter()
+                    .map(|object| object.s3_path.clone())
+                    .chain(
+                        snapshot
+                            .packs
+                            .iter()
+                            .filter_map(crate::model::PackRef::object_path)
+                            .map(str::to_owned),
+                    )
+            })
+            .chain(
+                slot.packs
+                    .pending
+                    .iter()
+                    .filter_map(|pending| pending.pack.object_path())
+                    .map(str::to_owned),
+            )
+            .collect::<Vec<_>>();
+        if !snapshot_paths.is_empty() {
             self.cold_gc.enqueue(
                 stream_id.bucket_id.clone(),
-                ColdGcTarget::Paths(vec![object.s3_path.clone()]),
+                ColdGcTarget::Paths(snapshot_paths),
             );
         }
         self.release_shared_cold_objects(&stream_id.bucket_id, shared_paths, 0);
@@ -527,10 +550,19 @@ impl StreamStateMachine {
         let inline_snapshot = slot
             .visible_snapshot
             .as_ref()
-            .filter(|snapshot| snapshot.object.is_none())
             .map_or(0, |snapshot| {
-                u64::try_from(snapshot.payload.len()).unwrap_or(u64::MAX)
-            });
+                let index = if snapshot.object.is_none() {
+                    u64::try_from(snapshot.payload.len()).unwrap_or(u64::MAX)
+                } else {
+                    0
+                };
+                snapshot
+                    .packs
+                    .iter()
+                    .map(crate::model::PackRef::inline_len)
+                    .fold(index, u64::saturating_add)
+            })
+            .saturating_add(slot.packs.pending_inline_bytes());
         self.removed.streams = self.removed.streams.saturating_add(1);
         self.removed.bytes = self
             .removed
@@ -576,6 +608,12 @@ impl StreamStateMachine {
                 stream_id, now_ms, ..
             }
             | StreamCommand::PublishSnapshotExternal {
+                stream_id, now_ms, ..
+            }
+            | StreamCommand::PublishSnapshotPacked {
+                stream_id, now_ms, ..
+            }
+            | StreamCommand::StagePacks {
                 stream_id, now_ms, ..
             }
             | StreamCommand::AdvanceRetention {

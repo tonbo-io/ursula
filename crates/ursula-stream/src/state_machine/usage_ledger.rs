@@ -625,17 +625,28 @@ pub(super) fn retained_bytes(slot: &StreamSlot) -> u64 {
         .saturating_sub(slot.retained_offset)
 }
 
-/// Body length of `slot`'s latest visible snapshot, as uploaded: the inline
-/// payload's length, or `payload_len` of the cold object that holds the
-/// body. `None` without a published snapshot. The one rule of the
-/// `snapshot_bytes` gauge, per bucket and per version.
+/// Stored snapshot bytes of `slot`, as uploaded: the latest visible
+/// snapshot's body (the inline payload's length, or `payload_len` of the
+/// cold object that holds it), the packs it lists, and the stream's pending
+/// packs. `None` without a published snapshot or a pending pack. The one
+/// rule of the `snapshot_bytes` gauge, per bucket and per version.
 pub(super) fn visible_snapshot_bytes(slot: &StreamSlot) -> Option<u64> {
-    slot.visible_snapshot.as_ref().map(|snapshot| {
-        snapshot.object.as_ref().map_or_else(
+    let pending = (!slot.packs.pending.is_empty()).then(|| slot.packs.pending_bytes());
+    let visible = slot.visible_snapshot.as_ref().map(|snapshot| {
+        let body = snapshot.object.as_ref().map_or_else(
             || u64::try_from(snapshot.payload.len()).unwrap_or(u64::MAX),
             |object| object.payload_len,
-        )
-    })
+        );
+        snapshot
+            .packs
+            .iter()
+            .map(crate::model::PackRef::size)
+            .fold(body, u64::saturating_add)
+    });
+    match (visible, pending) {
+        (None, None) => None,
+        (visible, pending) => Some(visible.unwrap_or(0).saturating_add(pending.unwrap_or(0))),
+    }
 }
 
 /// What `record` adds to a group snapshot: its ids and

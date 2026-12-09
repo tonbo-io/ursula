@@ -61,6 +61,15 @@ pub enum StreamResponse {
         snapshot_offset: u64,
         snapshot_digest: String,
     },
+    /// A pack batch's packs, in the order of the batch: created now, or by
+    /// an earlier request with the same key whose packs are all pending.
+    PacksStaged {
+        pack_ids: Vec<String>,
+    },
+    /// The pending packs a sweep released.
+    PendingPacksExpired {
+        released: u64,
+    },
     RetentionAdvanced {
         retained_offset: u64,
     },
@@ -210,6 +219,14 @@ pub enum StreamErrorCode {
     /// the group's current one (#613): two proposers raced. Nothing was
     /// applied.
     HistoryMismatch,
+    /// A pack batch key whose packs are no longer all pending, or one the
+    /// stream cannot tell from a forgotten one.
+    PackBatchConsumed,
+    /// A stream's pending packs would exceed their bound.
+    PendingPacksLimit,
+    /// A packed snapshot's index and packs would exceed their bound
+    /// (`Ursula-Max-Packed-Snapshot-Bytes`).
+    SnapshotTooLarge,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,6 +261,10 @@ pub enum StreamErrorContext {
     /// sequence as a compare-and-set retries from it.
     LastStreamSeq {
         seq: String,
+    },
+    /// How long until the request may be admitted.
+    RetryAfterMs {
+        ms: u64,
     },
 }
 

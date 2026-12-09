@@ -28,6 +28,7 @@ use ursula_stream::ClosedEpoch;
 use ursula_stream::ColdChunkRef;
 use ursula_stream::ColdGcEntry;
 use ursula_stream::ColdGcTarget;
+use ursula_stream::ConsumedBatch;
 use ursula_stream::ExternalPayloadRef;
 use ursula_stream::HistoryEvent;
 use ursula_stream::HistoryLeader;
@@ -36,6 +37,9 @@ use ursula_stream::InheritedHistory;
 use ursula_stream::InheritedReport;
 use ursula_stream::ObjectPayloadRef;
 use ursula_stream::Opened;
+use ursula_stream::PackBody;
+use ursula_stream::PackRef;
+use ursula_stream::PendingPack;
 use ursula_stream::ProducerAck;
 use ursula_stream::ProducerDelivery;
 use ursula_stream::ProducerReceipt;
@@ -43,6 +47,7 @@ use ursula_stream::ProducerRequest;
 use ursula_stream::ProducerSnapshot;
 use ursula_stream::StreamCommand;
 use ursula_stream::StreamMetadata;
+use ursula_stream::StreamPackState;
 use ursula_stream::StreamSnapshot;
 use ursula_stream::StreamSnapshotEntry;
 use ursula_stream::StreamStatus;
@@ -147,6 +152,16 @@ fn hot_backlog() -> Option<WriteHotBacklog> {
     })
 }
 
+/// A pack batch key.
+const BATCH: &str = "0123456789abcdef0123456789abcdef";
+
+fn pack(id: &str, body: PackBody) -> PackRef {
+    PackRef {
+        id: id.to_owned(),
+        body,
+    }
+}
+
 fn receipt() -> WriteReceipt {
     WriteReceipt {
         start_offset: 18,
@@ -225,6 +240,32 @@ pub fn stream_commands() -> Vec<StreamCommand> {
             object: external("cold/tenant/orders/snapshot/19"),
             digest: "snapshot-digest".to_owned(),
             now_ms: 1_700_000_000_005,
+            expected_incarnation: Some(INCARNATION),
+        },
+        StreamCommand::StagePacks { .. } => StreamCommand::StagePacks {
+            stream_id: stream(),
+            batch: BATCH.to_owned(),
+            packs: vec![
+                pack("pack-a", PackBody::Object(external("cold/tenant/_packs/a.bin"))),
+                pack("pack-b", PackBody::Inline(b"inline-pack".to_vec())),
+            ],
+            oldest_part_ms: 1_700_000_000_015,
+            now_ms: 1_700_000_000_016,
+        },
+        StreamCommand::ExpirePendingPacks { .. } => StreamCommand::ExpirePendingPacks {
+            stream_id: stream(),
+            now_ms: 1_700_000_000_017,
+        },
+        StreamCommand::PublishSnapshotPacked { .. } => StreamCommand::PublishSnapshotPacked {
+            stream_id: stream(),
+            snapshot_offset: 20,
+            content_type: "application/vnd.sqlite-ursula".to_owned(),
+            index: Bytes::from_static(b"index"),
+            index_object: Some(external("cold/tenant/orders/snapshot/20")),
+            digest: "packed-digest".to_owned(),
+            base: Some(16),
+            pack_ids: vec!["pack-a".to_owned(), "pack-kept".to_owned()],
+            now_ms: 1_700_000_000_018,
             expected_incarnation: Some(INCARNATION),
         },
         StreamCommand::AdvanceRetention { .. } => StreamCommand::AdvanceRetention {
@@ -592,7 +633,32 @@ fn full_stream() -> StreamSnapshotEntry {
             payload: br#"{"count":2}"#.to_vec(),
             digest: "snapshot-digest".to_owned(),
             object: Some(external("cold/tenant/orders/snapshot/16")),
+            packs: vec![
+                pack(
+                    "pack-kept",
+                    PackBody::Object(external("cold/tenant/_packs/kept.bin")),
+                ),
+                pack("pack-small", PackBody::Inline(b"small-pack".to_vec())),
+            ],
         }),
+        packs: StreamPackState {
+            pending: vec![PendingPack {
+                pack: pack(
+                    "pack-a",
+                    PackBody::Object(external("cold/tenant/_packs/a.bin")),
+                ),
+                batch: BATCH.to_owned(),
+                place: 1,
+                batch_len: 2,
+                expires_at_ms: 1_700_086_400_000,
+            }],
+            consumed: [ConsumedBatch {
+                batch: "fedcba9876543210fedcba9876543210".to_owned(),
+                consumed_at_ms: 1_700_000_070_000,
+            }]
+            .into(),
+            batch_floor_ms: Some(1_700_000_065_000),
+        },
         producer_states: vec![ProducerSnapshot {
             producer_id: "writer".to_owned(),
             epoch: 2,
@@ -775,6 +841,45 @@ fn vary_command_by(command: StreamCommand, mask: &mut Mask) -> StreamCommand {
             content_type,
             object,
             digest,
+            now_ms,
+            expected_incarnation: mask.keep(expected_incarnation),
+        },
+        StreamCommand::StagePacks {
+            stream_id,
+            batch,
+            packs,
+            oldest_part_ms,
+            now_ms,
+        } => StreamCommand::StagePacks {
+            stream_id,
+            batch,
+            packs,
+            oldest_part_ms,
+            now_ms,
+        },
+        StreamCommand::ExpirePendingPacks { stream_id, now_ms } => {
+            StreamCommand::ExpirePendingPacks { stream_id, now_ms }
+        }
+        StreamCommand::PublishSnapshotPacked {
+            stream_id,
+            snapshot_offset,
+            content_type,
+            index,
+            index_object,
+            digest,
+            base,
+            pack_ids,
+            now_ms,
+            expected_incarnation,
+        } => StreamCommand::PublishSnapshotPacked {
+            stream_id,
+            snapshot_offset,
+            content_type,
+            index,
+            index_object: mask.keep(index_object),
+            digest,
+            base: mask.keep(base),
+            pack_ids,
             now_ms,
             expected_incarnation: mask.keep(expected_incarnation),
         },
@@ -1220,6 +1325,7 @@ fn vary_stream_by(stream: StreamSnapshotEntry, mask: &mut Mask) -> StreamSnapsho
         external_segments,
         retained_offset,
         visible_snapshot,
+        packs,
         producer_states,
         retired_epoch_watermark,
         history,
@@ -1261,6 +1367,10 @@ fn vary_stream_by(stream: StreamSnapshotEntry, mask: &mut Mask) -> StreamSnapsho
                 object: mask.keep(visible.object),
                 ..visible
             }),
+        packs: StreamPackState {
+            batch_floor_ms: mask.keep(packs.batch_floor_ms),
+            ..packs
+        },
         producer_states: producer_states
             .into_iter()
             .map(|producer| ProducerSnapshot {

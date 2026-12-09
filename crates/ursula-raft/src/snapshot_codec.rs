@@ -18,6 +18,7 @@ use ursula_stream::ClosedEpoch;
 use ursula_stream::ColdGcEntry;
 use ursula_stream::ColdGcTarget;
 use ursula_stream::CommittedUsage;
+use ursula_stream::ConsumedBatch;
 use ursula_stream::EndRecord;
 use ursula_stream::HistoryEvent;
 use ursula_stream::HotPayloadSegment;
@@ -25,10 +26,14 @@ use ursula_stream::InheritedHistory;
 use ursula_stream::LastWrite;
 use ursula_stream::ObjectPayloadRef;
 use ursula_stream::Opened;
+use ursula_stream::PackBody;
+use ursula_stream::PackRef;
+use ursula_stream::PendingPack;
 use ursula_stream::ProducerReceipt;
 use ursula_stream::ProducerSnapshot;
 use ursula_stream::StreamEnd;
 use ursula_stream::StreamMetadata;
+use ursula_stream::StreamPackState;
 use ursula_stream::StreamSnapshot;
 use ursula_stream::StreamSnapshotEntry;
 use ursula_stream::StreamStatus;
@@ -410,6 +415,7 @@ fn stream_to_proto(
             offset: inherited.offset,
         }),
         usage: Some(usage_to_proto(usage)),
+        packs: (!entry.packs.is_empty()).then(|| pack_state_to_proto(entry.packs)),
     })
 }
 
@@ -438,7 +444,10 @@ fn stream_from_proto(
             .map(object_ref_from_proto)
             .collect(),
         retained_offset: required(entry.retained_offset, "snapshot stream retained_offset")?,
-        visible_snapshot: entry.visible_snapshot.map(visible_snapshot_from_proto),
+        visible_snapshot: entry
+            .visible_snapshot
+            .map(visible_snapshot_from_proto)
+            .transpose()?,
         producer_states: entry
             .producer_states
             .into_iter()
@@ -450,6 +459,11 @@ fn stream_from_proto(
             history: inherited.history,
             offset: inherited.offset,
         }),
+        packs: entry
+            .packs
+            .map(pack_state_from_proto)
+            .transpose()?
+            .unwrap_or_default(),
     };
     Ok((entry, usage))
 }
@@ -696,17 +710,104 @@ fn visible_snapshot_to_proto(snapshot: StreamVisibleSnapshot) -> proto::StreamVi
         payload: snapshot.payload.into(),
         digest: snapshot.digest,
         object: snapshot.object,
+        packs: snapshot.packs.into_iter().map(pack_to_proto).collect(),
     }
 }
 
-fn visible_snapshot_from_proto(snapshot: proto::StreamVisibleSnapshotV1) -> StreamVisibleSnapshot {
-    StreamVisibleSnapshot {
+fn visible_snapshot_from_proto(
+    snapshot: proto::StreamVisibleSnapshotV1,
+) -> Result<StreamVisibleSnapshot, SnapshotStoreError> {
+    Ok(StreamVisibleSnapshot {
         offset: snapshot.offset,
         content_type: snapshot.content_type,
         payload: snapshot.payload.to_vec(),
         digest: snapshot.digest,
         object: snapshot.object,
+        packs: snapshot
+            .packs
+            .into_iter()
+            .map(pack_from_proto)
+            .collect::<Result<Vec<_>, _>>()?,
+    })
+}
+
+fn pack_to_proto(pack: PackRef) -> proto::PackRefV1 {
+    proto::PackRefV1 {
+        id: pack.id,
+        body: Some(match pack.body {
+            PackBody::Object(object) => proto::pack_ref_v1::Body::Object(object),
+            PackBody::Inline(bytes) => proto::pack_ref_v1::Body::Inline(bytes.into()),
+        }),
     }
+}
+
+fn pack_from_proto(pack: proto::PackRefV1) -> Result<PackRef, SnapshotStoreError> {
+    let body = match required(pack.body, "pack body")? {
+        proto::pack_ref_v1::Body::Object(object) => PackBody::Object(object),
+        proto::pack_ref_v1::Body::Inline(bytes) => PackBody::Inline(bytes.to_vec()),
+    };
+    Ok(PackRef { id: pack.id, body })
+}
+
+fn pack_state_to_proto(state: StreamPackState) -> proto::StreamPackStateV1 {
+    proto::StreamPackStateV1 {
+        pending: state
+            .pending
+            .into_iter()
+            .map(|pending| proto::PendingPackV1 {
+                pack: Some(pack_to_proto(pending.pack)),
+                batch: pending.batch,
+                place: u32::from(pending.place),
+                batch_len: u32::from(pending.batch_len),
+                expires_at_ms: pending.expires_at_ms,
+            })
+            .collect(),
+        consumed: state
+            .consumed
+            .into_iter()
+            .map(|consumed| proto::ConsumedBatchV1 {
+                batch: consumed.batch,
+                consumed_at_ms: consumed.consumed_at_ms,
+            })
+            .collect(),
+        batch_floor_ms: state.batch_floor_ms,
+    }
+}
+
+fn pack_state_from_proto(
+    state: proto::StreamPackStateV1,
+) -> Result<StreamPackState, SnapshotStoreError> {
+    let place = |value: u32, field: &str| {
+        u16::try_from(value).map_err(|_overflow| {
+            SnapshotStoreError::Deserialize(format!(
+                "pending pack {field} {value} does not fit u16"
+            ))
+        })
+    };
+    Ok(StreamPackState {
+        pending: state
+            .pending
+            .into_iter()
+            .map(|pending| {
+                Ok(PendingPack {
+                    pack: pack_from_proto(required(pending.pack, "pending pack")?)?,
+                    batch: pending.batch,
+                    place: place(pending.place, "place")?,
+                    batch_len: place(pending.batch_len, "batch_len")?,
+                    expires_at_ms: pending.expires_at_ms,
+                })
+            })
+            .collect::<Result<Vec<_>, SnapshotStoreError>>()?,
+        consumed: state
+            .consumed
+            .into_iter()
+            .map(|consumed| ConsumedBatch {
+                batch: consumed.batch,
+                consumed_at_ms: consumed.consumed_at_ms,
+            })
+            .collect(),
+        batch_floor_ms: state.batch_floor_ms,
+    })
 }
 
 fn producer_to_proto(producer: ProducerSnapshot) -> proto::ProducerSnapshotV1 {

@@ -226,6 +226,9 @@ pub(crate) fn stream_error_answer(code: StreamErrorCode) -> (StatusCode, ErrorCo
         }
         StreamErrorCode::ImportConflict => (S::CONFLICT, ErrorCode::ImportConflict),
         StreamErrorCode::ImportInvalid => (S::BAD_REQUEST, ErrorCode::ImportInvalid),
+        StreamErrorCode::PackBatchConsumed => (S::CONFLICT, ErrorCode::PackBatchConsumed),
+        StreamErrorCode::PendingPacksLimit => (S::PAYLOAD_TOO_LARGE, ErrorCode::PendingPacksLimit),
+        StreamErrorCode::SnapshotTooLarge => (S::PAYLOAD_TOO_LARGE, ErrorCode::SnapshotTooLarge),
         // Only the history driver proposes the event: a server fault.
         StreamErrorCode::HistoryMismatch => (S::INTERNAL_SERVER_ERROR, ErrorCode::HistoryMismatch),
         // F3 producer cap.
@@ -673,7 +676,8 @@ pub(crate) fn producer_refusal_answer(
         | StreamErrorContext::StaleColdFlushCandidate
         | StreamErrorContext::StreamIncarnation { .. }
         | StreamErrorContext::LatestSnapshot { .. }
-        | StreamErrorContext::LastStreamSeq { .. } => None,
+        | StreamErrorContext::LastStreamSeq { .. }
+        | StreamErrorContext::RetryAfterMs { .. } => None,
     })
 }
 
@@ -1619,6 +1623,9 @@ mod tests {
             StreamErrorCode::CreatedAtOutOfRange,
             StreamErrorCode::IncarnationMismatch,
             StreamErrorCode::HistoryPending,
+            StreamErrorCode::PackBatchConsumed,
+            StreamErrorCode::PendingPacksLimit,
+            StreamErrorCode::SnapshotTooLarge,
         ] {
             let name = format!("{code:?}");
             let mut wire = String::new();

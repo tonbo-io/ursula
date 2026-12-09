@@ -145,6 +145,13 @@ error_codes! {
     IncarnationMismatch = "INCARNATION_MISMATCH", "Stream-Incarnation does not match the stream";
     /// The stream's group has not applied its history yet (`503`).
     HistoryPending = "HISTORY_PENDING", "the stream's group is not ready yet; retry";
+    /// A pack batch key whose packs are no longer all pending, or one the
+    /// stream cannot tell from a forgotten batch (`409`): start the publish
+    /// over with new parts and a new key.
+    PackBatchConsumed = "PACK_BATCH_CONSUMED", "the pack batch is consumed; start the publish over";
+    /// The stream's pending packs would exceed their bound (`413`, naming
+    /// `Ursula-Max-Pending-Packs` or `Ursula-Max-Pending-Pack-Bytes`).
+    PendingPacksLimit = "PENDING_PACKS_LIMIT", "the stream holds as many pending packs as it may";
 
     // The request.
     /// A `4xx` that no other code names: a malformed request, or a refusal
@@ -640,6 +647,8 @@ mod tests {
             (ErrorCode::HistoryMismatch, "HISTORY_MISMATCH"),
             (ErrorCode::IncarnationMismatch, "INCARNATION_MISMATCH"),
             (ErrorCode::HistoryPending, "HISTORY_PENDING"),
+            (ErrorCode::PackBatchConsumed, "PACK_BATCH_CONSUMED"),
+            (ErrorCode::PendingPacksLimit, "PENDING_PACKS_LIMIT"),
             (ErrorCode::InvalidRequest, "INVALID_REQUEST"),
             (ErrorCode::InvalidHeader, "INVALID_HEADER"),
             (ErrorCode::InvalidQuery, "INVALID_QUERY"),

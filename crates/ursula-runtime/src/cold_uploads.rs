@@ -13,8 +13,8 @@
 //! - [`UploadFence`]: the leadership an upload was planned under.
 //! - [`ProposedUpload`]: the one value through which an upload's proposals
 //!   reach its fence.
-//! - [`uploaded_object`]: the object a command names as new, which the Raft
-//!   engine refuses to propose without a fence.
+//! - [`uploaded_objects`]: the objects a command names as new, which the
+//!   Raft engine refuses to propose without a fence.
 //! - `fence_ledger` (madsim only): the fence of each proposed upload and the
 //!   leadership each applied naming carries, for the DST scenario
 //!   `cold_uploads_stay_fenced`.
@@ -136,20 +136,28 @@ pub fn upload_not_leading() -> GroupEngineError {
     })
 }
 
-/// The object `command` names as new that its proposer uploaded, if it names
-/// one: such a command is proposed only with the fence of its upload. The
+/// The objects `command` names as new that its proposer uploaded, if it
+/// names any: such a command is proposed only with the fence of its upload. The
 /// match lists every command, so a new upload command cannot be proposed
 /// without one by accident.
-pub fn uploaded_object(command: &StreamCommand) -> Option<&str> {
+pub fn uploaded_objects(command: &StreamCommand) -> Vec<&str> {
     match command {
         StreamCommand::CreateExternal {
             initial_payload, ..
-        } => Some(&initial_payload.s3_path),
-        StreamCommand::AppendExternal { payload, .. } => Some(&payload.s3_path),
-        StreamCommand::PublishSnapshotExternal { object, .. } => Some(&object.s3_path),
-        StreamCommand::FlushCold { chunk, .. } => Some(&chunk.s3_path),
-        StreamCommand::CompactCold { replacement, .. } => Some(&replacement.s3_path),
-        StreamCommand::IfIncarnation { command, .. } => uploaded_object(command),
+        } => vec![initial_payload.s3_path.as_str()],
+        StreamCommand::AppendExternal { payload, .. } => vec![payload.s3_path.as_str()],
+        StreamCommand::PublishSnapshotExternal { object, .. } => vec![object.s3_path.as_str()],
+        StreamCommand::PublishSnapshotPacked { index_object, .. } => index_object
+            .iter()
+            .map(|object| object.s3_path.as_str())
+            .collect(),
+        StreamCommand::StagePacks { packs, .. } => packs
+            .iter()
+            .filter_map(ursula_stream::PackRef::object_path)
+            .collect(),
+        StreamCommand::FlushCold { chunk, .. } => vec![chunk.s3_path.as_str()],
+        StreamCommand::CompactCold { replacement, .. } => vec![replacement.s3_path.as_str()],
+        StreamCommand::IfIncarnation { command, .. } => uploaded_objects(command),
         // An import names the operator's cold copy, which no leadership of
         // this group uploaded. The rest carry their bytes inline or name
         // objects that earlier entries committed.
@@ -168,7 +176,8 @@ pub fn uploaded_object(command: &StreamCommand) -> Option<&str> {
         | StreamCommand::NewHistory { .. }
         | StreamCommand::TidyStream { .. }
         | StreamCommand::Sweep { .. }
-        | StreamCommand::OffloadColdRefs { .. } => None,
+        | StreamCommand::ExpirePendingPacks { .. }
+        | StreamCommand::OffloadColdRefs { .. } => Vec::new(),
     }
 }
 
@@ -185,7 +194,7 @@ pub mod fence_ledger {
     use ursula_stream::StreamCommand;
 
     use super::CommittedLeader;
-    use super::uploaded_object;
+    use super::uploaded_objects;
 
     /// An applied entry that names an upload under a leadership other than
     /// the one the upload was fenced to.
@@ -234,25 +243,24 @@ pub mod fence_ledger {
 
     /// A replica applies `command`, committed under `leader`.
     pub fn note_applied(command: &StreamCommand, leader: CommittedLeader) {
-        let Some(object) = uploaded_object(command) else {
-            return;
-        };
-        LEDGER.with(|ledger| {
-            let mut ledger = ledger.borrow_mut();
-            if !ledger.armed {
-                return;
-            }
-            let Some(&fenced_to) = ledger.proposed.get(object) else {
-                return;
-            };
-            if fenced_to != leader {
-                ledger.broken.push(UnfencedNaming {
-                    object: object.to_owned(),
-                    fenced_to,
-                    applied_under: leader,
-                });
-            }
-        });
+        for object in uploaded_objects(command) {
+            LEDGER.with(|ledger| {
+                let mut ledger = ledger.borrow_mut();
+                if !ledger.armed {
+                    return;
+                }
+                let Some(&fenced_to) = ledger.proposed.get(object) else {
+                    return;
+                };
+                if fenced_to != leader {
+                    ledger.broken.push(UnfencedNaming {
+                        object: object.to_owned(),
+                        fenced_to,
+                        applied_under: leader,
+                    });
+                }
+            });
+        }
     }
 }
 
@@ -266,7 +274,7 @@ mod tests {
     use super::CommittedLeader;
     use super::ProposedUpload;
     use super::UploadFence;
-    use super::uploaded_object;
+    use super::uploaded_objects;
 
     fn stream() -> BucketStreamId {
         BucketStreamId::new("bucket", "stream")
@@ -293,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn uploaded_object_names_every_upload_command() {
+    fn uploaded_objects_names_every_upload_command() {
         let uploads = [
             (
                 StreamCommand::CreateExternal {
@@ -353,12 +361,12 @@ mod tests {
             ),
         ];
         for (command, object) in uploads {
-            assert_eq!(uploaded_object(&command), Some(object), "{command:?}");
+            assert_eq!(uploaded_objects(&command), vec![object], "{command:?}");
             let wrapped = StreamCommand::IfIncarnation {
                 incarnation: 7,
                 command: Box::new(command),
             };
-            assert_eq!(uploaded_object(&wrapped), Some(object), "{wrapped:?}");
+            assert_eq!(uploaded_objects(&wrapped), vec![object], "{wrapped:?}");
         }
         let inline = StreamCommand::Append {
             stream_id: stream(),
@@ -369,12 +377,12 @@ mod tests {
             producer: None,
             now_ms: 0,
         };
-        assert_eq!(uploaded_object(&inline), None);
+        assert!(uploaded_objects(&inline).is_empty());
         let offload = StreamCommand::OffloadColdRefs {
             stream_id: stream(),
             refs: Vec::new(),
         };
-        assert_eq!(uploaded_object(&offload), None);
+        assert!(uploaded_objects(&offload).is_empty());
     }
 
     #[test]

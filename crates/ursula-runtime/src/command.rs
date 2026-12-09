@@ -17,7 +17,7 @@ use crate::request::PurgeBucketRequest;
 
 /// A group's state as its snapshot holds it. The snapshot codec writes it
 /// as protobuf frames, so it has no serde form, and a backup exports only
-/// its `stream_snapshot` (backup format 5).
+/// its `stream_snapshot` (backup format 8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupSnapshot {
     pub placement: ShardPlacement,

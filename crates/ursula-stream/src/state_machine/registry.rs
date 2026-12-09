@@ -307,6 +307,7 @@ mod tests {
             cold: StreamColdState::default(),
             retained_offset: 0,
             visible_snapshot: None,
+            packs: crate::model::StreamPackState::default(),
             producers: HashMap::new(),
             retired_epoch_watermark: None,
             history: 0,

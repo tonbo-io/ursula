@@ -782,7 +782,7 @@ mod tests {
         samples
     }
 
-    /// A group object of backup format 5 encodes to the fixture's bytes, and
+    /// A group object of backup format 8 encodes to the fixture's bytes, and
     /// the decoder a restore reads it with (`decode_backup_snapshot`) turns
     /// the fixture's bytes back into the same snapshot. The fixture moves
     /// only when the backup format does, never with a format epoch, so a
@@ -792,15 +792,15 @@ mod tests {
     /// backup format: it sets `BACKUP_FORMAT_VERSION` to the format epoch,
     /// and the new format gets a fixture of its own.
     #[test]
-    fn backup_format_5_group_object_is_stable() {
+    fn backup_format_8_group_object_is_stable() {
         assert_eq!(
             ursula_stream::BACKUP_FORMAT_VERSION,
-            5,
-            "backup-format-5.json pins backup format 5 only"
+            8,
+            "backup-format-8.json pins backup format 8 only"
         );
         let actual = backup_format_samples();
         let fixture: std::collections::BTreeMap<String, Vec<u8>> =
-            serde_json::from_str(include_str!("fixtures/backup-format-5.json"))
+            serde_json::from_str(include_str!("fixtures/backup-format-8.json"))
                 .expect("the fixture parses");
         assert!(
             fixture == actual,
@@ -811,7 +811,7 @@ mod tests {
             .get("stream_snapshot")
             .expect("the fixture holds a group object");
         let restored = ursula_stream::decode_backup_snapshot(group_object)
-            .expect("a group object of backup format 5 restores");
+            .expect("a group object of backup format 8 restores");
         assert_eq!(restored, ursula_runtime::wire_samples::stream_snapshot());
     }
 

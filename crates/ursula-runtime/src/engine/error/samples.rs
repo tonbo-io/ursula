@@ -152,6 +152,9 @@ fn stream_refusals() -> Vec<StreamRefusal> {
         IncarnationMismatch,
         HistoryPending,
         HistoryMismatch,
+        PackBatchConsumed,
+        PendingPacksLimit,
+        SnapshotTooLarge,
     });
     let producer_refusals = every!(ProducerRefusal {
         ProducerRefusal::EpochClosed { .. } => ProducerRefusal::EpochClosed {
@@ -183,6 +186,7 @@ fn stream_refusals() -> Vec<StreamRefusal> {
         StreamErrorContext::LastStreamSeq { .. } => StreamErrorContext::LastStreamSeq {
             seq: "seq".to_owned(),
         },
+        StreamErrorContext::RetryAfterMs { .. } => StreamErrorContext::RetryAfterMs { ms: 300_001 },
     });
     contexts.extend(
         producer_refusals
