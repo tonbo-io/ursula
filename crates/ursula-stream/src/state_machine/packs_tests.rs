@@ -69,9 +69,25 @@ fn stage(
     })
 }
 
+/// A packed publish whose inline index is `index-{tag}`, keyed by its
+/// digest.
 fn publish(
     machine: &mut StreamStateMachine,
     offset: u64,
+    tag: &str,
+    base: Option<u64>,
+    pack_ids: &[&str],
+    now_ms: u64,
+) -> StreamResponse {
+    let index = format!("index-{tag}");
+    let digest = super::snapshot_digest(OCTET, index.as_bytes());
+    publish_keyed(machine, offset, &index, &digest, base, pack_ids, now_ms)
+}
+
+fn publish_keyed(
+    machine: &mut StreamStateMachine,
+    offset: u64,
+    index: &str,
     digest: &str,
     base: Option<u64>,
     pack_ids: &[&str],
@@ -81,7 +97,7 @@ fn publish(
         stream_id: stream(),
         snapshot_offset: offset,
         content_type: OCTET.to_owned(),
-        index: bytes::Bytes::from(format!("index-{digest}")),
+        index: bytes::Bytes::from(index.to_owned()),
         index_object: None,
         digest: digest.to_owned(),
         base,
@@ -200,9 +216,19 @@ fn a_batch_answers_its_repeat_while_pending_and_consumed_after_publish() {
         )),
         Some(StreamErrorCode::PackBatchConsumed)
     );
-    // The publish answers its repeat by its key, though its packs moved.
+    // The publish answers its repeat by its key, though its packs moved and
+    // whatever index bytes the repeat carries.
+    let key_digest = super::snapshot_digest(OCTET, b"index-d1");
     assert!(matches!(
-        publish(&mut machine, 4, "d1", None, &["p2", "p1"], 32),
+        publish_keyed(
+            &mut machine,
+            4,
+            "other bytes",
+            &key_digest,
+            None,
+            &["p2", "p1"],
+            32
+        ),
         StreamResponse::SnapshotPublished { .. }
     ));
     // Every pack object is referenced by state.
@@ -220,6 +246,32 @@ fn a_batch_answers_its_repeat_while_pending_and_consumed_after_publish() {
     );
     let restored = StreamStateMachine::restore(machine.snapshot()).expect("restore");
     assert_eq!(restored.snapshot(), machine.snapshot());
+}
+
+#[test]
+fn a_new_inline_index_must_match_its_digest() {
+    let mut machine = fresh_machine();
+    stage(
+        &mut machine,
+        &key(1),
+        vec![object_pack("p1", 1)],
+        LATE_PART_MS,
+        20,
+    );
+    let wrong = super::snapshot_digest(OCTET, b"something else");
+    assert_eq!(
+        code(&publish_keyed(
+            &mut machine,
+            4,
+            "index-d1",
+            &wrong,
+            None,
+            &["p1"],
+            30
+        )),
+        Some(StreamErrorCode::InvalidSnapshot)
+    );
+    assert_eq!(pending_ids(&machine), ["p1"]);
 }
 
 #[test]
@@ -504,16 +556,14 @@ fn a_delete_releases_pending_and_visible_packs() {
         stream_id: stream(),
         now_ms: 40,
     });
-    let released = gc_paths(&machine)
-        .into_iter()
-        .map(|(path, _)| path)
-        .collect::<Vec<_>>();
+    // A read planned while a pack was visible keeps it for the grace.
+    let released = gc_paths(&machine);
     assert!(
-        released.contains(&"_packs/p1.bin".to_owned()),
+        released.contains(&("_packs/p1.bin".to_owned(), 40 + GRACE)),
         "{released:?}"
     );
     assert!(
-        released.contains(&"_packs/p2.bin".to_owned()),
+        released.contains(&("_packs/p2.bin".to_owned(), 40 + GRACE)),
         "{released:?}"
     );
 }

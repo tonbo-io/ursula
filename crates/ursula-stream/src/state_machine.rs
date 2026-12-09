@@ -639,7 +639,10 @@ impl StreamStateMachine {
             } => {
                 let body = match index_object {
                     Some(object) => cold::SnapshotBody::Object { object, digest },
-                    None => cold::SnapshotBody::Inline(index.into()),
+                    None => cold::SnapshotBody::InlineKeyed {
+                        payload: index.into(),
+                        digest,
+                    },
                 };
                 self.publish_snapshot(
                     stream_id,

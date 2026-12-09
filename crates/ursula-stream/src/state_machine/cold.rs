@@ -25,6 +25,12 @@ pub const RETENTION_COLD_GC_GRACE_MS: u64 = 300_000;
 /// object with the digest its proposer computed (F16).
 pub(super) enum SnapshotBody {
     Inline(Vec<u8>),
+    /// Inline bytes with the digest the proposer named: the publish is
+    /// answered from that key first, and the bytes must match it.
+    InlineKeyed {
+        payload: Vec<u8>,
+        digest: String,
+    },
     Object {
         object: super::ExternalPayloadRef,
         digest: String,
@@ -152,11 +158,13 @@ impl StreamStateMachine {
                 tail_offset,
             );
         }
+        let keyed_inline = matches!(body, SnapshotBody::InlineKeyed { .. });
         let (payload, object, digest) = match body {
             SnapshotBody::Inline(payload) => {
                 let digest = super::snapshot_digest(&content_type, &payload);
                 (payload, None, digest)
             }
+            SnapshotBody::InlineKeyed { payload, digest } => (payload, None, digest),
             SnapshotBody::Object { object, digest } => (Vec::new(), Some(object), digest),
         };
         let current_snapshot = self
@@ -211,6 +219,13 @@ impl StreamStateMachine {
                     latest(),
                 );
             }
+        }
+        // Answered from its key above; a new keyed body must match its key.
+        if keyed_inline && super::snapshot_digest(&content_type, &payload) != digest {
+            return StreamResponse::error(
+                StreamErrorCode::InvalidSnapshot,
+                "snapshot body does not match its digest",
+            );
         }
         if let Err(response) = self.check_json_boundary(
             &stream_id,

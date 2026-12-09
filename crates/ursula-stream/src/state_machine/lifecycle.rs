@@ -508,36 +508,33 @@ impl StreamStateMachine {
                 );
             }
         }
-        // A cold snapshot body, its packs and the stream's pending packs are
-        // referenced only by state (F16).
-        let snapshot_paths = slot
+        // A cold snapshot body is referenced only by state (F16).
+        if let Some(object) = slot
             .visible_snapshot
-            .iter()
-            .flat_map(|snapshot| {
-                snapshot
-                    .object
-                    .iter()
-                    .map(|object| object.s3_path.clone())
-                    .chain(
-                        snapshot
-                            .packs
-                            .iter()
-                            .filter_map(crate::model::PackRef::object_path)
-                            .map(str::to_owned),
-                    )
-            })
-            .chain(
-                slot.packs
-                    .pending
-                    .iter()
-                    .filter_map(|pending| pending.pack.object_path())
-                    .map(str::to_owned),
-            )
-            .collect::<Vec<_>>();
-        if !snapshot_paths.is_empty() {
+            .as_ref()
+            .and_then(|snapshot| snapshot.object.as_ref())
+        {
             self.cold_gc.enqueue(
                 stream_id.bucket_id.clone(),
-                ColdGcTarget::Paths(snapshot_paths),
+                ColdGcTarget::Paths(vec![object.s3_path.clone()]),
+            );
+        }
+        // So are its packs and the stream's pending packs. A reader may
+        // have planned a pack read while it was visible, so they stay for
+        // the grace, as every released pack does.
+        let pack_paths = slot
+            .visible_snapshot
+            .iter()
+            .flat_map(|snapshot| snapshot.packs.iter())
+            .chain(slot.packs.pending.iter().map(|pending| &pending.pack))
+            .filter_map(crate::model::PackRef::object_path)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if !pack_paths.is_empty() {
+            self.cold_gc.enqueue_after(
+                stream_id.bucket_id.clone(),
+                ColdGcTarget::Paths(pack_paths),
+                now_ms.saturating_add(super::cold::RETENTION_COLD_GC_GRACE_MS),
             );
         }
         self.release_shared_cold_objects(&stream_id.bucket_id, shared_paths, 0);
