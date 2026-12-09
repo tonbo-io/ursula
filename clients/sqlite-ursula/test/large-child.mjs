@@ -9,7 +9,8 @@
 //   not compress; and an empty `small`.
 // - `import <file>`: `importSqlite` into the missing stream, which publishes its first snapshot.
 // - `cold`: opens the stream as its owner in the empty cache root, which builds the database from
-//   the latest snapshot and the log after it, counts `blobs` and exits: `opened`.
+//   the latest snapshot and the log after it, counts `blobs` and exits: `opened`, with the open's
+//   epoch start_ms and end_ms for the runner samples (test/large-sample.py).
 // - `owner`: opens like `cold`, then measures commits: SMALL_COMMITS small commits each followed by
 //   `synced()` (`small`), then rewrites the churn row, each commit followed by `synced()`, until the
 //   snapshot is due by the extension's own rule, `log_bytes` past `due_bytes` (`due`, the last such
@@ -66,11 +67,13 @@ function bytesPerRow(file) {
 }
 
 async function cold(owner) {
+	const start_ms = Date.now();
 	const t = performance.now();
 	const db = await open(url, { dir, signal: AbortSignal.timeout(LIMIT_MS) });
 	const ms = since(t);
+	const end_ms = Date.now();
 	const rows = db.prepare("SELECT count(*) AS n FROM blobs").get().n;
-	say({ event: "opened", ms, rows, owner });
+	say({ event: "opened", ms, rows, owner, start_ms, end_ms });
 	return db;
 }
 

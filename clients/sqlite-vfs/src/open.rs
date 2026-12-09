@@ -63,6 +63,8 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 
 use ursula_headers::ByteSpan;
 use ursula_headers::ClusterId;
@@ -657,6 +659,47 @@ pub(crate) struct Build {
     /// The latest HEAD the build read: a fresh build that started over after a history change
     /// takes over with its token.
     head: Option<StreamHead>,
+    /// When its steps ended, for the `built` line.
+    timing: Timing,
+}
+
+/// When a build's steps ended, for the `built` line its publish logs: the open split into the
+/// download (and the part of it spent writing the body to disk), the body's check, the image's
+/// install, the tail and the publish. A restart starts it over.
+#[derive(Debug)]
+struct Timing {
+    started: Instant,
+    /// Spent writing downloaded chunks into `snapshot.body`.
+    writing: Duration,
+    /// The body was complete: its check began.
+    body: Option<Instant>,
+    /// The check ended: the image's install began.
+    checked: Option<Instant>,
+    /// The image was in the db file.
+    imaged: Option<Instant>,
+    /// The tail began, after the install.
+    installed: Option<Instant>,
+}
+
+impl Timing {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            writing: Duration::ZERO,
+            body: None,
+            checked: None,
+            imaged: None,
+            installed: None,
+        }
+    }
+}
+
+/// Milliseconds from `from` to `to`, 0 when a step did not run.
+fn millis(from: Option<Instant>, to: Option<Instant>) -> u128 {
+    match (from, to) {
+        (Some(from), Some(to)) => to.saturating_duration_since(from).as_millis(),
+        _ => 0,
+    }
 }
 
 /// A build published: the generation materialized, the highest epoch a CLAIM read named, where the
@@ -832,6 +875,7 @@ impl Build {
             installed: None,
             fate,
             head: None,
+            timing: Timing::new(),
         }
     }
 
@@ -1066,10 +1110,13 @@ impl Build {
     /// Disk job: writes a downloaded chunk of the snapshot body into `snapshot.body`, and once it
     /// completes the body, installs it ([`Build::install`]).
     pub(crate) fn download(&mut self, chunk: Chunk, bytes: &[u8]) -> Result<(), OpenError> {
+        let writing = Instant::now();
         self.building
             .write_snapshot_body(chunk.at, bytes)
             .map_err(local)?;
+        self.timing.writing = self.timing.writing.saturating_add(writing.elapsed());
         if chunk.complete {
+            self.timing.body = Some(Instant::now());
             self.install()?;
         }
         Ok(())
@@ -1087,6 +1134,7 @@ impl Build {
         let mut body = BufReader::new(file);
         let (header, at) = check_file(CONTENT_TYPE, &mut body, snapshot.offset, &snapshot.digest)
             .map_err(OpenError::Snapshot)?;
+        self.timing.checked = Some(Instant::now());
         body.seek(SeekFrom::Start(u64::try_from(at).unwrap_or(u64::MAX)))
             .map_err(|e| OpenError::Snapshot(SnapshotError::Read(e)))?;
         let db_path = self.building.db_path();
@@ -1101,6 +1149,7 @@ impl Build {
         })?;
         drop(out);
         drop(body);
+        self.timing.imaged = Some(Instant::now());
         self.building.remove_snapshot_body().map_err(local)?;
         stamp_page_one(&self.building.db, &db_path, self.header.lineage)
             .map_err(|e| local(LocalError::from(e)))?;
@@ -1121,6 +1170,7 @@ impl Build {
         );
         self.stage = BuildStage::Tail;
         self.installed = Some(snapshot.offset);
+        self.timing.installed = Some(Instant::now());
         Ok(())
     }
 
@@ -1212,12 +1262,26 @@ impl Build {
             snapshot: self.installed,
             salvaged,
         };
+        let publishing = Some(Instant::now());
         // A download the HEAD again replaced by no snapshot leaves its body: never published.
         self.building.remove_snapshot_body().map_err(local)?;
         let generation = self.building.publish(self.fate).map_err(local)?;
         let mut m = materialize::materialize(&generation).map_err(local)?;
         materialize::trim_published(&mut m).map_err(local)?;
         drop(self.root);
+        let t = &self.timing;
+        let started = Some(t.started);
+        log::emit(Level::Info, "built", &[
+            ("dir", &generation.dir.display()),
+            ("restarts", &self.restarts),
+            ("download_ms", &millis(started, t.body)),
+            ("write_ms", &t.writing.as_millis()),
+            ("check_ms", &millis(t.body, t.checked)),
+            ("image_ms", &millis(t.checked, t.imaged)),
+            ("install_ms", &millis(t.imaged, t.installed)),
+            ("tail_ms", &millis(t.installed.or(started), publishing)),
+            ("publish_ms", &millis(publishing, Some(Instant::now()))),
+        ]);
         Ok(Published {
             m: Box::new(m),
             highest,
