@@ -85,6 +85,7 @@ use ursula_stream::PackRef;
 use crate::HttpState;
 use crate::admission::BodyBudget;
 use crate::admission::PendingAdmission;
+use crate::admission::ReadBudget;
 use crate::front_door;
 use crate::front_door::HeadDecision;
 use crate::limits;
@@ -621,6 +622,7 @@ pub(crate) async fn read_pack(
     method: Method,
     OriginalUri(uri): OriginalUri,
     Path(path): Path<PackPath>,
+    budget: ReadBudget,
     headers: HeaderMap,
 ) -> Response {
     let snapshot_offset = match crate::parse_snapshot_offset(&path.snapshot_offset) {
@@ -644,6 +646,7 @@ pub(crate) async fn read_pack(
             if_incarnation,
             resource: PackResource::Snapshot,
             body: crate::SnapshotBody::of(&method),
+            budget,
         },
         &headers,
         &crate::request_target(&uri),
@@ -664,6 +667,7 @@ pub(crate) async fn read_immutable_pack(
     method: Method,
     OriginalUri(uri): OriginalUri,
     Path(path): Path<ImmutablePackPath>,
+    budget: ReadBudget,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
@@ -687,6 +691,7 @@ pub(crate) async fn read_immutable_pack(
             if_incarnation: Some(resource.incarnation.get()),
             resource: PackResource::Immutable,
             body: crate::SnapshotBody::of(&method),
+            budget,
         },
         &headers,
         &crate::request_target(&uri),
@@ -711,6 +716,8 @@ struct PackRead {
     if_incarnation: Option<u64>,
     resource: PackResource,
     body: crate::SnapshotBody,
+    /// What a cold pack's read-ahead is charged to.
+    budget: ReadBudget,
 }
 
 /// The answer of a pack read, in the order of a snapshot read: `404` and
@@ -815,7 +822,9 @@ async fn pack_answer(
     }
     let body = match pack.body {
         PackBody::Object(object) if len > 0 => {
-            match crate::cold_snapshot::cold_snapshot_body(state, object, start, len).await {
+            match crate::cold_snapshot::cold_snapshot_body(state, &read.budget, object, start, len)
+                .await
+            {
                 Ok(body) => body,
                 Err(response) => return response,
             }

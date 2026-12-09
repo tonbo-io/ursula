@@ -5,10 +5,11 @@
 //! `PublishSnapshotExternal` with the object reference and digest, so
 //! replicated state never holds the body. Reads and `/bootstrap` stream the
 //! object back in bounded pieces, a read with a byte range only the pieces
-//! it covers. Without a cold store, or for bodies under the staging
-//! threshold, publish keeps the inline path. Every publish body is at most
-//! the request limit: a larger snapshot goes up in parts
-//! ([`crate::snapshot_parts`]).
+//! it covers, several pieces in flight when the in-flight body budget can
+//! hold them ([`read_ahead`]): one S3 GET at a time is one stream's rate.
+//! Without a cold store, or for bodies under the staging threshold, publish
+//! keeps the inline path. Every publish body is at most the request limit:
+//! a larger snapshot goes up in parts ([`crate::snapshot_parts`]).
 
 use std::io;
 
@@ -34,11 +35,17 @@ use ursula_shard::BucketStreamId;
 
 use crate::HttpState;
 use crate::MAX_HTTP_BODY_BYTES;
+use crate::admission::AdmissionPermit;
+use crate::admission::ReadBudget;
 use crate::limits;
 use crate::render;
 
 /// Bytes read from the cold store per piece of a streamed snapshot body.
 pub(crate) const COLD_SNAPSHOT_READ_PIECE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The most pieces a read of a cold body has in flight: a VFS's ranged
+/// read of 32 MiB is four pieces.
+const MAX_READ_PIECES_IN_FLIGHT: u64 = 4;
 
 /// A received snapshot body: inline bytes, or an object already staged.
 pub(crate) enum SnapshotUpload {
@@ -209,51 +216,66 @@ fn stage_error(err: io::Error) -> Response {
     )
 }
 
+/// How a read of `len` bytes of a cold body streams: the pieces it has in
+/// flight, and the permit of what it reads ahead. One piece is every read's
+/// own, as it always was; the others, up to [`MAX_READ_PIECES_IN_FLIGHT`],
+/// are charged to the in-flight body budget while one request's worth stays
+/// free beside them, and the read keeps to one piece when the budget cannot
+/// spare them. Without a budget (admission off), nothing bounds them.
+pub(crate) fn read_ahead(budget: &ReadBudget, len: u64) -> (usize, Option<AdmissionPermit>) {
+    let pieces = len
+        .div_ceil(COLD_SNAPSHOT_READ_PIECE_BYTES)
+        .clamp(1, MAX_READ_PIECES_IN_FLIGHT);
+    let ahead = COLD_SNAPSHOT_READ_PIECE_BYTES.saturating_mul(pieces.saturating_sub(1));
+    let pieces = usize::try_from(pieces).unwrap_or(1);
+    match &budget.0 {
+        None => (pieces, None),
+        Some(_) if ahead == 0 => (1, None),
+        Some(budget) => match budget.reserve_leaving(ahead, limits::MAX_REQUEST_BYTES) {
+            Ok(permit) => (pieces, Some(permit)),
+            Err(_no_room) => (1, None),
+        },
+    }
+}
+
 /// Streams `len` bytes of a cold snapshot body from `start`, piece by
-/// piece. The first piece is read before returning, so a missing object
-/// fails the request instead of truncating a `200`.
+/// piece, `pieces_in_flight` read at once and sent in order; `permit` (what
+/// they read ahead) is held until the stream ends or drops. The first piece
+/// is read before returning, so a missing object fails the request instead
+/// of truncating a `200`.
 async fn object_stream(
     cold_store: ColdStoreHandle,
     object: ExternalPayloadRef,
     start: u64,
     len: u64,
+    (pieces_in_flight, permit): (usize, Option<AdmissionPermit>),
 ) -> io::Result<impl futures_util::Stream<Item = io::Result<Bytes>> + Send + 'static> {
     let end = start.saturating_add(len).min(object.payload_len);
-    let first_len = piece_len(end.saturating_sub(start));
-    let first = read_piece(
-        &cold_store,
-        &object.s3_path,
-        object.payload_len,
-        start,
-        first_len,
-    )
-    .await?;
-    let read = u64::try_from(first_len).unwrap_or(u64::MAX);
-    let rest = stream::try_unfold(start.saturating_add(read), move |offset| {
-        let cold_store = cold_store.clone();
-        let object = object.clone();
-        async move {
-            let remaining = end.saturating_sub(offset);
-            if remaining == 0 {
-                return Ok(None);
-            }
-            let len = piece_len(remaining);
-            let piece = read_piece(
-                &cold_store,
-                &object.s3_path,
-                object.payload_len,
-                offset,
-                len,
-            )
-            .await?;
-            // `len <= remaining`, so `offset + len <= end` and never saturates.
-            Ok(Some((
-                piece,
-                offset.saturating_add(u64::try_from(len).unwrap_or(u64::MAX)),
-            )))
+    // At least one piece: an empty one when the range is empty, as before.
+    let mut pieces = Vec::new();
+    let mut at = start;
+    loop {
+        let len = piece_len(end.saturating_sub(at));
+        pieces.push((at, len));
+        // `len <= end - at`, so this never saturates.
+        at = at.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+        if at >= end {
+            break;
         }
-    });
-    Ok(stream::once(async move { Ok(first) }).chain(rest))
+    }
+    let mut reads = stream::iter(pieces)
+        .map(move |(at, len)| {
+            let cold_store = cold_store.clone();
+            let path = object.s3_path.clone();
+            let size = object.payload_len;
+            async move { read_piece(&cold_store, &path, size, at, len).await }
+        })
+        .buffered(pieces_in_flight.max(1));
+    let first = reads.next().await.transpose()?;
+    Ok(stream::iter(first.map(Ok)).chain(reads).map(move |piece| {
+        let _charged = &permit;
+        piece
+    }))
 }
 
 /// The length of the next piece of a body with `remaining` bytes left:
@@ -296,6 +318,7 @@ fn cold_read_error(err: io::Error) -> Response {
 /// `len` bytes from `start`.
 pub(crate) async fn cold_snapshot_body(
     state: &HttpState,
+    budget: &ReadBudget,
     object: ExternalPayloadRef,
     start: u64,
     len: u64,
@@ -305,7 +328,8 @@ pub(crate) async fn cold_snapshot_body(
             "snapshot body is in the cold tier but no cold backend is configured",
         )));
     };
-    object_stream(cold_store, object, start, len)
+    let plan = read_ahead(budget, len);
+    object_stream(cold_store, object, start, len, plan)
         .await
         .map(Body::from_stream)
         .map_err(cold_read_error)
@@ -315,6 +339,7 @@ pub(crate) async fn cold_snapshot_body(
 /// cold store between the multipart prefix and the update parts.
 pub(crate) async fn bootstrap_response(
     state: &HttpState,
+    budget: &ReadBudget,
     response: BootstrapStreamResponse,
     object: ExternalPayloadRef,
 ) -> Response {
@@ -330,7 +355,7 @@ pub(crate) async fn bootstrap_response(
         .expect("multipart len fits u64")
         .saturating_add(object.payload_len);
     let size = object.payload_len;
-    let body = match object_stream(cold_store, object, 0, size).await {
+    let body = match object_stream(cold_store, object, 0, size, read_ahead(budget, size)).await {
         Ok(body) => body,
         Err(err) => return cold_read_error(err),
     };
