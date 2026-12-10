@@ -265,20 +265,25 @@ impl Fill {
                             )));
                         }
                         // Another token: the binding's own (it re-keyed since this fill began), or
-                        // one whose history inherits the fill's or the binding's from at or after
+                        // one whose history inherits the fill's, the binding's or the one before
+                        // the binding's ([`BindingHandle::previous_incarnation`]) from at or after
                         // the acknowledged offset, as the replicator decides a re-key. The bytes
                         // this fill reads (a snapshot at or below that offset) are the same under
                         // it, so the fill carries on under it. Any other history rewound.
                         let binding = self.handle.incarnation();
                         if head.incarnation() != self.token {
+                            let previous = self.handle.previous_incarnation();
                             if head.incarnation() != binding
-                                && ![self.token, binding].into_iter().any(|ours| {
-                                    crate::replicator::answer::inherits(
-                                        head,
-                                        ours,
-                                        self.acknowledged,
-                                    )
-                                })
+                                && ![Some(self.token), Some(binding), previous]
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|ours| {
+                                        crate::replicator::answer::inherits(
+                                            head,
+                                            ours,
+                                            self.acknowledged,
+                                        )
+                                    })
                             {
                                 return Step::Done(Err(FetchError::Reset(ResetKind::Rewound)));
                             }

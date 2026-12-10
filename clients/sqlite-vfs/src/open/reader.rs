@@ -65,6 +65,9 @@ pub(crate) struct ReaderReady {
     pub(crate) cluster_id: String,
     /// The stream's token, the same way.
     pub(crate) incarnation: Incarnation,
+    /// The token the open's HEAD inherited from, if any: a HEAD after a later history event with
+    /// no write between names it again.
+    pub(crate) previous_incarnation: Option<Incarnation>,
     /// The HEAD the open read named the stream closed: a reader reads a closed stream.
     pub(crate) closed: bool,
     pub(crate) attach: Attach,
@@ -174,7 +177,7 @@ impl Opening {
                 let header = &m.recovered.header;
                 let (cluster_id, incarnation) = (header.cluster_id.clone(), header.incarnation);
                 // Whether the stream closed since is unknown: reported open.
-                self.reader_ready(m, &cluster_id, incarnation, false, Attach::Resumed)
+                self.reader_ready(m, &cluster_id, (incarnation, None), false, Attach::Resumed)
             }
             ReaderUnreachableRow::Wait { local: found } => {
                 prepared.found = found;
@@ -203,9 +206,9 @@ impl Opening {
                 );
             }
             let cluster_id = catch_up.cluster_id.as_str().to_owned();
-            let incarnation = catch_up.head.incarnation();
+            let tokens = tokens(&catch_up.head);
             let closed = catch_up.head.closed();
-            return self.reader_ready(m, &cluster_id, incarnation, closed, Attach::CaughtUp);
+            return self.reader_ready(m, &cluster_id, tokens, closed, Attach::CaughtUp);
         }
         let request = catch_up.fetch.request();
         self.phase = Phase::CatchingUp { m, catch_up };
@@ -327,7 +330,7 @@ impl Opening {
         self: Box<Self>,
         m: Box<Materialized>,
         cluster_id: &str,
-        incarnation: Incarnation,
+        (incarnation, previous_incarnation): (Incarnation, Option<Incarnation>),
         closed: bool,
         attach: Attach,
     ) -> OpenStep {
@@ -342,8 +345,17 @@ impl Opening {
             m,
             cluster_id: cluster_id.to_owned(),
             incarnation,
+            previous_incarnation,
             closed,
             attach,
         }))
     }
+}
+
+/// The token `head` names and the one its history inherited from, for a reader bound from it.
+pub(super) fn tokens(head: &StreamHead) -> (Incarnation, Option<Incarnation>) {
+    (
+        head.incarnation(),
+        head.inherited().map(|i| i.previous_incarnation),
+    )
 }
