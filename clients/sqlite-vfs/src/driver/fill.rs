@@ -10,12 +10,16 @@ use ursula_headers::SnapshotRef;
 
 use super::BindingHandle;
 use super::Role;
+use crate::lazy::CachedIndex;
 use crate::lazy::FetchError;
 use crate::lazy::PackDownload;
 use crate::open::Download;
 use crate::open::Failure;
+use crate::open::MAX_BUILD_RECHECKS;
 use crate::open::Retry;
 use crate::replicator::ResetKind;
+use crate::replicator::backoff::Next;
+use crate::replicator::backoff::Policy;
 use crate::transport::Attempt;
 use crate::wire::Exchange;
 use crate::wire::Method;
@@ -46,6 +50,10 @@ pub(crate) struct Fill {
     stage: Stage,
     retry: Retry,
     attempt: Attempt,
+    /// HEADs sent again after a `404`, a `412` or a `416` so far, at most [`MAX_BUILD_RECHECKS`],
+    /// each after the open's backoff ([`Fill::recheck`]).
+    rechecks: u32,
+    recheck: Policy,
 }
 
 pub(crate) enum Step {
@@ -86,7 +94,27 @@ impl Fill {
             log.acknowledged_offset()
         };
         let token = handle.incarnation();
-        let limit = handle.replication().request_limit.max(4096);
+        // A verified index of a snapshot that still qualifies serves the segment from its pack at
+        // once. The HEAD and the index come back only after a refusal or a release.
+        let cached = handle
+            .fill
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .index
+            .clone()
+            .filter(|c| crate::lazy::qualifies(base.offset, c.snapshot.offset, acknowledged))
+            .and_then(|c| {
+                PackDownload::new(&c.index, c.snapshot, token, segment, c.limit)
+                    .ok()
+                    .map(|pack| (pack, c.limit))
+            });
+        let (stage, limit) = match cached {
+            Some((pack, limit)) => (Stage::Pack(pack), limit),
+            None => (
+                Stage::Head { released: false },
+                handle.replication().request_limit.max(4096),
+            ),
+        };
         let deadline = now_ms.saturating_add(
             handle
                 .page_fetch_ms
@@ -103,9 +131,11 @@ impl Fill {
             acknowledged,
             token,
             limit,
-            stage: Stage::Head { released: false },
+            stage,
             retry: Retry::default(),
             attempt: Attempt::default(),
+            rechecks: 0,
+            recheck: Policy::default(),
         })
     }
 
@@ -235,9 +265,19 @@ impl Fill {
                                         self.segment,
                                         self.limit,
                                     )
+                                    .map(|pack| (index, pack))
                                 });
                             match result {
-                                Ok(pack) => {
+                                Ok((index, pack)) => {
+                                    self.handle
+                                        .fill
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .index = Some(CachedIndex {
+                                        snapshot: download.snapshot,
+                                        index: Arc::new(index),
+                                        limit: self.limit,
+                                    });
                                     self.stage = Stage::Pack(pack);
                                     return self.next();
                                 }
@@ -251,14 +291,16 @@ impl Fill {
                             return self.next();
                         }
                     } else if answer.status == 404 {
-                        self.stage = Stage::Head { released: true };
-                        return self.next();
+                        let released = download.snapshot;
+                        self.forget_index(released);
+                        return self.recheck(true, now_ms);
                     }
                 }
                 Stage::Pack(pack) => {
                     if answer.status == 404 {
-                        self.stage = Stage::Head { released: true };
-                        return self.next();
+                        let released = pack.snapshot();
+                        self.forget_index(released);
+                        return self.recheck(true, now_ms);
                     }
                     if let Ok(result) = pack.feed(answer) {
                         match result {
@@ -318,13 +360,41 @@ impl Fill {
                 self.attempt = attempt;
                 Step::Wait { at_ms, jitter_ms }
             }
-            Failure::Restart => {
-                self.stage = Stage::Head { released: false };
-                self.next()
-            }
+            Failure::Restart => self.recheck(false, now_ms),
             Failure::Closed => {
                 Step::Done(Err(FetchError::Unavailable("page fetch refused".into())))
             }
+        }
+    }
+
+    /// After the open's backoff, the HEAD again (`released`: the snapshot's index or pack answered
+    /// `404`), at most [`MAX_BUILD_RECHECKS`] times. A deleted stream or a route that keeps
+    /// refusing then fails `unavailable` instead of sending HEADs at round-trip speed.
+    fn recheck(&mut self, released: bool, now_ms: u64) -> Step {
+        self.rechecks = self.rechecks.saturating_add(1);
+        if self.rechecks > MAX_BUILD_RECHECKS {
+            return Step::Done(Err(FetchError::Unavailable(format!(
+                "page fetch gave up after {MAX_BUILD_RECHECKS} HEADs that disagreed with its reads"
+            ))));
+        }
+        self.stage = Stage::Head { released };
+        match self.recheck.backoff(None, Attempt::default(), now_ms) {
+            Next::Wait {
+                at_ms, jitter_ms, ..
+            } => Step::Wait { at_ms, jitter_ms },
+            Next::Resend(_) | Next::Head(_) | Next::Reset(_) => self.next(),
+        }
+    }
+
+    /// Drops the cached index of `snapshot`, whose index or pack the server no longer serves.
+    fn forget_index(&self, snapshot: SnapshotRef) {
+        let mut cache = self
+            .handle
+            .fill
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cache.index.as_ref().is_some_and(|c| c.snapshot == snapshot) {
+            cache.index = None;
         }
     }
 }
