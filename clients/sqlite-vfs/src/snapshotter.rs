@@ -857,6 +857,26 @@ fn base(b: &Binding, k: Position) -> Result<(), SnapshotFailure> {
     if c.based >= k {
         return Ok(());
     }
+    let persisted = {
+        let mut cache = b
+            .handle
+            .fill
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.checkpointed(k);
+        match (&cache.map, &cache.invalid) {
+            (_, Some(_)) => Err(crate::codec::page_map::PageMapError::Invalid),
+            (Some(map), None) => {
+                map.write_atomic(&crate::lazy::map_path(&b.handle.generation.db()))
+            }
+            (None, None) => Ok(()),
+        }
+    };
+    if let Err(e) = persisted {
+        drop(c);
+        b.reset(ResetKind::LocalDamage, &e);
+        return Err(SnapshotFailure::Reset);
+    }
     let appended = match b.log_unless_reset() {
         Ok(mut log) => log.append(&RecordBody::Base { position: k }).map(drop),
         Err(LogRefused::Reset(_)) => return Err(SnapshotFailure::Reset),

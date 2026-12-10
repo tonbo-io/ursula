@@ -638,3 +638,422 @@ fn later_segments_reuse_the_verified_index_without_a_head() {
         "{sent:?}"
     );
 }
+
+fn rebound(root: Arc<Root>, m: Materialized, token: Incarnation) -> Arc<BindingHandle> {
+    handle(
+        root,
+        Published {
+            m: Box::new(m),
+            highest: None,
+            attach: crate::driver::Attach::Resumed,
+            head: None,
+        },
+        token,
+    )
+}
+
+fn prepare_rekey(server: &mut ModelServer, root: Arc<Root>, handle: &Arc<BindingHandle>) {
+    use crate::driver::donor::Donor;
+    use crate::driver::donor::Step as DonorStep;
+    use crate::driver::donor::TargetGeneration;
+    handle.fill.lock().unwrap().rekeying = true;
+    let target = TargetGeneration {
+        generation: handle.generation.clone(),
+        handle: Some(Arc::clone(handle)),
+        root,
+    };
+    let mut donor = Donor::new(
+        target,
+        Arc::from("http://model/v1/stream/db"),
+        ClusterId::new("cluster").unwrap(),
+        server.token(PATH).unwrap(),
+        handle.log().unwrap().acknowledged_offset(),
+    );
+    let mut now = 0;
+    let mut step = donor.next(now);
+    for _ in 0..10000 {
+        step = match step {
+            DonorStep::Send(request, _) => {
+                donor.answered(server.handle(PATH, &request).received(&request), now)
+            }
+            DonorStep::Disk(job) => donor.disk_done(job.run(), now),
+            DonorStep::Wait { at_ms, .. } => {
+                now = at_ms;
+                donor.next(now)
+            }
+            DonorStep::Done(result) => {
+                result.unwrap();
+                return;
+            }
+        };
+    }
+    panic!("donor did not finish")
+}
+
+fn assert_pages(server: &mut ModelServer, handle: &Arc<BindingHandle>, expected: &[u8]) {
+    let db = File::open(handle.generation.db()).unwrap();
+    assert_eq!(db.metadata().unwrap().len(), expected.len() as u64);
+    for (i, page) in expected.chunks_exact(PAGE).enumerate() {
+        fill(server, handle, (i / 64) as u32, false).unwrap();
+        let mut found = [0; PAGE];
+        db.read_exact_at(&mut found, (i * PAGE) as u64).unwrap();
+        assert_eq!(found.as_slice(), page, "page {}", i + 1);
+    }
+}
+
+proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(20))]
+    #[test]
+    fn sparse_replay_copies_rekeys_and_crashes_equal_the_full_generation(
+        initial in 65u32..150,
+        operations in proptest::collection::vec((0u8..6, 1u32..160, 1u8..240), 1..15),
+    ) {
+        let (mut server, image, offset) = source(initial, 7);
+        let full_dir = TempDir::new("durability-full");
+        let (_full_root, full) = build(&mut server, &full_dir);
+        let mut full = *full.m;
+        publish(&mut server, &image, offset, 1, None);
+        let lazy_dir = TempDir::new("durability-lazy");
+        let (root, lazy) = build(&mut server, &lazy_dir);
+        let mut m = *lazy.m;
+        let mut remote_position = 1;
+        for (op, size, salt) in operations {
+            match op {
+                0..=2 => {
+                    remote_position += 1;
+                    let record = CommitRecord { db_pages_after: size, pages: vec![(size, super::image(size, salt))] };
+                    let bytes = encode_commit(CommitId { lineage: LINEAGE, position: Position(remote_position) }, &record).unwrap();
+                    let end = server.foreign_append(PATH, &bytes).unwrap();
+                    let crate::codec::frame::Decoded::Frame { frame, .. } = crate::codec::frame::decode(&bytes, bytes.len() as u64).unwrap() else { panic!("whole commit"); };
+                    let frames = [ForeignFrame { frame, end_offset: end }];
+                    super::super::catch_up_in_place(&mut full, &frames).unwrap();
+                    if op == 2 {
+                        let position = m.log.append(&RecordBody::Commit { frame: bytes }).unwrap();
+                        m.log.append(&RecordBody::Ack { acked: position, acked_offset: end, log_bytes: m.log.log_bytes() }).unwrap();
+                        m.log.sync().unwrap();
+                        let generation = m.generation.clone();
+                        drop(m);
+                        super::super::CRASH_AFTER_PAGES.set(Some(u64::from(salt % 3)));
+                        let _interrupted = materialize(&generation);
+                        super::super::CRASH_AFTER_PAGES.set(None);
+                        m = materialize(&generation).unwrap();
+                    } else {
+                        super::super::catch_up_in_place(&mut m, &frames).unwrap();
+                    }
+                }
+                3 => {
+                    let copy = root.copy(&m.generation).unwrap();
+                    drop(m);
+                    let generation = copy.publish(Fate::Trash).unwrap();
+                    m = materialize(&generation).unwrap();
+                }
+                4 => {
+                    server.history_event(crate::model::HistoryEvent::NewHistory).unwrap();
+                    let generation = m.generation.clone();
+                    let cache = rebound(Arc::clone(&root), m, full.recovered.header.incarnation);
+                    prepare_rekey(&mut server, Arc::clone(&root), &cache);
+                    cache.log().unwrap().rekey(server.token(PATH).unwrap(), epoch(2), Activation([2; 16])).unwrap();
+                    drop(cache);
+                    m = materialize(&generation).unwrap();
+                    full.log.rekey(server.token(PATH).unwrap(), epoch(2), Activation([2; 16])).unwrap();
+                }
+                _ => {},
+            }
+            let expected = fs::read(full.generation.db()).unwrap();
+            let generation = m.generation.clone();
+            let cache = rebound(Arc::clone(&root), m, server.token(PATH).unwrap());
+            assert_pages(&mut server, &cache, &expected);
+            drop(cache);
+            m = materialize(&generation).unwrap();
+        }
+    }
+}
+
+// Restoring a backup can keep the same acknowledged byte history while making an older
+// snapshot (or no snapshot) latest. The donor reconstructs A, not that older snapshot's image.
+#[test]
+fn a_restore_below_the_base_or_before_the_first_snapshot_requires_a_donor() {
+    for older_snapshot in [false, true] {
+        for skip_donor in [false, true] {
+            let (mut server, image, offset) = source(130, 4);
+            if older_snapshot {
+                publish(&mut server, &image, offset, 1, None);
+            }
+            let changed = encode_commit(
+                CommitId {
+                    lineage: LINEAGE,
+                    position: Position(2),
+                },
+                &CommitRecord {
+                    db_pages_after: 130,
+                    pages: vec![(65, Box::new([222; PAGE]))],
+                },
+            )
+            .unwrap();
+            let end = server.foreign_append(PATH, &changed).unwrap();
+            let checkpoint = server.checkpoint();
+            let mut current = image.clone();
+            current[64 * PAGE..65 * PAGE].fill(222);
+            publish(
+                &mut server,
+                &current,
+                end,
+                2,
+                older_snapshot.then_some(offset),
+            );
+            let dir = TempDir::new("restore-donor");
+            let (root, published) = build(&mut server, &dir);
+            let generation = published.m.generation.clone();
+            let old_token = server.token(PATH).unwrap();
+            let cache = handle(Arc::clone(&root), published, old_token);
+            server
+                .history_event(crate::model::HistoryEvent::Restore(checkpoint))
+                .unwrap();
+            if !skip_donor {
+                prepare_rekey(&mut server, Arc::clone(&root), &cache);
+            }
+            cache
+                .log()
+                .unwrap()
+                .rekey(server.token(PATH).unwrap(), epoch(2), Activation([2; 16]))
+                .unwrap();
+            drop(cache);
+            let m = materialize(&generation).unwrap();
+            let cache = rebound(Arc::clone(&root), m, server.token(PATH).unwrap());
+            if skip_donor {
+                // The original base is absent from the restored history, and the older latest
+                // does not qualify. The page oracle cannot obtain the correct page at A.
+                assert!(matches!(
+                    fill(&mut server, &cache, 1, false),
+                    Err(FetchError::Stale)
+                ));
+            } else {
+                assert_eq!(cache.fill.lock().unwrap().absent_pages(), 0);
+                assert!(
+                    cache
+                        .fill
+                        .lock()
+                        .unwrap()
+                        .map
+                        .as_ref()
+                        .unwrap()
+                        .reference
+                        .is_none()
+                );
+                let mut marked = current.clone();
+                marked[..16].copy_from_slice(&crate::codec::marker::mark(LINEAGE));
+                assert_pages(&mut server, &cache, &marked);
+            }
+        }
+    }
+}
+
+#[test]
+fn ignoring_size_changes_loses_regrown_zero_pages_and_the_dirty_set() {
+    for ignore_size in [false, true] {
+        let (mut server, image, offset) = source(130, 3);
+        publish(&mut server, &image, offset, 1, None);
+        let dir = TempDir::new("size-negative-control");
+        let (root, lazy) = build(&mut server, &dir);
+        let mut map = crate::lazy::load_map(&lazy.m.generation.db(), LINEAGE)
+            .unwrap()
+            .unwrap();
+        if !ignore_size {
+            map.record(64, [], Position(10));
+            map.record(130, [], Position(11));
+        }
+        lazy.m.db.set_len(64 * PAGE as u64).unwrap();
+        lazy.m.db.set_len(130 * PAGE as u64).unwrap();
+        lazy.m.db.sync_all().unwrap();
+        map.write_atomic(&crate::lazy::map_path(&lazy.m.generation.db()))
+            .unwrap();
+        let cache = handle(root, lazy, server.token(PATH).unwrap());
+        fill(&mut server, &cache, 1, false).unwrap();
+        let found = fs::read(cache.generation.db()).unwrap();
+        let zero = found[64 * PAGE..128 * PAGE].iter().all(|b| *b == 0);
+        assert_eq!(zero, !ignore_size);
+        let map = cache.fill.lock().unwrap();
+        assert_eq!(
+            map.map.as_ref().unwrap().last_written[1] > Position(0),
+            !ignore_size
+        );
+    }
+}
+
+#[test]
+fn copying_the_db_before_the_map_fails_the_page_oracle() {
+    for reversed in [false, true] {
+        let (mut server, source, offset) = source(130, 2);
+        publish(&mut server, &source, offset, 1, None);
+        let dir = TempDir::new("copy-map-order");
+        let (root, lazy) = build(&mut server, &dir);
+        let generation = lazy.m.generation.clone();
+        let original = generation.clone();
+        let image = source.clone();
+        crate::generation::COPY_DB_FIRST.set(reversed);
+        crate::generation::COPY_INTERLEAVE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let db = File::options()
+                    .read(true)
+                    .write(true)
+                    .open(original.db())
+                    .unwrap();
+                let mut map = crate::lazy::load_map(&original.db(), original.lineage)
+                    .unwrap()
+                    .unwrap();
+                crate::lazy::install(&mut map, &db, 1, &image[64 * PAGE..128 * PAGE]).unwrap();
+                map.write_atomic(&crate::lazy::map_path(&original.db()))
+                    .unwrap();
+            }))
+        });
+        let copy = root.copy(&generation).unwrap();
+        crate::generation::COPY_DB_FIRST.set(false);
+        drop(lazy);
+        let copy = copy.publish(Fate::Trash).unwrap();
+        let cache = rebound(
+            root,
+            materialize(&copy).unwrap(),
+            server.token(PATH).unwrap(),
+        );
+        fill(&mut server, &cache, 1, false).unwrap();
+        let found = fs::read(cache.generation.db()).unwrap();
+        assert_eq!(
+            &found[64 * PAGE..128 * PAGE] == &source[64 * PAGE..128 * PAGE],
+            !reversed
+        );
+    }
+}
+
+/// Entry point of the SIGKILL subprocess matrix below. With no fixture it is a no-op test.
+#[test]
+fn sparse_crash_child() {
+    let Some(dir) = std::env::var_os("URSULA_TEST_SPARSE_CRASH_DIR") else {
+        return;
+    };
+    let name = canonical_path("http://model/v1/stream/db").unwrap();
+    let root = Root::lock(std::path::Path::new(&dir), &name).unwrap();
+    let generation = root.current().unwrap().unwrap();
+    let m = materialize(&generation).unwrap();
+    match std::env::var("URSULA_VFS_ABORT_AT").unwrap().as_str() {
+        "fill_written" | "fill_synced" => {
+            let source = fs::read(std::path::Path::new(&dir).join("source.image")).unwrap();
+            let mut map = crate::lazy::load_map(&generation.db(), LINEAGE)
+                .unwrap()
+                .unwrap();
+            crate::lazy::install(&mut map, &m.db, 1, &source[64 * PAGE..128 * PAGE]).unwrap();
+        }
+        "copy_map" => {
+            let _copy = root.copy(&generation).unwrap();
+        }
+        "map_renamed" => {} // materialize above must already have killed this process.
+        _ => panic!("unknown crash step"),
+    }
+    panic!("crash step was not reached")
+}
+
+#[test]
+fn sparse_sigkill_crash_matrix_recovers_the_same_pages_as_a_full_build() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+    for step in ["fill_written", "fill_synced", "map_renamed", "copy_map"] {
+        let (mut server, source, offset) = source(130, 5);
+        let full_dir = TempDir::new("sparse-crash-full");
+        let (_full_root, full) = build(&mut server, &full_dir);
+        let mut full = *full.m;
+        publish(&mut server, &source, offset, 1, None);
+        let dir = TempDir::new("sparse-crash-lazy");
+        let (root, lazy) = build(&mut server, &dir);
+        let mut m = *lazy.m;
+        if step == "map_renamed" {
+            let mut frames = Vec::new();
+            for (position, size) in [(2, 64), (3, 130)] {
+                let bytes = encode_commit(
+                    CommitId {
+                        lineage: LINEAGE,
+                        position: Position(position),
+                    },
+                    &CommitRecord {
+                        db_pages_after: size,
+                        pages: Vec::new(),
+                    },
+                )
+                .unwrap();
+                let end = server.foreign_append(PATH, &bytes).unwrap();
+                let crate::codec::frame::Decoded::Frame { frame, .. } =
+                    crate::codec::frame::decode(&bytes, bytes.len() as u64).unwrap()
+                else {
+                    panic!("whole frame");
+                };
+                frames.push(ForeignFrame {
+                    frame,
+                    end_offset: end,
+                });
+                let position = m.log.append(&RecordBody::Commit { frame: bytes }).unwrap();
+                m.log
+                    .append(&RecordBody::Ack {
+                        acked: position,
+                        acked_offset: end,
+                        log_bytes: 0,
+                    })
+                    .unwrap();
+            }
+            m.log.sync().unwrap();
+            super::super::catch_up_in_place(&mut full, &frames).unwrap();
+        }
+        let generation = m.generation.clone();
+        fs::write(dir.path().join("source.image"), &source).unwrap();
+        drop(m);
+        drop(root);
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "materialize::tests::lazy::sparse_crash_child",
+                "--nocapture",
+            ])
+            .env("URSULA_TEST_SPARSE_CRASH_DIR", dir.path())
+            .env("URSULA_VFS_ABORT_AT", step)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.signal(),
+            Some(libc::SIGKILL),
+            "{step}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let root = Arc::new(
+            Root::lock(
+                dir.path(),
+                &canonical_path("http://model/v1/stream/db").unwrap(),
+            )
+            .unwrap(),
+        );
+        let current = root.current().unwrap().unwrap();
+        assert_eq!(current.id, generation.id);
+        let cache = rebound(
+            root,
+            materialize(&current).unwrap(),
+            server.token(PATH).unwrap(),
+        );
+        assert_pages(
+            &mut server,
+            &cache,
+            &fs::read(full.generation.db()).unwrap(),
+        );
+    }
+}
+
+#[test]
+fn a_checkpoint_preserves_the_low_water_of_coalesced_size_changes() {
+    let mut cache = crate::lazy::Cache::default();
+    let mut map = crate::codec::page_map::tests::sample(130, true);
+    map.present.fill(0);
+    map.set_present(1);
+    cache.map = Some(map);
+    cache.note_size(64, Position(10));
+    cache.note_size(130, Position(11));
+    cache.checkpointed(Position(11));
+    let map = cache.map.unwrap();
+    assert_eq!(map.fetch_limit, 64);
+    assert!((65..=130).all(|p| map.is_present(p)));
+    assert_eq!(map.last_written[1], Position(11));
+}

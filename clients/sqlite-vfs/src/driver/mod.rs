@@ -20,6 +20,7 @@
 
 pub(crate) mod core;
 pub(crate) mod disk;
+pub(crate) mod donor;
 pub(crate) mod fill;
 pub(crate) mod runtime;
 
@@ -427,6 +428,14 @@ impl BindingHandle {
     /// provisional until now.
     fn set_live(&self) -> bool {
         self.provisional.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn held_root(&self) -> Option<Arc<Root>> {
+        self.root
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|(root, _)| Arc::clone(root))
     }
 
     /// The stream's token: the requests of the snapshot thread carry it.

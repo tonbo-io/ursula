@@ -889,11 +889,12 @@ unsafe fn x_write(
                 .checked_div(PAGE as u64)
                 .unwrap_or_default()
                 .saturating_add(1);
-            for page in first..=last.min(u64::from(map.pages)) {
-                if let Ok(page) = u32::try_from(page) {
-                    map.set_present(page);
-                }
-            }
+            let pages = map.pages.max(u32::try_from(last).unwrap_or(u32::MAX));
+            map.record(
+                pages,
+                (first..=last).filter_map(|p| u32::try_from(p).ok()),
+                c.confirmed,
+            );
         }
         drop(cache);
         if let Some((_, first @ false)) = &mut c.checkpoint {
@@ -992,12 +993,19 @@ fn forward(file: *mut ffi::sqlite3_file, b: &Binding, data: &[u8], off: i64) -> 
 ///
 /// `c.writer` and `c.exclusive` name open main db handles of `b`, or are 0.
 unsafe fn base(b: &Binding, c: &mut Commit, before: &'static str) -> c_int {
+    let mut cache = b
+        .handle
+        .fill
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.checkpointed(c.confirmed);
     abort_at(Step::BaseStart);
     let rc = match [c.writer, c.exclusive].into_iter().find(|&h| h != 0) {
         Some(h) => fwd!(handle_at(h), xSync, ffi::SQLITE_SYNC_NORMAL),
         None => ffi::SQLITE_IOERR_FSYNC,
     };
     if rc != OK {
+        drop(cache);
         b.reset(
             ResetKind::LocalDamage,
             &format_args!("the db file's fsync before {before} failed ({rc})"),
@@ -1005,6 +1013,16 @@ unsafe fn base(b: &Binding, c: &mut Commit, before: &'static str) -> c_int {
         return rc;
     }
     abort_at(Step::BaseSynced);
+    let persisted = match (&cache.map, &cache.invalid) {
+        (_, Some(_)) => Err(crate::codec::page_map::PageMapError::Invalid),
+        (Some(map), None) => map.write_atomic(&crate::lazy::map_path(&b.handle.generation.db())),
+        (None, None) => Ok(()),
+    };
+    drop(cache);
+    if let Err(e) = persisted {
+        b.reset(ResetKind::LocalDamage, &e);
+        return ffi::SQLITE_IOERR_FSYNC;
+    }
     if c.confirmed > c.based {
         let position = c.confirmed;
         let appended = match b.log_unless_reset() {
@@ -1138,6 +1156,7 @@ unsafe fn commit(
         }
     };
     // The pages are in the frame now: free them before the log write copies it.
+    let db_pages_after = record.db_pages_after;
     drop(record);
     let bytes = frame.len();
     abort_at(Step::Encode);
@@ -1168,6 +1187,11 @@ unsafe fn commit(
             return ffi::SQLITE_IOERR_WRITE;
         }
     };
+    b.handle
+        .fill
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .note_size(db_pages_after, position);
     abort_at(Step::Logged);
     let RecordBody::Commit { frame } = body else {
         return ffi::SQLITE_IOERR_WRITE;
@@ -1227,7 +1251,24 @@ unsafe fn x_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3_int64) -> 
                 ),
             );
         }
-        return fwd!(file, xTruncate, size);
+        let Ok(pages) = u32::try_from(size / PAGE_BYTES) else {
+            return ffi::SQLITE_IOERR_TRUNCATE;
+        };
+        let mut cache = b
+            .handle
+            .fill
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if b.reset_kind().is_some() {
+            return ffi::SQLITE_IOERR_TRUNCATE;
+        }
+        let rc = fwd!(file, xTruncate, size);
+        if rc == OK
+            && let Some(map) = &mut cache.map
+        {
+            map.record(pages, [], c.confirmed);
+        }
+        return rc;
     }
     // Truncated to nothing (after a complete checkpoint, under the write lock or the closing
     // connection's EXCLUSIVE lock): F2 first. A truncate to a non-zero size cuts only frames

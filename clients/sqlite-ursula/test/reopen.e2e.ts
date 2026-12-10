@@ -127,7 +127,7 @@ describe("a reopen beside a reset database's connections", () => {
 		expect(await fromStream(s.url, "SELECT x FROM t ORDER BY x")).toEqual([{ x: 1 }, { x: 2 }]);
 	});
 
-	for (const step of ["copy_db", "copy_log"]) {
+	for (const step of ["copy_map", "copy_db", "copy_log"]) {
 		it(`leaves one generation when the process dies during the copy (${step})`, async () => {
 			const s = stream(step);
 			const dir = freshDir();
@@ -140,7 +140,7 @@ describe("a reopen beside a reset database's connections", () => {
 			expect(left).toHaveLength(2);
 			const tmp = left.find((name) => name.endsWith(".tmp")) as string;
 			expect(left).toEqual([before, tmp].sort());
-			expect(readdirSync(join(rootOf(dir), tmp)).sort()).toEqual(step === "copy_db" ? ["db"] : ["db", "log"]);
+			expect(readdirSync(join(rootOf(dir), tmp)).sort()).toEqual(step === "copy_map" ? [] : step === "copy_db" ? ["db"] : ["db", "log"]);
 			const next = new Child(s.url, dir);
 			await next.opened();
 			expect(entries(dir)).toEqual([before]);

@@ -66,6 +66,12 @@ impl FetchError {
 #[derive(Debug, Default)]
 pub(crate) struct Cache {
     pub(crate) map: Option<PageMap>,
+    /// A re-key owns absent-page sourcing until its map and new log token are durable.
+    pub(crate) rekeying: bool,
+    /// WAL size transitions not covered by a complete checkpoint yet. Checkpoints may coalesce
+    /// a shrink and regrow to the same final size, so their low water must survive that coalescing.
+    size_changes: Vec<(Position, u32)>,
+    logical_pages: Option<u32>,
     /// A damaged map must never make holes look like present zero pages.
     pub(crate) invalid: Option<String>,
     pub(crate) fetched_bytes: u64,
@@ -86,6 +92,36 @@ pub(crate) struct CachedIndex {
 }
 
 impl Cache {
+    pub(crate) fn note_size(&mut self, pages: u32, position: Position) {
+        let previous = self
+            .logical_pages
+            .or_else(|| self.map.as_ref().map(|m| m.pages));
+        if previous != Some(pages) {
+            self.size_changes.push((position, pages));
+        }
+        self.logical_pages = Some(pages);
+    }
+
+    /// Only a complete checkpoint may publish WAL size changes into the main-db map.
+    pub(crate) fn checkpointed(&mut self, through: Position) {
+        if let Some(map) = &mut self.map {
+            let final_pages = map.pages;
+            let mut minimum = final_pages;
+            let mut position = Position(0);
+            for &(p, pages) in &self.size_changes {
+                if p <= through {
+                    minimum = minimum.min(pages);
+                    position = position.max(p);
+                }
+            }
+            if position > Position(0) {
+                map.record(minimum, [], position);
+                map.record(final_pages, [], position);
+            }
+        }
+        self.size_changes.retain(|(p, _)| *p > through);
+    }
+
     pub(crate) fn load(g: &Generation) -> Self {
         let result = match std::fs::read(g.dir.join("db-upm")) {
             Ok(bytes) => PageMap::decode(&bytes).map(Some).map_err(|e| e.to_string()),
@@ -246,7 +282,9 @@ pub(crate) fn install(map: &mut PageMap, db: &File, segment: u32, image: &[u8]) 
             written.push(page);
         }
     }
+    crate::config::abort_at(crate::config::Step::FillWritten);
     db.sync_data()?;
+    crate::config::abort_at(crate::config::Step::FillSynced);
     for page in written {
         map.set_present(page);
     }
@@ -349,5 +387,25 @@ impl PackDownload {
         self.bytes.extend_from_slice(&answer.body);
         Ok((self.bytes.len() == self.segment.length as usize)
             .then(|| std::mem::take(&mut self.bytes)))
+    }
+}
+
+/// Reads a map before replay. Missing means a generation built from a complete image; a
+/// malformed or foreign map fails closed instead of interpreting holes as zero pages.
+pub(crate) fn load_map(
+    db: &Path,
+    lineage: Lineage,
+) -> Result<Option<PageMap>, crate::codec::page_map::PageMapError> {
+    use crate::codec::page_map::PageMapError;
+    match std::fs::read(map_path(db)) {
+        Ok(bytes) => {
+            let map = PageMap::decode(&bytes)?;
+            if map.lineage != lineage {
+                return Err(PageMapError::Invalid);
+            }
+            Ok(Some(map))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }

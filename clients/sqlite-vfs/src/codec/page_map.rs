@@ -93,7 +93,7 @@ impl PageMap {
             let first = previous.min(pages) / 64;
             for segment in first..segment_count(pages) {
                 if let Some(p) = self.last_written.get_mut(segment as usize) {
-                    *p = position;
+                    *p = (*p).max(position);
                 }
             }
             for page in previous.saturating_add(1)..=pages {
@@ -104,7 +104,7 @@ impl PageMap {
                     .last_written
                     .get_mut((pages.saturating_sub(1) / 64) as usize)
             {
-                *p = position;
+                *p = (*p).max(position);
             }
         }
         for page in written {
@@ -114,7 +114,7 @@ impl PageMap {
                     .last_written
                     .get_mut((page.saturating_sub(1) / 64) as usize)
             {
-                *p = position;
+                *p = (*p).max(position);
             }
         }
         if !pages.is_multiple_of(8)
@@ -271,6 +271,7 @@ impl PageMap {
             file.write_all(&bytes)?;
             file.sync_all()?;
             std::fs::rename(&temp, path)?;
+            crate::config::abort_at(crate::config::Step::MapRenamed);
             dir.sync_all()
         })();
         if result.is_err() {

@@ -39,7 +39,7 @@
 //! A reset binding's connections may keep reading their generation after the binding retired. They
 //! hold it ([`Root::hold`]) until the last of them closes, and the root with it, so another process
 //! gets `in_use`. An open in this process shares the root and copies a held generation
-//! ([`Root::copy`]): db then log into a `.tmp`, published like a build, so the old connections keep
+//! ([`Root::copy`]): page map, db, then log into a `.tmp`, published like a build, so the old connections keep
 //! their files and never share a WAL or wal-index with the copy (design: Materialize).
 //!
 //! A read-only open with no binding of the stream in its process locks the first free
@@ -917,10 +917,25 @@ impl Root {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static COPY_DB_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static COPY_INTERLEAVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn copy_interleave() {
+    COPY_INTERLEAVE.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
 impl Root {
     /// Starts a copy of the current generation `from` in a fresh `gen-<id32>.tmp`, for an open
     /// beside the connections of a reset binding that still hold it (design: Materialize): its db
-    /// file first, then its log ([`replog::copy`]), so every page the copied db holds comes from a
+    /// map first, then its db file and log ([`replog::copy`]), so every page the copied db holds comes from a
     /// record the copied log holds (F1). The copy keeps the lineage, so its pending commits keep
     /// their ids and the page-1 marker stays valid, and every segment of its log names `from` as
     /// the generation it supersedes. Its WAL and wal-index stay behind: the WAL's commits are in
@@ -944,7 +959,31 @@ impl Root {
                 lineage: from.lineage,
             };
             let db_path = generation.db();
-            fs::copy(from.db(), &db_path).map_err(io("copy", &from.db()))?;
+            let copy_map = || -> Result<(), GenerationError> {
+                let map = crate::lazy::map_path(&from.db());
+                match fs::copy(&map, crate::lazy::map_path(&db_path)) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io("copy", &map)(e)),
+                }
+                abort_at(AbortStep::CopyMap);
+                Ok(())
+            };
+            #[cfg(not(test))]
+            let reversed = false;
+            #[cfg(test)]
+            let reversed = COPY_DB_FIRST.get();
+            if reversed {
+                fs::copy(from.db(), &db_path).map_err(io("copy", &from.db()))?;
+                #[cfg(test)]
+                copy_interleave();
+                copy_map()?;
+            } else {
+                copy_map()?;
+                #[cfg(test)]
+                copy_interleave();
+                fs::copy(from.db(), &db_path).map_err(io("copy", &from.db()))?;
+            }
             abort_at(AbortStep::CopyDb);
             replog::copy(&from.log_dir(), &generation.log_dir(), from.id)?;
             abort_at(AbortStep::CopyLog);
