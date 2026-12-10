@@ -359,8 +359,9 @@ impl StreamCommand {
                 .saturating_mul(CHUNK_REF_LOG_BYTES),
             // Each stream's allowance, hot payload, inline snapshot body and
             // chunk references: a restored group's import is one entry. The
-            // bodies are `Vec<u8>`, which MessagePack writes as an array of
-            // integers, two bytes for each byte from 0x80 up. The rest of a
+            // `Vec<u8>` bodies encode as arrays of integers, two bytes for
+            // each byte from 0x80 up. Binary staged parts use the same
+            // conservative allowance. The rest of a
             // stream, such as its names and producer receipts, has only the
             // allowance, so many streams with small bodies weigh less than
             // they encode to.
