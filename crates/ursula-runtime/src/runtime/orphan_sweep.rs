@@ -65,6 +65,7 @@ use crate::cold_store::cold_chunk_dir;
 use crate::cold_store::cold_chunk_file_range;
 use crate::cold_store::cold_external_dir;
 use crate::cold_store::is_cold_chunk_file_name;
+use crate::cold_store::is_cold_pack_file_name;
 use crate::cold_store::is_external_payload_file_name;
 use crate::cold_store::is_snapshot_part_object_name;
 use crate::error::RuntimeError;
@@ -136,7 +137,7 @@ impl ShardRuntime {
         let mut aged = Vec::new();
         for dir in &listing_plan.pack_dirs {
             for name in cold_store.list_file_names(dir).await.map_err(cold_io)? {
-                if is_external_payload_file_name(&name) {
+                if is_cold_pack_file_name(&name) {
                     aged.push((format!("{dir}{name}"), name));
                 }
             }

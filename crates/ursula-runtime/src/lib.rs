@@ -136,11 +136,13 @@ pub use cold_store::cold_bucket_prefix;
 pub use cold_store::cold_chunk_dir;
 pub use cold_store::cold_external_dir;
 pub use cold_store::cold_pack_dir;
+pub use cold_store::is_cold_pack_file_name;
 pub use cold_store::is_snapshot_part_id;
 pub use cold_store::is_snapshot_part_object_name;
 pub use cold_store::new_cold_chunk_path_in_generation;
 pub use cold_store::new_cold_pack_path;
 pub use cold_store::new_external_payload_path;
+pub use cold_store::new_snapshot_pack_path;
 pub use cold_store::new_snapshot_part_id;
 pub use cold_store::snapshot_part_dir;
 pub use cold_store::snapshot_part_object_incarnation;
@@ -430,6 +432,8 @@ mod cold_upload_fence_tests;
 mod external_offload_tests;
 #[cfg(test)]
 mod incarnation_gc_tests;
+#[cfg(all(test, not(madsim)))]
+mod snapshot_pack_gc_tests;
 #[cfg(test)]
 mod stream_usage_groups_tests;
 #[cfg(test)]

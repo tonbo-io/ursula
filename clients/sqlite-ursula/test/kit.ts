@@ -26,10 +26,13 @@ export const ext = (): string => {
 };
 
 let n = 0;
+/** Paths allocated by this test, including streams a failed open never created. */
+export const testStreams = new Set<string>();
 /** A stream of its own for each test, in the bucket `sqlite-e2e` (test/stack.ts creates it): its URL and its path on the server. */
 export function stream(label: string): { url: string; path: string } {
 	n += 1;
 	const path = `/sqlite-e2e/${label}-${process.pid}-${Date.now().toString(36)}-${n}`;
+	testStreams.add(path);
 	return { url: `${ursulaUrl()}${path}`, path };
 }
 

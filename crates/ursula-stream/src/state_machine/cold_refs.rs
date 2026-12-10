@@ -200,9 +200,8 @@ impl StreamStateMachine {
         buckets
     }
 
-    /// Group-wide object paths that replicated state still references and
-    /// that no stream's own refs name: every live shared object (pack) and
-    /// every path a pending cold-GC entry will delete. The orphan sweep
+    /// Group-wide referenced paths: shared-data packs, visible and pending
+    /// snapshot packs, and every path a pending cold-GC entry will delete. The orphan sweep
     /// (F14h) never deletes them; GC entries keep their grace.
     pub fn group_referenced_cold_paths(&self) -> BTreeSet<String> {
         let mut paths = self
@@ -210,6 +209,16 @@ impl StreamStateMachine {
             .keys()
             .cloned()
             .collect::<BTreeSet<_>>();
+        for slot in self.registry.slots() {
+            paths.extend(
+                slot.visible_snapshot
+                    .iter()
+                    .flat_map(|snapshot| snapshot.packs.iter())
+                    .chain(slot.packs.pending.iter().map(|pending| &pending.pack))
+                    .filter_map(crate::model::PackRef::object_path)
+                    .map(str::to_owned),
+            );
+        }
         for entry in self.cold_gc.entries() {
             if let ColdGcTarget::Paths(targets) = &entry.target {
                 paths.extend(targets.iter().cloned());
