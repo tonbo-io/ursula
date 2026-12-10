@@ -938,8 +938,8 @@ A `readOnly` open claims nothing and never fences the owner.
   | trusted, other token | `200`, closed or not | build, the generation trashed |
 
 - On an unreachable stream a reader opens a trusted reader generation as it is, including one a
-  reset left, and otherwise waits until its signal fires (`decide_reader_unreachable`). A missing stream is `not_found`. `readOnly` with `recreate` is
-  `invalid_argument`.
+  reset left, and otherwise waits until its signal fires (`decide_reader_unreachable`). A missing
+  stream is `not_found`. `readOnly` with `recreate` is `invalid_argument`.
 - The extension does not make a connection on the owner's binding read-only. A host of the SQL
   functions opens a reader's path with `SQLITE_OPEN_READONLY`, as the TypeScript package does.
 
@@ -1830,7 +1830,7 @@ Tests: `test/gated.e2e.ts` "G1: settles only once the stream acknowledged the co
 | --- | --- | --- | --- | --- |
 | `fenced` | `key-conflict`, `epoch-closed` or another producer `403` to an append, `receipt-evicted` for the in-flight seq, a lost continuation claim, a foreign claim in a pre-check | `stop` | kept for the next reconcile | takeover |
 | `stale` | a continuation found the stream moved on, a foreign commit in a pre-check (our commit id with other bytes included), an idle `producer-expired` without the owner's claim frame, a provisional open whose log lost acknowledged commits to a power loss, a reader's page fetch whose absent pages lost their snapshot or whose HEAD names a previous token the reader never held | `reopen` | discarded | takeover, catch-up or rebuild |
-| `rewound` | a `412`, or a read under another token, confirmed by the binding's HEAD when the generation does not inherit (an owner's replicator's, or the donor of its sparse re-key, whose fetches take no other token; a reader's page fetch's) | `reopen` | salvaged at the reopen | salvage, rebuild |
+| `rewound` | a `412`, or a read under another token, confirmed by the binding's HEAD when the generation does not inherit (an owner's replicator's, or a reader's page fetch's); for an owner, also any other token in a HEAD of the donor of its sparse re-key | `reopen` | salvaged at the reopen | salvage, rebuild |
 | `deleted` | a `404` confirmed by HEAD with the generation's cluster id | `fix` | kept | `not_found` unless `recreate` |
 | `local_damage` | a failed fsync, a lost WAL page, an uncuttable log write, an unconfirmed commit, a foreign page 1 | `reopen` | kept | materialize |
 | `stream_state` | a foreign append, a closed stream, `Producer-Expected-Seq`, a batch above `Producer-Closed-Seq` | `fix` | kept | refused until fixed |
