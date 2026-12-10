@@ -186,8 +186,12 @@ pub fn write_body(
 }
 
 fn encode_header(h: &SnapshotHeader) -> Vec<u8> {
+    encode_prefix(h, MAGIC)
+}
+
+pub(super) fn encode_prefix(h: &SnapshotHeader, magic: &[u8; 4]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER);
-    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(magic);
     out.extend_from_slice(&h.fields.offset.get().to_le_bytes());
     out.extend_from_slice(&h.fields.epoch.get().to_le_bytes());
     out.extend_from_slice(&h.fields.last.lineage.0);
@@ -201,10 +205,27 @@ fn encode_header(h: &SnapshotHeader) -> Vec<u8> {
 
 /// The body's header and where its compressed image starts.
 pub fn read_header(body: &[u8]) -> Result<(SnapshotHeader, usize), SnapshotError> {
+    read_prefix_magic(body, MAGIC)
+}
+
+/// The independently checksummed 56-byte prefix used by the `410` rule.
+/// USS3 remains accepted until PR 12 switches the writer to USS4 (D1).
+pub fn read_prefix(body: &[u8]) -> Result<(SnapshotHeader, usize), SnapshotError> {
+    if body.starts_with(b"USS4") {
+        read_prefix_magic(body, b"USS4")
+    } else {
+        read_header(body)
+    }
+}
+
+pub(super) fn read_prefix_magic(
+    body: &[u8],
+    expected_magic: &[u8; 4],
+) -> Result<(SnapshotHeader, usize), SnapshotError> {
     let truncated = || SnapshotError::HeaderTruncated { len: body.len() };
     let mut t = Take(body);
     let Some(magic) = t.array::<4>() else {
-        return Err(if MAGIC.starts_with(body) {
+        return Err(if expected_magic.starts_with(body) {
             truncated()
         } else {
             SnapshotError::Magic {
@@ -212,7 +233,7 @@ pub fn read_header(body: &[u8]) -> Result<(SnapshotHeader, usize), SnapshotError
             }
         });
     };
-    if &magic != MAGIC {
+    if &magic != expected_magic {
         return Err(SnapshotError::Magic {
             found: magic.to_vec(),
         });

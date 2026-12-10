@@ -65,10 +65,10 @@ pub(crate) const LOCATION: &str = "location";
 pub(crate) const MAX_STAGED_PARTS: &str = "ursula-max-staged-parts";
 pub(crate) const MAX_STAGED_BYTES: &str = "ursula-max-staged-bytes";
 
-/// A `USS3` header's length, which a header read asks for.
+/// A snapshot prefix's length, which a header read asks for.
 const SNAPSHOT_HEADER: u64 = crate::codec::snapshot::HEADER as u64;
 
-/// The `Range` of a header read: the `USS3` header alone.
+/// The `Range` of a header read: the snapshot prefix alone.
 const HEADER_RANGE: ByteRange = ByteRange::Bounded {
     first: 0,
     last: SNAPSHOT_HEADER - 1,
@@ -323,7 +323,7 @@ pub(crate) struct Request {
 /// Which part of a snapshot a read asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SnapshotPart {
-    /// The `USS3` header alone, which verifies without the body (design: Snapshots).
+    /// The snapshot prefix alone, which verifies without the body (design: Snapshots).
     Header,
     /// The bytes `first..=last` of the body (`first <= last`). A server that ignores `Range`
     /// answers the whole body instead, in the time these bytes take.
@@ -424,7 +424,7 @@ impl Request {
         }
     }
 
-    /// How much of a `200` body the client keeps: a header read keeps the `USS3` header of a
+    /// How much of a `200` body the client keeps: a header read keeps the snapshot prefix of a
     /// whole body that a server ignoring `Range` sends, every other request the whole body.
     pub(crate) fn whole_answer_cut(&self) -> Option<u64> {
         (self.range == Some(HEADER_RANGE)).then_some(SNAPSHOT_HEADER)
