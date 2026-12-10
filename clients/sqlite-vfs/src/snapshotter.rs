@@ -793,7 +793,9 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
         b.reset(ResetKind::LocalDamage, &format_args!("snapshot: {e}"));
         return Err(SnapshotFailure::Reset);
     }
-    map.write_atomic(&dir.join("db-upm"))?;
+    // Written under the map writer lock, never from the copy above: a donor's or a BASE's newer
+    // map may already be on disk, and an older copy written over it would lose its pages.
+    b.handle.persist_map(k)?;
     // While the private connection is open the binding cannot retire: the log is still its own.
     base(b, k, &conn)?;
     let hold = SnapshotHold::begin();
@@ -861,18 +863,38 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
             if b.handle.incarnation() != remote.incarnation {
                 return Err(SnapshotFailure::TokenChanged);
             }
-            let mut cache = b.handle.fill.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut next = cache
-                .map
-                .clone()
-                .ok_or(crate::codec::page_map::PageMapError::Invalid)?;
-            next.reference = Some(crate::codec::page_map::Reference {
+            // Lock order as in `BindingHandle::persist_map`: the commit lock, the map writer, then
+            // fill, which is held only to encode; the write is outside it.
+            let _writer = b
+                .handle
+                .map_writer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let reference = crate::codec::page_map::Reference {
                 snapshot,
                 token: remote.incarnation,
                 position: k,
-            });
-            next.write_atomic(&dir.join("db-upm"))?;
-            cache.map = Some(next);
+            };
+            let encoded = {
+                let cache = b.handle.fill.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut next = cache
+                    .map
+                    .clone()
+                    .ok_or(crate::codec::page_map::PageMapError::Invalid)?;
+                next.reference = Some(reference);
+                next.encode()?
+            };
+            crate::codec::page_map::PageMap::write_encoded(&encoded, &dir.join("db-upm"))?;
+            if let Some(map) = b
+                .handle
+                .fill
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .map
+                .as_mut()
+            {
+                map.reference = Some(reference);
+            }
             Ok(())
         },
     );
