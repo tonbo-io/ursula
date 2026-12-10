@@ -813,6 +813,8 @@ fn a_sparse_generation_is_hydrated_before_salvage_or_kept_incomplete_on_failure(
         for _ in 0..1000 {
             step = match step {
                 BuildStep::Send { request, attempt } => {
+                    // As both drivers do: the first salvage request starts the cutoff.
+                    rebuilding.sending(now);
                     if request.method == Method::Head {
                         heads += 1;
                     } else if diverged && heads > 1 && !released {
