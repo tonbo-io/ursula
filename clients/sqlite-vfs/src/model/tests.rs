@@ -1760,6 +1760,67 @@ fn a_part_past_the_staged_bound_is_429_staged_parts_limit_per_stream_id() {
     );
 }
 
+// Without a cold store HEAD advertises the inline bound, 33554432 bytes, as both the snapshot and
+// the packed snapshot limit. A part that would stage past it is 429 naming
+// `Ursula-Max-Staged-Bytes`; a commit of more than it (parts staged while a cold store was
+// configured) is 413 naming `Ursula-Max-Snapshot-Bytes`, the parts kept.
+#[test]
+fn without_a_cold_store_snapshots_are_bounded_at_32_mib() {
+    const INLINE: u64 = 33_554_432;
+    let world = World::new();
+    let token = world.create();
+    let head = world.stream_head();
+    assert_eq!(head.max_snapshot_bytes(), Some(INLINE));
+    assert_eq!(head.max_packed_snapshot_bytes(), Some(INLINE));
+    let raw = world
+        .server()
+        .handle(PATH, &Request::new(Method::Head, Target::Stream));
+    for name in [
+        names::URSULA_MAX_SNAPSHOT_BYTES,
+        names::URSULA_MAX_PACKED_SNAPSHOT_BYTES,
+    ] {
+        assert!(
+            raw.headers.contains(&(name, INLINE.to_string())),
+            "{name}: {raw:?}"
+        );
+    }
+    world.server().foreign_append(PATH, &[0; 64]).unwrap();
+    let half = vec![0_u8; 16 << 20];
+    stage(&world, token, 64, &half).unwrap();
+    stage(&world, token, 64, &half).unwrap();
+    assert_eq!(
+        stage(&world, token, 64, b"x"),
+        Err(429),
+        "staged past 32 MiB"
+    );
+    assert_eq!(world.send(&discard(Some(token))).status, 204);
+
+    with_cold_store(&world);
+    let a2 = stage(&world, token, 64, &half).unwrap();
+    let b2 = stage(&world, token, 64, &half).unwrap();
+    let c = stage(&world, token, 64, b"x").unwrap();
+    let limits = world.server().limits();
+    world.server().set_limits(Limits {
+        max_snapshot_bytes: None,
+        ..limits
+    });
+    let parts = [a2, b2, c];
+    let over = world.send(&commit(token, 64, &parts, digest_of(b"x")));
+    assert_eq!(
+        (over.status, over.typed),
+        (413, Ok(Typed::TooLarge(Some(SizeLimit::Snapshot(INLINE)))))
+    );
+    let raw = world
+        .server()
+        .handle(PATH, &commit(token, 64, &parts, digest_of(b"x")));
+    assert!(
+        raw.headers
+            .contains(&(names::URSULA_MAX_SNAPSHOT_BYTES, INLINE.to_string())),
+        "{raw:?}"
+    );
+    assert_eq!(world.server().staged_parts(), 3, "the parts are kept");
+}
+
 // `DELETE {stream}/snapshot/parts` as the server answers it: 404 without the stream;
 // 412 naming the current token under
 // another; 204 with the token, discarding the current incarnation's parts and an earlier one's
