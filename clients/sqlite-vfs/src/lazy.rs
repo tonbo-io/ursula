@@ -51,6 +51,16 @@ impl FetchError {
             Self::Reset(kind) => ErrorKind::Reset(*kind),
         }
     }
+
+    /// The reset this error leaves its binding in. A reader whose absent pages lost their snapshot
+    /// is `stale`, so its reopen builds or catches up a new generation instead of reviving this one.
+    pub(crate) fn resets(&self) -> Option<ResetKind> {
+        match self {
+            Self::Stale => Some(ResetKind::Stale),
+            Self::Unavailable(_) => None,
+            Self::Reset(kind) => Some(*kind),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -61,6 +71,18 @@ pub(crate) struct Cache {
     pub(crate) fetched_bytes: u64,
     pub(crate) errors: u64,
     pub(crate) error: Option<FetchError>,
+    /// The last index a fill verified, so later segments of its snapshot fetch only their pack
+    /// range: no HEAD and no index download until a refusal or a release.
+    pub(crate) index: Option<CachedIndex>,
+}
+
+/// A USS4 index of the binding's stream whose digest matched `snapshot`, and the request limit of
+/// the HEAD that named it.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedIndex {
+    pub(crate) snapshot: SnapshotRef,
+    pub(crate) index: std::sync::Arc<Index>,
+    pub(crate) limit: u64,
 }
 
 impl Cache {
@@ -275,6 +297,11 @@ impl PackDownload {
             bytes: Vec::new(),
             total: None,
         })
+    }
+
+    /// The snapshot whose pack this reads.
+    pub(crate) fn snapshot(&self) -> SnapshotRef {
+        self.snapshot
     }
 
     pub(crate) fn request(&self) -> crate::wire::Request {

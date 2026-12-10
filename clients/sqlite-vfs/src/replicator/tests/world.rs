@@ -1341,7 +1341,7 @@ impl World {
         }
         for action in actions {
             match action {
-                Action::Send { id, request, .. } => self.sent(index, id, request, continuation),
+                Action::Send { id, request, .. } => self.sent(index, id, *request, continuation),
                 // Fsynced: every commit logged before it is durable.
                 Action::PersistClaim { epoch, activation } => {
                     let log = &mut self.owners[index].log;

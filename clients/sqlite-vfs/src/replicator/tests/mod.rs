@@ -255,7 +255,7 @@ impl Harness {
     fn note(&mut self, actions: &[Action]) {
         for action in actions {
             if let Action::Send { id, request, .. } = action {
-                self.last = Some((*id, request.clone()));
+                self.last = Some((*id, request.as_ref().clone()));
             }
         }
     }
@@ -300,7 +300,7 @@ pub(crate) fn sends(actions: &[Action]) -> Vec<&Request> {
     actions
         .iter()
         .filter_map(|a| match a {
-            Action::Send { request, .. } => Some(request),
+            Action::Send { request, .. } => Some(request.as_ref()),
             _ => None,
         })
         .collect()

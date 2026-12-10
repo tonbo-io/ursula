@@ -738,6 +738,15 @@ impl Core {
         self.opened(open, Ok(Bound { binding, handle }));
     }
 
+    /// Registers `handle` as reader `binding`, as [`Core::bind_reader`] does after an open.
+    #[cfg(test)]
+    pub(crate) fn adopt_reader(&mut self, binding: BindingId, handle: Arc<BindingHandle>) {
+        self.readers.insert(binding, Reader {
+            handle,
+            unconnected: Unconnected::default(),
+        });
+    }
+
     /// A reader binding whose last connection closed, or that nobody connected to, retires now:
     /// it has nothing to drain. False when a connection or an open took it back meanwhile.
     fn retire_reader(&mut self, binding: BindingId) -> bool {
@@ -919,7 +928,7 @@ impl Core {
                         abort_at(Step::PartSent);
                     }
                     let url = Arc::clone(&b.url);
-                    self.send(Owner::Replicator(binding, id), &url, request, attempt, ios);
+                    self.send(Owner::Replicator(binding, id), &url, *request, attempt, ios);
                 }
                 Action::PersistClaim { epoch, activation } => {
                     #[cfg(test)]
@@ -1487,8 +1496,13 @@ impl Core {
         fill.wake_at = None;
         match step {
             Step::Done(result) => {
-                if let Err(crate::lazy::FetchError::Reset(kind)) = &result {
-                    self.reset_binding(key.0, *kind, fill.deadline);
+                // A `stale` reader resets too: reviving it would fail every absent read again.
+                if let Some(kind) = result
+                    .as_ref()
+                    .err()
+                    .and_then(crate::lazy::FetchError::resets)
+                {
+                    self.reset_binding(key.0, kind, fill.deadline);
                 }
                 for waiter in fill.waiters {
                     let _sent = waiter.send(result.clone());
