@@ -568,7 +568,7 @@ impl Reopened {
         incarnation: Incarnation,
         max_request_bytes: u64,
         family: u64,
-        rekey_from: Option<Incarnation>,
+        rekey_from: Option<ursula_headers::Inherited>,
     ) -> LocalState {
         let log = self.log;
         let last = log.commits.keys().last().copied().unwrap_or(0);
@@ -1023,7 +1023,10 @@ impl World {
         };
         let (incarnation, rekey_from) = match row {
             OpenRow::Resume { .. } => (reopened.log.incarnation, None),
-            OpenRow::ReKey { from, head, .. } => (head.incarnation(), Some(from)),
+            OpenRow::ReKey { from, head, .. } => (
+                head.incarnation(),
+                Some(crate::replicator::answer::rekeyed_from(&head, from)),
+            ),
             OpenRow::Refuse { .. } => {
                 let inst = self.stopped(reopened.acked, reopened.acked_offset);
                 self.owners[index].inst = inst;

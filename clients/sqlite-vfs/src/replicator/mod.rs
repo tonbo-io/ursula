@@ -106,6 +106,7 @@ use ursula_headers::Delivery;
 use ursula_headers::Epoch;
 use ursula_headers::Incarnation;
 use ursula_headers::IncarnationPrecondition;
+use ursula_headers::Inherited;
 use ursula_headers::Offset;
 use ursula_headers::ProducerAnswer;
 use ursula_headers::ProducerId;
@@ -447,9 +448,9 @@ pub(crate) struct LocalState {
     /// instead (design: Materialize).
     pub(crate) db_bytes: u64,
     /// A takeover at open whose generation was built under this token and whose history the
-    /// open's HEAD found inheriting: the replicator re-keys before it claims, and `incarnation`
-    /// is the stream's new token.
-    pub(crate) rekey_from: Option<Incarnation>,
+    /// open's HEAD found inheriting, with the offset up to which it does: the replicator re-keys
+    /// before it claims, and `incarnation` is the stream's new token.
+    pub(crate) rekey_from: Option<Inherited>,
     /// Whether the log held a COMMIT record after its latest ACK when the open read it: a
     /// takeover re-keys only without one ([`answer::takeover_may_rekey`]).
     pub(crate) unacked: Unacked,
@@ -529,10 +530,12 @@ pub(crate) struct Ctx {
     /// claim of this replicator applies and its reconcile completes: from then on the
     /// acknowledged state is the stream's, never the log's.
     unacked: Unacked,
-    /// The token the generation re-keyed from, until a claim under the new one applies: a HEAD
-    /// still inherits from it ([`HeadCheck::previous`]). Several re-keys with no write between
-    /// them keep the first.
-    pub(crate) rekey_from: Option<Incarnation>,
+    /// The token the generation re-keyed from, and the offset up to which the history it re-keyed
+    /// into inherited it, until a claim under the new one applies: a HEAD still inherits from it
+    /// while the acknowledged offset is at or below that offset ([`HeadCheck::previous`]).
+    /// Several re-keys with no write between them keep the first token and the lowest offset
+    /// ([`Ctx::rekeyed_from`]).
+    pub(crate) rekey_from: Option<Inherited>,
     /// The epoch this replicator last bound and streamed in: its claim's frame lies at or before
     /// the acknowledged offset.
     streamed: Option<Epoch>,
@@ -635,6 +638,22 @@ impl Ctx {
             #[cfg(test)]
             knobs: Knobs::default(),
         })
+    }
+
+    /// The generation re-keyed from `from`: the token it keeps a HEAD's inheritance from until a
+    /// claim under the new one applies. A re-key from the same token again (two history events
+    /// with no write between them name it) keeps the lower offset, so the bytes trusted under it
+    /// lie below every history event since.
+    fn rekeyed_from(&mut self, from: Inherited) {
+        self.rekey_from = Some(match self.rekey_from {
+            Some(before)
+                if before.previous_incarnation == from.previous_incarnation
+                    && before.offset <= from.offset =>
+            {
+                before
+            }
+            _ => from,
+        });
     }
 
     /// What a HEAD is checked against.
@@ -830,9 +849,11 @@ impl Knobs {
         };
         let rekey = |head: ursula_headers::StreamHead| HeadDecision::ReKey {
             incarnation: head.incarnation(),
-            from: head
-                .inherited()
-                .map_or(head.incarnation(), |i| i.previous_incarnation),
+            from: answer::rekeyed_from(
+                &head,
+                head.inherited()
+                    .map_or(head.incarnation(), |i| i.previous_incarnation),
+            ),
             max_request_bytes: head.max_request_bytes(),
         };
         match decision {
@@ -1131,7 +1152,7 @@ fn rekey(
     kind: ClaimKind,
     holding: Holding,
     incarnation: Incarnation,
-    previous: Incarnation,
+    previous: Inherited,
     mut ctx: Box<Ctx>,
     actions: &mut Vec<Action>,
 ) -> Replicator {
@@ -1143,7 +1164,7 @@ fn rekey(
     let from = ctx.incarnation;
     // The token the HEAD says the stream was last written under: a later history event with no
     // write between names it again.
-    ctx.rekey_from = Some(previous);
+    ctx.rekeyed_from(previous);
     ctx.incarnation = incarnation;
     // A claim that applied past the acknowledged offset (one being reconciled, one a claim out
     // continues that the replicator never streamed in, or any of a provisional open before its
@@ -1631,7 +1652,7 @@ fn head_tail(exchange: &Exchange) -> Option<Offset> {
 /// stream acknowledged of commits after it, so with one it resets `rewound`, as a takeover does.
 fn re_key_for_pre_check(
     incarnation: Incarnation,
-    from: Incarnation,
+    from: Inherited,
     ctx: &mut Ctx,
     actions: &mut Vec<Action>,
 ) -> Result<(), Terminal> {
@@ -1644,7 +1665,7 @@ fn re_key_for_pre_check(
         ("from", &ctx.incarnation),
         ("to", &incarnation),
     ]);
-    ctx.rekey_from = Some(from);
+    ctx.rekeyed_from(from);
     ctx.incarnation = incarnation;
     Ok(())
 }
@@ -1655,7 +1676,7 @@ fn pre_check_rekey(
     kind: ClaimKind,
     claim: (Epoch, Activation),
     to: Incarnation,
-    from: Incarnation,
+    from: Inherited,
     mut ctx: Box<Ctx>,
     actions: &mut Vec<Action>,
 ) -> Result<Replicator, Terminal> {
@@ -2756,7 +2777,7 @@ impl Stream {
     fn rekey(
         self,
         incarnation: Incarnation,
-        from: Incarnation,
+        from: Inherited,
         actions: &mut Vec<Action>,
     ) -> Replicator {
         let kind = ClaimKind::Continuation {

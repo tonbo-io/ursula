@@ -2479,7 +2479,7 @@ fn a_fill_in_a_rekeys_claim_window_after_a_second_history_event_carries_on() {
         Ok(())
     );
     let first = bound.handle.incarnation();
-    assert_eq!(bound.handle.previous_incarnation(), None);
+    assert_eq!(bound.handle.previous(), None);
 
     server
         .history_event(crate::model::HistoryEvent::NewHistory)
@@ -2498,7 +2498,10 @@ fn a_fill_in_a_rekeys_claim_window_after_a_second_history_event_carries_on() {
         |_| bound.handle.incarnation() == second,
     );
     assert!(!held.is_empty(), "the claim under the new token is out");
-    assert_eq!(bound.handle.previous_incarnation(), Some(first));
+    assert_eq!(
+        bound.handle.previous().map(|p| p.previous_incarnation),
+        Some(first)
+    );
 
     server
         .history_event(crate::model::HistoryEvent::NewHistory)
@@ -2546,16 +2549,15 @@ fn a_fill_in_a_rekeys_claim_window_after_a_second_history_event_carries_on() {
         |core| synced(core, &bound),
     );
     assert_eq!(bound.handle.incarnation(), third);
-    assert_eq!(bound.handle.previous_incarnation(), None);
+    assert_eq!(bound.handle.previous(), None);
     assert!(!any_reset(&mut core), "no reset");
 }
 
 /// A lazy reader bound from a HEAD whose history inherits the one before (an accepted loss that
 /// lost nothing) meets a second history event. With no write between the events, the HEAD names
-/// the token from before both, and the reader takes it: its fill carries on and nothing resets. A
-/// reader whose open's HEAD shows a write since the first event caught up past what that history
-/// inherited, so it never takes the token from before: a later history from that token may differ
-/// above the inherited offset. Its fill carries on under the token the write landed under.
+/// the token from before both, and the reader's fill carries on under it. With a write since the
+/// first event, the HEAD names the token the write landed under, the reader's own, and its fill
+/// carries on under that. Nothing resets either way.
 #[test]
 fn a_readers_fill_after_a_second_history_event_with_no_write_between_carries_on() {
     use crate::driver::core::Core;
@@ -2592,8 +2594,8 @@ fn a_readers_fill_after_a_second_history_event_with_no_write_between_carries_on(
         let bound = open_core(&mut core, &mut server, spec, &mut now);
         assert_eq!(bound.handle.incarnation(), second, "written: {written}");
         assert_eq!(
-            bound.handle.previous_incarnation(),
-            (!written).then_some(first),
+            bound.handle.previous().map(|p| p.previous_incarnation),
+            Some(first),
             "written: {written}"
         );
 
@@ -2622,6 +2624,296 @@ fn a_readers_fill_after_a_second_history_event_with_no_write_between_carries_on(
             "written: {written}"
         );
     }
+}
+
+/// A lazy reader bound after a restore (second, inheriting first up to the restored tail) and a
+/// write under it caught up past that offset: those bytes are the second history's only. A later
+/// restore of a backup of first taken past the reader's acknowledged offset names first, from an
+/// offset the reader's bytes lie within, yet holds first's write there, not second's. The reader's
+/// fill takes first only within what second inherited of it, so it resets `rewound` and installs
+/// nothing.
+#[test]
+fn a_readers_fill_after_a_restore_of_the_token_before_past_what_it_inherited_resets_rewound() {
+    use crate::driver::core::Core;
+
+    let commit = |salt: u8| {
+        encode_commit(
+            CommitId {
+                lineage: LINEAGE,
+                position: Position(2),
+            },
+            &CommitRecord {
+                db_pages_after: 129,
+                pages: vec![(1, super::image(1, salt))],
+            },
+        )
+        .unwrap()
+    };
+    let (mut server, image, offset) = source(129, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let first = server.token(PATH).unwrap();
+    let published = server.checkpoint();
+    server.foreign_append(PATH, &commit(0x5c)).unwrap();
+    let written = server.checkpoint();
+    server
+        .history_event(crate::model::HistoryEvent::Restore(published))
+        .unwrap();
+    let second = server.token(PATH).unwrap();
+    let inherited_of_first = inherited(&mut server).unwrap();
+    assert_eq!(inherited_of_first.previous_incarnation, first);
+    let tail = server.foreign_append(PATH, &commit(0x6d)).unwrap();
+
+    let dir = TempDir::new("reader-restore-past-inherited");
+    let mut core = Core::new([1; 32]);
+    let mut now = 0;
+    let spec = crate::open::OpenSpec {
+        access: crate::options::Access::Reader,
+        ..owner_spec(dir.path(), 30_000)
+    };
+    let bound = open_core(&mut core, &mut server, spec, &mut now);
+    assert_eq!(bound.handle.incarnation(), second);
+    assert_eq!(bound.handle.previous(), Some(inherited_of_first));
+    let acknowledged = bound.handle.log().unwrap().acknowledged_offset();
+    assert!(inherited_of_first.offset < acknowledged);
+
+    server
+        .history_event(crate::model::HistoryEvent::Restore(written))
+        .unwrap();
+    let restored = inherited(&mut server).unwrap();
+    assert_eq!(restored.previous_incarnation, first);
+    assert!(acknowledged <= restored.offset, "{tail:?}");
+
+    assert!(!present(&bound.handle, 129));
+    assert_eq!(
+        fetch_core(&mut core, &mut server, &bound, &mut now, 2, |_| false),
+        Err(FetchError::Reset(crate::replicator::ResetKind::Rewound))
+    );
+    assert!(!present(&bound.handle, 129), "nothing installed");
+}
+
+/// Opens an owner of `server`'s stream lazily in `dir` on `core`, and closes it cleanly: every
+/// claim and commit of it acknowledged, its generation sparse.
+fn sparse_owner_closed(
+    core: &mut crate::driver::core::Core,
+    server: &mut ModelServer,
+    dir: &TempDir,
+    now: &mut u64,
+) {
+    use crate::driver::DriverEvent;
+    use crate::driver::Holder;
+
+    let bound = open_core(core, server, owner_spec(dir.path(), 30_000), now);
+    assert!(bound.handle.fill.lock().unwrap().absent_pages() > 0);
+    assert!(bound.handle.disconnect(Holder::Host), "the last connection");
+    let ios = core.retire(bound.binding, *now);
+    run_core(
+        core,
+        server,
+        ios,
+        now,
+        |_| false,
+        |core| {
+            core.events_since(0)
+                .0
+                .iter()
+                .any(|e| matches!(e, DriverEvent::Retired { binding } if *binding == bound.binding))
+        },
+    );
+}
+
+/// Reopens the owner in `dir` on `core` as open 2, with its own activation as every open has,
+/// holding the requests `hold` matches; the open's outcome and the held requests.
+fn reopen_owner(
+    core: &mut crate::driver::core::Core,
+    server: &mut ModelServer,
+    dir: &TempDir,
+    now: &mut u64,
+    mut hold: impl FnMut(&Request) -> bool,
+) -> (
+    Option<Result<crate::driver::Bound, Arc<crate::open::OpenError>>>,
+    Vec<crate::driver::HttpIo>,
+) {
+    use crate::driver::OpenId;
+
+    let spec = crate::open::OpenSpec {
+        activation: Activation([8; 16]),
+        ..owner_spec(dir.path(), 30_000)
+    };
+    let ios = core.open(OpenId(2), spec, *now);
+    let mut opened = None;
+    let held_any = std::cell::Cell::new(false);
+    let held = run_core(
+        core,
+        server,
+        ios,
+        now,
+        |request| {
+            let held = hold(request);
+            held_any.set(held_any.get() || held);
+            held
+        },
+        |core| {
+            opened = opened.take().or_else(|| core.take_opened(OpenId(2)));
+            opened.is_some() || held_any.get()
+        },
+    );
+    (opened, held)
+}
+
+/// A commit of page 1 with `salt` at `position`, by another writer.
+fn page_one_commit(position: u64, salt: u8) -> Vec<u8> {
+    encode_commit(
+        CommitId {
+            lineage: LINEAGE,
+            position: Position(position),
+        },
+        &CommitRecord {
+            db_pages_after: 129,
+            pages: vec![(1, super::image(1, salt))],
+        },
+    )
+    .unwrap()
+}
+
+/// A sparse owner closes cleanly, and the stream moves to a history that inherits it and has a
+/// snapshot past the generation's acknowledged offset: the reopen catches up to that snapshot
+/// before it re-keys (packed snapshots: Re-key of a generation with absent pages, case 3). The
+/// catch-up logs what it reads under the old token, so it does so only when the snapshot lies
+/// within what the new history inherited: a commit and a snapshot under the old token before the
+/// event re-key (`rekeyed`). A commit and a snapshot under the new token after the event lie past
+/// it, bytes only the new history holds, so the reopen rebuilds and salvages instead.
+#[test]
+fn a_sparse_reopen_catches_up_before_its_rekey_only_within_the_inherited_offset() {
+    use crate::driver::Attach;
+    use crate::driver::core::Core;
+
+    for beyond in [false, true] {
+        let (mut server, mut image, offset) = source(129, 1);
+        publish(&mut server, &image, offset, 1, None);
+        let dir = TempDir::new("sparse-reopen-catch-up");
+        let mut core = Core::new([1; 32]);
+        let mut now = 0;
+        sparse_owner_closed(&mut core, &mut server, &dir, &mut now);
+
+        image[..PAGE].copy_from_slice(&super::image(1, 0x5c)[..]);
+        if beyond {
+            server
+                .history_event(crate::model::HistoryEvent::NewHistory)
+                .unwrap();
+        }
+        let tail = server
+            .foreign_append(PATH, &page_one_commit(2, 0x5c))
+            .unwrap();
+        publish(&mut server, &image, tail, 2, None);
+        if !beyond {
+            server
+                .history_event(crate::model::HistoryEvent::NewHistory)
+                .unwrap();
+        }
+        let token = server.token(PATH).unwrap();
+        let inherited = inherited(&mut server).unwrap();
+        assert_eq!(tail <= inherited.offset, !beyond, "beyond: {beyond}");
+
+        let (opened, _) = reopen_owner(&mut core, &mut server, &dir, &mut now, |_| false);
+        let reopened = opened.unwrap().unwrap();
+        assert_eq!(reopened.handle.incarnation(), token, "beyond: {beyond}");
+        assert_eq!(reopened.handle.reset(), None, "beyond: {beyond}");
+        if beyond {
+            assert!(
+                matches!(reopened.handle.attach, Attach::Built {
+                    salvaged: Some(crate::salvage::Reason::HistoryChanged),
+                    ..
+                }),
+                "{:?}",
+                reopened.handle.attach
+            );
+        } else {
+            assert_eq!(reopened.handle.attach, Attach::ReKeyed);
+        }
+    }
+}
+
+/// The catch-up before a sparse re-key at open has acknowledged a commit of the new history
+/// (within what it inherited, so the old token's too) when a restore of the old token from before
+/// that commit refuses its next read. The open decides again on what the catch-up acknowledged,
+/// as a reopen after a crash would: the restored history lacks that commit, so the generation is
+/// salvaged and rebuilt, never re-keyed onto it.
+#[test]
+fn a_sparse_reopens_catch_up_refused_midway_decides_on_what_it_acknowledged() {
+    use crate::driver::Attach;
+    use crate::driver::core::Core;
+
+    let (mut server, mut image, offset) = source(129, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("sparse-reopen-catch-up-refused");
+    let mut core = Core::new([1; 32]);
+    let mut now = 0;
+    sparse_owner_closed(&mut core, &mut server, &dir, &mut now);
+
+    // The owner's acknowledged tail, and two commits under the old token past it, the snapshot
+    // past both. Each read of the catch-up returns one commit.
+    let closed = server.checkpoint();
+    let first = page_one_commit(2, 0x5c);
+    server.foreign_append(PATH, &first).unwrap();
+    let second = page_one_commit(3, 0x6d);
+    let tail = server.foreign_append(PATH, &second).unwrap();
+    image[..PAGE].copy_from_slice(&super::image(1, 0x6d)[..]);
+    publish(&mut server, &image, tail, 3, None);
+    server
+        .history_event(crate::model::HistoryEvent::NewHistory)
+        .unwrap();
+    server.set_limits(crate::model::Limits {
+        read_chunk: u64::try_from(first.len()).unwrap(),
+        ..server.limits()
+    });
+
+    // The catch-up's second read is held: its first read and apply are done.
+    let mut reads = 0;
+    let (opened, held) = reopen_owner(&mut core, &mut server, &dir, &mut now, |request| {
+        if matches!(request.target, Target::Read { .. }) {
+            reads += 1;
+        }
+        reads == 2 && matches!(request.target, Target::Read { .. })
+    });
+    assert!(opened.is_none(), "the open waits on its catch-up");
+    assert_eq!(held.len(), 1);
+
+    server
+        .history_event(crate::model::HistoryEvent::Restore(closed))
+        .unwrap();
+    let restored = server.token(PATH).unwrap();
+    let ios = held
+        .into_iter()
+        .flat_map(|io| {
+            let answer = server.handle(PATH, &io.request).received(&io.request);
+            core.completed(io.id, answer, now)
+        })
+        .collect();
+    let mut opened = None;
+    run_core(
+        &mut core,
+        &mut server,
+        ios,
+        &mut now,
+        |_| false,
+        |core| {
+            opened = opened
+                .take()
+                .or_else(|| core.take_opened(crate::driver::OpenId(2)));
+            opened.is_some()
+        },
+    );
+    let reopened = opened.unwrap().unwrap();
+    assert_eq!(reopened.handle.incarnation(), restored);
+    assert_eq!(reopened.handle.reset(), None);
+    assert!(
+        matches!(reopened.handle.attach, Attach::Built {
+            salvaged: Some(crate::salvage::Reason::HistoryChanged),
+            ..
+        }),
+        "{:?}",
+        reopened.handle.attach
+    );
 }
 
 fn rebound(root: Arc<Root>, m: Materialized, token: Incarnation) -> Arc<BindingHandle> {
