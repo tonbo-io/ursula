@@ -325,7 +325,11 @@ def _plan(
         raise invalid("fill must be background or lazy")
     settings["fill"] = fill
     if fill_bytes_per_second is not None:
-        if isinstance(fill_bytes_per_second, bool) or not isinstance(fill_bytes_per_second, int) or fill_bytes_per_second <= 0:
+        if (
+            isinstance(fill_bytes_per_second, bool)
+            or not isinstance(fill_bytes_per_second, int)
+            or fill_bytes_per_second <= 0
+        ):
             raise invalid("fill_bytes_per_second must be a positive whole number of bytes")
         settings["fill_bytes_per_second"] = fill_bytes_per_second
     if page_fetch_ms is not None:
