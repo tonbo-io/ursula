@@ -279,14 +279,14 @@ fn fill_traced(
 
 /// [`fill_traced`] with `event` on the server once the fill's first request was answered: a
 /// history event while the fill is in flight. After the event, `head` may answer a HEAD in the
-/// server's place. Its result, the HEADs it sent after the event, and the token it left undecided.
+/// server's place. Its result, and the HEADs it sent after the event.
 fn fill_across(
     server: &mut ModelServer,
     handle: &Arc<BindingHandle>,
     segment: u32,
     event: crate::model::HistoryEvent,
     mut head: impl FnMut(&Request) -> Option<crate::wire::Exchange>,
-) -> (Result<(), FetchError>, usize, Option<Incarnation>) {
+) -> (Result<(), FetchError>, usize) {
     let mut fill = Fill::new(
         Arc::clone(handle),
         Arc::from("http://model/v1/stream/db"),
@@ -303,7 +303,7 @@ fn fill_across(
             Step::Send(request, _) => {
                 let answer = if event.is_none() && request.method == Method::Head {
                     heads += 1;
-                    head(&*request)
+                    head(&request)
                 } else {
                     None
                 }
@@ -314,7 +314,7 @@ fn fill_across(
                 fill.answered(answer, now)
             }
             Step::Disk(job) => fill.disk_done(job.run(), now),
-            Step::Done(result) => return (result, heads, fill.unresolved()),
+            Step::Done(result) => return (result, heads),
             Step::Wait { at_ms, jitter_ms } => {
                 now = at_ms.saturating_add(jitter_ms).max(now + 1);
                 fill.next()
@@ -2109,7 +2109,7 @@ fn a_fill_across_an_inheriting_history_carries_on_under_its_token() {
         let (root, lazy) = build(&mut server, &dir);
         let before = server.token(PATH).unwrap();
         let handle = handle_role(root, lazy, before, role);
-        let (result, heads, _) = fill_across(
+        let (result, heads) = fill_across(
             &mut server,
             &handle,
             1,
@@ -2161,7 +2161,7 @@ fn a_fill_across_a_restore_that_lost_an_acknowledged_frame_resets_rewound() {
         let dir = TempDir::new("fill-across-rewound");
         let (root, lazy) = build(&mut server, &dir);
         let handle = handle_role(root, lazy, server.token(PATH).unwrap(), role);
-        let (result, ..) = fill_across(
+        let (result, _) = fill_across(
             &mut server,
             &handle,
             1,
@@ -2179,8 +2179,8 @@ fn a_fill_across_a_restore_that_lost_an_acknowledged_frame_resets_rewound() {
 /// A fill that meets another token and cannot get a HEAD to decide it (none answers, or each
 /// answers from another server) never carries on under it, for a reader and an owner alike, even
 /// when the history did inherit. It fails `unavailable`, not `rewound`, which would tell the
-/// application that acknowledged commits were lost; the token stays undecided, nothing is
-/// installed, and the next fill, whose HEAD answers, decides it and carries on.
+/// application that acknowledged commits were lost. Nothing is installed or cached under the new
+/// token, and the next fill, whose HEAD answers, decides it and carries on.
 #[test]
 fn a_fill_whose_token_change_no_head_decides_never_carries_on() {
     for role in [Role::Reader, Role::Owner] {
@@ -2192,7 +2192,7 @@ fn a_fill_whose_token_change_no_head_decides_never_carries_on() {
             let before = server.token(PATH).unwrap();
             let handle = handle_role(root, lazy, before, role);
             let mut other = ModelServer::new(ClusterId::new("cluster-b").unwrap(), 9);
-            let (result, heads, unresolved) = fill_across(
+            let (result, heads) = fill_across(
                 &mut server,
                 &handle,
                 1,
@@ -2213,13 +2213,7 @@ fn a_fill_whose_token_change_no_head_decides_never_carries_on() {
                 "{case}: {result:?}"
             );
             assert!(heads >= 1, "{case}: it tried a HEAD");
-            let after = server.token(PATH).unwrap();
-            assert_ne!(after, before);
-            assert_eq!(
-                unresolved,
-                Some(after),
-                "{case}: the new token is still undecided"
-            );
+            assert_ne!(server.token(PATH).unwrap(), before);
             assert_eq!(handle.reset(), None, "{case}");
             assert!(
                 !handle

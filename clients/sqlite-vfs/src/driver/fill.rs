@@ -54,11 +54,6 @@ pub(crate) struct Fill {
     /// The binding's token when the fill began. Under the fill lock only a re-key changes it, so
     /// a disk job that finds another one returns after a re-key ([`Job::run`]).
     binding_token: Incarnation,
-    /// Another token a read met that no HEAD has decided yet. The fill never carries on under it:
-    /// only a HEAD clears it, by carrying on under a history that inherits ours or by resetting
-    /// `rewound`. A fill that gives up meanwhile fails `unavailable`, since a HEAD that did not
-    /// answer shows no loss, and the next fill decides again.
-    unresolved: Option<Incarnation>,
     limit: u64,
     stage: Stage,
     retry: Retry,
@@ -80,12 +75,6 @@ impl Fill {
     #[cfg(test)]
     pub(crate) fn ignore_ack_bound(&mut self) {
         self.acknowledged = Offset::from_u64(u64::MAX);
-    }
-
-    /// The other token no HEAD has decided yet.
-    #[cfg(test)]
-    pub(crate) fn unresolved(&self) -> Option<Incarnation> {
-        self.unresolved
     }
 
     pub(crate) fn new(
@@ -158,7 +147,6 @@ impl Fill {
             acknowledged,
             token,
             binding_token,
-            unresolved: None,
             limit,
             stage,
             retry: Retry::default(),
@@ -252,9 +240,10 @@ impl Fill {
                 _ => None,
             };
             // The history changed: the HEAD decides between a history that inherits this one and
-            // a rewind.
-            if let Some(token) = other_token.filter(|token| *token != self.token) {
-                self.unresolved = Some(token);
+            // a rewind. The fill carries on under no other token until one does: a fill that gives
+            // up first fails `unavailable` (a HEAD that did not answer shows no loss), and the next
+            // fill decides again.
+            if other_token.is_some_and(|token| token != self.token) {
                 return self.recheck(false, now_ms);
             }
             match &mut self.stage {
@@ -295,7 +284,6 @@ impl Fill {
                             }
                             self.token = head.incarnation();
                         }
-                        self.unresolved = None;
                         self.limit = head.max_request_bytes().max(1);
                         let snapshot = match head.snapshot().filter(|s| {
                             crate::lazy::qualifies(self.base.offset, s.offset, self.acknowledged)
