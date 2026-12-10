@@ -157,6 +157,30 @@ impl From<PublishSnapshotRequest> for StreamCommand {
     }
 }
 
+impl From<crate::request::StageInlineSnapshotPartRequest> for StreamCommand {
+    fn from(request: crate::request::StageInlineSnapshotPartRequest) -> Self {
+        let command = Self::StageInlineSnapshotPart {
+            stream_id: request.stream_id,
+            part_id: request.part_id,
+            payload: request.payload,
+            staged_at_ms: request.staged_at_ms,
+            now_ms: request.now_ms,
+        };
+        if_incarnation(command, Some(request.incarnation))
+    }
+}
+
+impl From<crate::request::RemoveInlineSnapshotPartsRequest> for StreamCommand {
+    fn from(request: crate::request::RemoveInlineSnapshotPartsRequest) -> Self {
+        let command = Self::RemoveInlineSnapshotParts {
+            stream_id: request.stream_id,
+            part_ids: request.part_ids,
+            now_ms: request.now_ms,
+        };
+        if_incarnation(command, Some(request.incarnation))
+    }
+}
+
 impl From<StagePacksRequest> for StreamCommand {
     fn from(request: StagePacksRequest) -> Self {
         let command = Self::StagePacks {

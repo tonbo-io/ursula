@@ -171,6 +171,13 @@
 //!
 //! Epoch 8 is the format of Ursula 0.12:
 //!
+//! - `StreamSlot` holds a bounded, id-sorted collection of acknowledged inline
+//!   snapshot parts; stream frames add `inline_parts` at protobuf field 26,
+//!   backups carry the same bodies and original staging times, and restore
+//!   checks the id grammar, order, count and 32 MiB payload bound.
+//! - `StageInlineSnapshotPart`, `RemoveInlineSnapshotParts` and
+//!   `ExpireInlineSnapshotParts`, their typed responses and refusals, and
+//!   the 8,192-part, 32 MiB and original-age expiry apply rules.
 //! - every version number below reads 8, so 0.12 refuses the data and peers
 //!   of 0.11 as it refuses those of any other epoch.
 //!

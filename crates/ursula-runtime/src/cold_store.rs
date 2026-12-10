@@ -1969,7 +1969,7 @@ const SNAPSHOT_PART_SUFFIX: &str = ".part";
 /// Whether `id` has the form of a part id a client got from
 /// [`new_snapshot_part_id`].
 pub fn is_snapshot_part_id(id: &str) -> bool {
-    hex_fields_with_suffix(id, SNAPSHOT_PART_SUFFIX, &[32, 16])
+    ursula_stream::snapshot_part_staged_ms(id).is_some()
 }
 
 /// The directory of the snapshot parts staged for the streams of one Raft

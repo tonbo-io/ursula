@@ -73,6 +73,28 @@ impl GroupCounts {
         }
     }
 
+    /// Replaces the cached report with complete counts from replicated state.
+    pub(crate) fn replicated(&self, group: u32, term: u64, buckets: BTreeMap<String, u64>) {
+        if self.leader_term(group) != Some(term) {
+            return;
+        }
+        self.groups().insert(group, GroupCount {
+            term,
+            finished: true,
+            streams: buckets
+                .into_iter()
+                .map(|(bucket_id, bytes)| {
+                    (bucket_id.clone(), StreamCount {
+                        bucket_id,
+                        parts: 0,
+                        bytes,
+                        listed: true,
+                    })
+                })
+                .collect(),
+        });
+    }
+
     /// Replaces the source of the node's leadership.
     pub(crate) fn set_leads(&self, leads: Leads) {
         *self.leads.write().unwrap_or_else(PoisonError::into_inner) = leads;
@@ -238,7 +260,13 @@ impl GroupCounts {
             .filter(|(group, count)| self.leader_term(**group) == Some(count.term))
             .map(|(group, count)| {
                 let mut buckets = BTreeMap::<String, u64>::new();
-                for stream in count.streams.values().filter(|stream| stream.parts > 0) {
+                // A replicated (inline) count holds a bucket's bytes with no
+                // part count, so a count with bytes reports them too.
+                for stream in count
+                    .streams
+                    .values()
+                    .filter(|stream| stream.parts > 0 || stream.bytes > 0)
+                {
                     let bytes = buckets.entry(stream.bucket_id.clone()).or_default();
                     *bytes = bytes.saturating_add(stream.bytes);
                 }
