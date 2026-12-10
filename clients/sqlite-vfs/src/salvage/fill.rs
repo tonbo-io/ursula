@@ -46,8 +46,8 @@ pub(crate) fn prepare(root: &Root, fate: &mut Fate) -> Option<Fill> {
     if manifest.reason == super::Reason::Replaced {
         return None;
     }
-    let generation = match root.current() {
-        Ok(Some(g)) => g,
+    let generation = match root.current_or_unreadable() {
+        Ok(Some(Ok(g))) => g,
         _ => {
             manifest.plain = false;
             manifest.absent_pages = u32::MAX;

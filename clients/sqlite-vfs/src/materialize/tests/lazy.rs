@@ -27,6 +27,7 @@ use ursula_headers::SnapshotRef;
 use super::*;
 use crate::codec::digest::SnapshotDigester;
 use crate::codec::frame::CONTENT_TYPE;
+use crate::codec::marker;
 use crate::codec::packed_snapshot::Index;
 use crate::codec::packed_snapshot::Segment;
 use crate::codec::snapshot::SnapshotFields;
@@ -276,8 +277,11 @@ fn fill_traced(
 
 fn source(pages: u32, salt: u8) -> (ModelServer, Vec<u8>, Offset) {
     let mut server = ModelServer::new(ClusterId::new("cluster").unwrap(), 1);
-    server.limits.max_request_bytes = 4096;
-    server.limits.max_snapshot_bytes = Some(ursula_headers::MAX_SNAPSHOT_BYTES);
+    server.set_limits(crate::model::Limits {
+        max_request_bytes: 4096,
+        max_snapshot_bytes: Some(ursula_headers::MAX_SNAPSHOT_BYTES),
+        ..server.limits()
+    });
     let create = Request {
         content_type: Some(CONTENT_TYPE.into()),
         ..Request::new(Method::Put, Target::Stream)
@@ -1075,22 +1079,22 @@ fn retired_background_work_cannot_overwrite_a_reopened_generations_checkpoint() 
             },
             server.token(PATH).unwrap(),
         );
-        let frame = encode_commit(
-            CommitId {
-                lineage: LINEAGE,
-                position: Position(20),
-            },
-            &CommitRecord {
-                db_pages_after: 65,
-                pages: vec![(65, Box::new([123; PAGE]))],
-            },
-        )
-        .unwrap();
         let position = {
             let mut log = reopened.log().unwrap();
-            let p = log.append(&RecordBody::Commit { frame }).unwrap();
+            let frame = encode_commit(
+                CommitId {
+                    lineage: LINEAGE,
+                    position: log.next_position(),
+                },
+                &CommitRecord {
+                    db_pages_after: 65,
+                    pages: vec![(65, Box::new([123; PAGE]))],
+                },
+            )
+            .unwrap();
+            let position = log.append(&RecordBody::Commit { frame }).unwrap();
             log.sync().unwrap();
-            p
+            position
         };
         let db = File::options()
             .read(true)

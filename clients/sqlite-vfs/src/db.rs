@@ -1086,6 +1086,8 @@ mod tests {
         // The open in progress under the second root.
         reg.opens.insert(key.clone(), OpenEntry {
             open: OpenId(7),
+            background_fill: true,
+            fill_bytes_per_second: OpenOptions::default().fill_bytes_per_second,
             page_fetch_ms: crate::lazy::DEFAULT_PAGE_FETCH_MS,
             url: b.url.clone(),
             dir: there.clone(),
