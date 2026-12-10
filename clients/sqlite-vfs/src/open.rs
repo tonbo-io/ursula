@@ -70,6 +70,7 @@ use ursula_headers::Epoch;
 use ursula_headers::HeaderError;
 use ursula_headers::Incarnation;
 use ursula_headers::IncarnationPrecondition;
+use ursula_headers::Inherited;
 use ursula_headers::Offset;
 use ursula_headers::ReleaseLine;
 use ursula_headers::SnapshotRead;
@@ -1842,7 +1843,7 @@ fn local_state(
     cluster_id: ClusterId,
     (incarnation, max_request_bytes): (Incarnation, u64),
     highest_epoch: Option<Epoch>,
-    rekey_from: Option<Incarnation>,
+    rekey_from: Option<Inherited>,
 ) -> LocalState {
     let r = &m.recovered;
     let lineage = r.header.lineage;
@@ -2432,6 +2433,7 @@ impl Opening {
                 cluster_id,
                 head,
             } => {
+                let from = crate::replicator::answer::rekeyed_from(&head, from);
                 let sparse =
                     match crate::lazy::load_map(&local.generation.db(), local.generation.lineage) {
                         Ok(Some(map)) => (1..=map.fetch_limit).any(|p| !map.is_present(p)),
@@ -2584,7 +2586,7 @@ impl Opening {
         head: &StreamHead,
         highest_epoch: Option<Epoch>,
         attach: Attach,
-        rekey_from: Option<Incarnation>,
+        rekey_from: Option<Inherited>,
     ) -> OpenStep {
         let this = *self;
         let Some(prepared) = this.prepared else {

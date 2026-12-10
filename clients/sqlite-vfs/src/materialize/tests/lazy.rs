@@ -2479,7 +2479,7 @@ fn a_fill_in_a_rekeys_claim_window_after_a_second_history_event_carries_on() {
         Ok(())
     );
     let first = bound.handle.incarnation();
-    assert_eq!(bound.handle.previous_incarnation(), None);
+    assert_eq!(bound.handle.previous(), None);
 
     server
         .history_event(crate::model::HistoryEvent::NewHistory)
@@ -2498,7 +2498,10 @@ fn a_fill_in_a_rekeys_claim_window_after_a_second_history_event_carries_on() {
         |_| bound.handle.incarnation() == second,
     );
     assert!(!held.is_empty(), "the claim under the new token is out");
-    assert_eq!(bound.handle.previous_incarnation(), Some(first));
+    assert_eq!(
+        bound.handle.previous().map(|p| p.previous_incarnation),
+        Some(first)
+    );
 
     server
         .history_event(crate::model::HistoryEvent::NewHistory)
@@ -2546,16 +2549,15 @@ fn a_fill_in_a_rekeys_claim_window_after_a_second_history_event_carries_on() {
         |core| synced(core, &bound),
     );
     assert_eq!(bound.handle.incarnation(), third);
-    assert_eq!(bound.handle.previous_incarnation(), None);
+    assert_eq!(bound.handle.previous(), None);
     assert!(!any_reset(&mut core), "no reset");
 }
 
 /// A lazy reader bound from a HEAD whose history inherits the one before (an accepted loss that
 /// lost nothing) meets a second history event. With no write between the events, the HEAD names
-/// the token from before both, and the reader takes it: its fill carries on and nothing resets. A
-/// reader whose open's HEAD shows a write since the first event caught up past what that history
-/// inherited, so it never takes the token from before: a later history from that token may differ
-/// above the inherited offset. Its fill carries on under the token the write landed under.
+/// the token from before both, and the reader's fill carries on under it. With a write since the
+/// first event, the HEAD names the token the write landed under, the reader's own, and its fill
+/// carries on under that. Nothing resets either way.
 #[test]
 fn a_readers_fill_after_a_second_history_event_with_no_write_between_carries_on() {
     use crate::driver::core::Core;
@@ -2592,8 +2594,8 @@ fn a_readers_fill_after_a_second_history_event_with_no_write_between_carries_on(
         let bound = open_core(&mut core, &mut server, spec, &mut now);
         assert_eq!(bound.handle.incarnation(), second, "written: {written}");
         assert_eq!(
-            bound.handle.previous_incarnation(),
-            (!written).then_some(first),
+            bound.handle.previous().map(|p| p.previous_incarnation),
+            Some(first),
             "written: {written}"
         );
 
@@ -2622,6 +2624,71 @@ fn a_readers_fill_after_a_second_history_event_with_no_write_between_carries_on(
             "written: {written}"
         );
     }
+}
+
+/// A lazy reader bound after a restore (second, inheriting first up to the restored tail) and a
+/// write under it caught up past that offset: those bytes are the second history's only. A later
+/// restore of a backup of first taken past the reader's acknowledged offset names first, from an
+/// offset the reader's bytes lie within, yet holds first's write there, not second's. The reader's
+/// fill takes first only within what second inherited of it, so it resets `rewound` and installs
+/// nothing.
+#[test]
+fn a_readers_fill_after_a_restore_of_the_token_before_past_what_it_inherited_resets_rewound() {
+    use crate::driver::core::Core;
+
+    let commit = |salt: u8| {
+        encode_commit(
+            CommitId {
+                lineage: LINEAGE,
+                position: Position(2),
+            },
+            &CommitRecord {
+                db_pages_after: 129,
+                pages: vec![(1, super::image(1, salt))],
+            },
+        )
+        .unwrap()
+    };
+    let (mut server, image, offset) = source(129, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let first = server.token(PATH).unwrap();
+    let published = server.checkpoint();
+    server.foreign_append(PATH, &commit(0x5c)).unwrap();
+    let written = server.checkpoint();
+    server
+        .history_event(crate::model::HistoryEvent::Restore(published))
+        .unwrap();
+    let second = server.token(PATH).unwrap();
+    let inherited_of_first = inherited(&mut server).unwrap();
+    assert_eq!(inherited_of_first.previous_incarnation, first);
+    let tail = server.foreign_append(PATH, &commit(0x6d)).unwrap();
+
+    let dir = TempDir::new("reader-restore-past-inherited");
+    let mut core = Core::new([1; 32]);
+    let mut now = 0;
+    let spec = crate::open::OpenSpec {
+        access: crate::options::Access::Reader,
+        ..owner_spec(dir.path(), 30_000)
+    };
+    let bound = open_core(&mut core, &mut server, spec, &mut now);
+    assert_eq!(bound.handle.incarnation(), second);
+    assert_eq!(bound.handle.previous(), Some(inherited_of_first));
+    let acknowledged = bound.handle.log().unwrap().acknowledged_offset();
+    assert!(inherited_of_first.offset < acknowledged);
+
+    server
+        .history_event(crate::model::HistoryEvent::Restore(written))
+        .unwrap();
+    let restored = inherited(&mut server).unwrap();
+    assert_eq!(restored.previous_incarnation, first);
+    assert!(acknowledged <= restored.offset, "{tail:?}");
+
+    assert!(!present(&bound.handle, 129));
+    assert_eq!(
+        fetch_core(&mut core, &mut server, &bound, &mut now, 2, |_| false),
+        Err(FetchError::Reset(crate::replicator::ResetKind::Rewound))
+    );
+    assert!(!present(&bound.handle, 129), "nothing installed");
 }
 
 fn rebound(root: Arc<Root>, m: Materialized, token: Incarnation) -> Arc<BindingHandle> {
