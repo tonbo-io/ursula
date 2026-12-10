@@ -240,9 +240,9 @@ impl Fill {
                 _ => None,
             };
             // The history changed: the HEAD decides between a history that inherits this one and
-            // a rewind. The fill carries on under no other token until one does: a fill that gives
-            // up first fails `unavailable` (a HEAD that did not answer shows no loss), and the next
-            // fill decides again.
+            // a rewind. The fill carries on under no other token until a HEAD decides it: a fill
+            // that gives up first fails `unavailable` (a HEAD that did not answer shows no loss),
+            // and the next fill decides again.
             if other_token.is_some_and(|token| token != self.token) {
                 return self.recheck(false, now_ms);
             }

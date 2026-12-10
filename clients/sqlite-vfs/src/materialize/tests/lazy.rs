@@ -279,7 +279,7 @@ fn fill_traced(
 
 /// [`fill_traced`] with `event` on the server once the fill's first request was answered: a
 /// history event while the fill is in flight. After the event, `head` may answer a HEAD in the
-/// server's place. Its result, and the HEADs it sent after the event.
+/// server's place. Its result and the number of HEADs it sent after the event.
 fn fill_across(
     server: &mut ModelServer,
     handle: &Arc<BindingHandle>,
