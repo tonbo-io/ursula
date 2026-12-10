@@ -2188,6 +2188,16 @@ fn a_build_whose_snapshot_is_replaced_before_its_pack_read_gives_up_after_its_re
     };
     let mut installs = 0;
     let mut result = None;
+    let answers: std::rc::Rc<std::cell::RefCell<Vec<(u64, u16, String)>>> = Default::default();
+    let seen = std::rc::Rc::clone(&answers);
+    w.rewrite = Some(Box::new(move |request, answer| {
+        if let Target::Pack { offset, .. } = &request.target {
+            let body =
+                String::from_utf8_lossy(&answer.body[..answer.body.len().min(80)]).into_owned();
+            seen.borrow_mut().push((offset.get(), answer.status, body));
+        }
+    }));
+    let mut published = Vec::new();
     for salt in 10..200u8 {
         // The index download, before page 1's pack read.
         w.hold = Some(
@@ -2205,7 +2215,7 @@ fn a_build_whose_snapshot_is_replaced_before_its_pack_read_gives_up_after_its_re
             for salt in [salt, salt.wrapping_add(100)] {
                 foreign_commit(&mut w.server, salt);
                 let bytes = w.server.frames(PATH).unwrap().to_vec();
-                publish_image(&mut w.server, last, &image_of(&bytes));
+                published.push(publish_image(&mut w.server, last, &image_of(&bytes)).get());
             }
             w.release_held();
         }
@@ -2218,8 +2228,9 @@ fn a_build_whose_snapshot_is_replaced_before_its_pack_read_gives_up_after_its_re
             .map(|s| (s.request.method, &s.request.target))
             .collect();
         panic!(
-            "the open never resolved: {installs} installs in {} ms, last requests {:?}",
+            "the open never resolved: {installs} installs in {} ms, published {published:?}, pack answers {:?}, last requests {:?}",
             w.now - started,
+            &answers.borrow()[..answers.borrow().len().min(4)],
             &sent[sent.len().saturating_sub(12)..]
         )
     }));
