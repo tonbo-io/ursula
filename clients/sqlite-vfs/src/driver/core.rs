@@ -541,11 +541,7 @@ impl Core {
             {
                 return None;
             }
-            let active = self
-                .fills
-                .keys()
-                .filter(|(binding, _)| binding == id)
-                .count();
+            let active = self.active_fills(*id);
             (active < bg.slots && (!bg.exhausted || active == 0)).then_some(Some(bg.retry_at))
         });
         opens
@@ -559,7 +555,7 @@ impl Core {
                     .values()
                     .any(|owner| *owner == Owner::FillDisk(key.0, key.1))
                 {
-                    return None;
+                    return (!f.background).then_some(f.deadline);
                 }
                 if f.parked && self.demand_pending(key.0) {
                     return None;
@@ -1531,6 +1527,30 @@ impl Core {
             .retain(|_, owner| !matches!(owner, Owner::Fill(id, _) if *id == binding));
     }
 
+    /// A timed-out demand leaves its dispatched disk job as a tombstone. It still occupies a
+    /// slot and keeps retirement waiting even after the Fill and its waiters are gone.
+    fn active_fills(&self, binding: BindingId) -> usize {
+        self.fills
+            .keys()
+            .filter(|(id, _)| *id == binding)
+            .count()
+            .saturating_add(
+                self.ios
+                    .values()
+                    .filter(|owner| {
+                        matches!(owner, Owner::FillDisk(id, segment)
+                if *id == binding && !self.fills.contains_key(&(*id, *segment)))
+                    })
+                    .count(),
+            )
+    }
+
+    fn segment_disk_pending(&self, binding: BindingId, segment: u32) -> bool {
+        self.ios
+            .values()
+            .any(|owner| *owner == Owner::FillDisk(binding, segment))
+    }
+
     fn fill_disks_pending(&self, binding: BindingId) -> bool {
         self.ios
             .values()
@@ -1647,7 +1667,7 @@ impl Core {
             if bg.retry_at > now_ms || self.demand_pending(binding) {
                 continue;
             }
-            let active = self.fills.keys().filter(|(id, _)| *id == binding).count();
+            let active = self.active_fills(binding);
             if active >= bg.slots {
                 continue;
             }
@@ -1675,7 +1695,9 @@ impl Core {
                 while cursor < stop && segments.len() < bg.slots.saturating_sub(active) {
                     let segment = cursor;
                     cursor = cursor.saturating_add(1);
-                    if self.fills.contains_key(&(binding, segment)) {
+                    if self.fills.contains_key(&(binding, segment))
+                        || self.segment_disk_pending(binding, segment)
+                    {
                         continue;
                     }
                     let first = segment.saturating_mul(64).saturating_add(1);
@@ -1724,6 +1746,12 @@ impl Core {
         now_ms: u64,
     ) -> Vec<Io> {
         let key = (binding, segment);
+        if !self.fills.contains_key(&key) && self.segment_disk_pending(binding, segment) {
+            let _sent = waiter.send(Err(crate::lazy::FetchError::Unavailable(
+                "a previous page fill disk job is still finishing".into(),
+            )));
+            return Vec::new();
+        }
         if let Some(fill) = self.fills.get_mut(&key) {
             fill.waiters.push(waiter);
             fill.background = false;
@@ -1872,7 +1900,7 @@ impl Core {
                     .values()
                     .any(|owner| *owner == Owner::FillDisk(key.0, key.1))
                 {
-                    return None;
+                    return (!f.background && now_ms >= f.deadline).then_some(*key);
                 }
                 if f.parked
                     && self.demand_pending(key.0)

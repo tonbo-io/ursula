@@ -1334,3 +1334,110 @@ fn a_background_owner_without_a_qualifying_snapshot_backs_off_between_attempts()
     assert_eq!(handle.fill.lock().unwrap().absent_pages(), 1);
     assert_eq!(handle.reset(), None);
 }
+
+/// V4 also covers a disk job whose demand Fill no longer exists: the deadline drops the Fill,
+/// but the disk tombstone survives cancellation and keeps retirement/root release waiting.
+#[test]
+fn a_timed_out_demand_disk_job_cannot_write_after_its_binding_retires() {
+    use crate::driver::BindingId;
+    use crate::driver::Io;
+    use crate::driver::core::Core;
+    use crate::driver::disk::DiskDone;
+
+    let (mut server, image, offset) = source(65, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("demand-disk-timeout-retire");
+    let (root, lazy) = build(&mut server, &dir);
+    let handle = handle(root, lazy, server.token(PATH).unwrap());
+    let binding = BindingId(1);
+    let mut core = Core::new([1; 32]);
+    core.adopt_reader(binding, Arc::clone(&handle));
+    let (send, recv) = std::sync::mpsc::channel();
+    let mut ios = core.fetch_page(
+        binding,
+        Arc::clone(&handle),
+        Arc::from("http://model/v1/stream/db"),
+        1,
+        send,
+        0,
+    );
+    let disk = loop {
+        let io = ios.pop().expect("demand fill work");
+        match io {
+            Io::Http(http) => ios.extend(core.completed(
+                http.id,
+                server.handle(PATH, &http.request).received(&http.request),
+                0,
+            )),
+            Io::Disk(disk) => break disk,
+        }
+    };
+    let before_db = fs::read(handle.generation.db()).unwrap();
+    let before_map = fs::read(handle.generation.dir.join("db-upm")).unwrap();
+    assert!(
+        !handle
+            .fill
+            .lock()
+            .unwrap()
+            .map
+            .as_ref()
+            .unwrap()
+            .is_present(65)
+    );
+    assert_eq!(core.next_deadline(), Some(30_000));
+    assert!(core.tick(30_000).is_empty());
+    assert!(
+        matches!(recv.recv().unwrap(), Err(FetchError::Unavailable(_))),
+        "the demand Fill was dropped on its deadline while its disk job stayed out"
+    );
+    assert_eq!(
+        core.next_deadline(),
+        None,
+        "no live Fill remains to time out again"
+    );
+    // A new request must not be mistaken for the old job's Fill when that result comes back.
+    let (send, recv) = std::sync::mpsc::channel();
+    assert!(
+        core.fetch_page(
+            binding,
+            Arc::clone(&handle),
+            Arc::from("http://model/v1/stream/db"),
+            1,
+            send,
+            30_001
+        )
+        .is_empty()
+    );
+    assert!(matches!(
+        recv.recv().unwrap(),
+        Err(FetchError::Unavailable(_))
+    ));
+    assert!(core.retire_untaken(binding, 30_002).is_empty());
+    assert!(handle.fills_retired());
+    assert!(
+        handle.holds_root(),
+        "retirement still sees the orphan disk job"
+    );
+    let done = disk.job.run();
+    assert!(matches!(&done, DiskDone::Filled(Err(FetchError::Retired))));
+    assert_eq!(fs::read(handle.generation.db()).unwrap(), before_db);
+    assert_eq!(
+        fs::read(handle.generation.dir.join("db-upm")).unwrap(),
+        before_map
+    );
+    assert!(
+        !handle
+            .fill
+            .lock()
+            .unwrap()
+            .map
+            .as_ref()
+            .unwrap()
+            .is_present(65)
+    );
+    core.disk_done(disk.id, done, 30_003);
+    assert!(
+        !handle.holds_root(),
+        "only the disk completion releases the retired root"
+    );
+}
