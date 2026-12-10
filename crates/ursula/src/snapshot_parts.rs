@@ -917,6 +917,28 @@ pub(crate) async fn copy_parts(
     pieces_in_flight: usize,
     digest: Option<&mut SnapshotDigest>,
 ) -> Result<(u64, u64), PartsRefusal> {
+    // Pack assembly needs no body digest. A single part can stay wholly
+    // inside S3; index assembly still streams to verify its digest.
+    if digest.is_none()
+        && let [part] = parts
+    {
+        match cold_store.copy_object(&part.path, path).await {
+            Ok(Some(size)) if size == part.size => return Ok((size, size)),
+            Ok(Some(_)) => {
+                return Err(PartsRefusal::ColdStore(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "copied part size changed",
+                )));
+            }
+            Ok(None) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(PartsRefusal::UnknownPart {
+                    part: part.id.clone(),
+                });
+            }
+            Err(err) => return Err(PartsRefusal::ColdStore(err)),
+        }
+    }
     let piece_bytes = usize::try_from(COLD_SNAPSHOT_READ_PIECE_BYTES).unwrap_or(usize::MAX);
     let pieces = parts
         .iter()
