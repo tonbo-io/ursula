@@ -275,16 +275,22 @@ impl Fill {
                                 "page fetch HEAD belongs to another server".into(),
                             )));
                         }
-                        // Another token whose history inherits ours from at or after the
-                        // acknowledged offset, as the replicator decides a re-key: the bytes this
-                        // fill reads (a snapshot at or below that offset) are the same under it,
-                        // so the fill carries on under it. Any other history rewound.
+                        // Another token: the binding's own (it re-keyed since this fill began), or
+                        // one whose history inherits the fill's or the binding's from at or after
+                        // the acknowledged offset, as the replicator decides a re-key. The bytes
+                        // this fill reads (a snapshot at or below that offset) are the same under
+                        // it, so the fill carries on under it. Any other history rewound.
+                        let binding = self.handle.incarnation();
                         if head.incarnation() != self.token {
-                            if !crate::replicator::answer::inherits(
-                                head,
-                                self.token,
-                                self.acknowledged,
-                            ) {
+                            if head.incarnation() != binding
+                                && ![self.token, binding].into_iter().any(|ours| {
+                                    crate::replicator::answer::inherits(
+                                        head,
+                                        ours,
+                                        self.acknowledged,
+                                    )
+                                })
+                            {
                                 return Step::Done(Err(FetchError::Reset(ResetKind::Rewound)));
                             }
                             self.token = head.incarnation();

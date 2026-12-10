@@ -1126,6 +1126,12 @@ impl Core {
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         handle.set_incarnation(incarnation);
                         cache.rekeying = false;
+                        // A cached index read under another token would send the next fill's
+                        // reads under it, refused, and its HEAD would test inheritance against
+                        // an acknowledged offset that moved on under the new token.
+                        if cache.index.as_ref().is_some_and(|c| c.token != incarnation) {
+                            cache.index = None;
+                        }
                     }
                 }
                 Action::PersistAck {

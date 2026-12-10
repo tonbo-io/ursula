@@ -2248,6 +2248,144 @@ fn a_fill_whose_token_change_no_head_decides_never_carries_on() {
     }
 }
 
+/// A lazy owner whose index cache holds the old token re-keys (an accepted loss that lost
+/// nothing) and acknowledges a commit under the new token, past the offset the new history
+/// inherited. A fill of an absent segment after that is served under the binding's own token and
+/// nothing resets: the re-key dropped the cached index, and a HEAD naming the binding's own token
+/// is never taken for a rewind.
+#[test]
+fn a_fill_after_the_owners_own_rekey_is_served_under_its_token() {
+    use crate::driver::DriverEvent;
+    use crate::driver::Holder;
+    use crate::driver::OpenId;
+    use crate::driver::Ticket;
+    use crate::driver::core::Core;
+    use crate::replicator::Pending;
+
+    let (mut server, image, offset) = source(129, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("fill-after-own-rekey");
+    let mut core = Core::new([1; 32]);
+    let mut now = 0;
+    let ios = core.open(OpenId(1), owner_spec(dir.path(), 30_000), now);
+    let mut opened = None;
+    run_core(
+        &mut core,
+        &mut server,
+        ios,
+        &mut now,
+        |_| false,
+        |core| {
+            opened = opened.take().or_else(|| core.take_opened(OpenId(1)));
+            opened.is_some()
+        },
+    );
+    let bound = opened.unwrap().unwrap();
+    assert!(bound.handle.connect(Holder::Host).is_some());
+    let fetch = |core: &mut Core, server: &mut ModelServer, now: &mut u64, segment: u32| {
+        let (send, recv) = std::sync::mpsc::channel();
+        let ios = core.fetch_page(
+            bound.binding,
+            Arc::clone(&bound.handle),
+            Arc::from(URL),
+            segment,
+            send,
+            *now,
+        );
+        let mut served = None;
+        run_core(
+            core,
+            server,
+            ios,
+            now,
+            |_| false,
+            |_| {
+                served = served.take().or_else(|| recv.try_recv().ok());
+                served.is_some()
+            },
+        );
+        served.unwrap()
+    };
+    // Segment 1 caches the index under the old token.
+    assert_eq!(fetch(&mut core, &mut server, &mut now, 1), Ok(()));
+    let before = bound.handle.incarnation();
+    assert_eq!(
+        bound
+            .handle
+            .fill
+            .lock()
+            .unwrap()
+            .index
+            .as_ref()
+            .map(|c| c.token),
+        Some(before)
+    );
+
+    server
+        .history_event(crate::model::HistoryEvent::NewHistory)
+        .unwrap();
+    let pending = {
+        let handle = &bound.handle;
+        let mut log = handle.log().unwrap();
+        let position = log.next_position();
+        let id = CommitId {
+            lineage: handle.generation.lineage,
+            position,
+        };
+        let frame = encode_commit(id, &CommitRecord {
+            db_pages_after: 129,
+            pages: vec![(2, super::image(2, 0x77))],
+        })
+        .unwrap();
+        handle.admit(frame.len() as u64).unwrap();
+        log.append(&RecordBody::Commit {
+            frame: frame.clone(),
+        })
+        .unwrap();
+        handle.record_commit(position);
+        handle.add_pending(frame.len() as u64);
+        Pending {
+            id,
+            frame: Arc::from(frame),
+        }
+    };
+    let mut ios = core.logged(bound.binding, pending, now);
+    ios.extend(core.sync(Ticket(1), bound.binding, None, now));
+    run_core(
+        &mut core,
+        &mut server,
+        ios,
+        &mut now,
+        |_| false,
+        |core| {
+            core.events_since(0).0.iter().any(|e| {
+                matches!(e, DriverEvent::Synced { binding, through }
+                if *binding == bound.binding && *through >= Ticket(1))
+            })
+        },
+    );
+    let token = server.token(PATH).unwrap();
+    assert_ne!(token, before);
+    assert_eq!(bound.handle.incarnation(), token, "the owner re-keyed");
+
+    // Segment 2 is absent: served under the binding's own token, with no reset.
+    assert_eq!(fetch(&mut core, &mut server, &mut now, 2), Ok(()));
+    assert_eq!(bound.handle.reset(), None);
+    assert!(
+        !core
+            .events_since(0)
+            .0
+            .iter()
+            .any(|e| matches!(e, DriverEvent::Reset { .. })),
+        "no reset"
+    );
+    let found = fs::read(bound.handle.generation.db()).unwrap();
+    assert_eq!(
+        &found[128 * PAGE..129 * PAGE],
+        &image[128 * PAGE..129 * PAGE]
+    );
+}
+
 fn rebound(root: Arc<Root>, m: Materialized, token: Incarnation) -> Arc<BindingHandle> {
     handle(
         root,
