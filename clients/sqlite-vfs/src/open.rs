@@ -825,6 +825,10 @@ pub(crate) struct Chunk {
     pub(crate) complete: bool,
 }
 
+/// Diagnostic only (throwaway proof PR #998): traces the build's answers.
+pub(crate) static DIAG_998: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// What a build reads next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BuildStage {
@@ -952,6 +956,18 @@ impl Build {
             Exchange::Answered(answer) => Some(answer),
             Exchange::NoAnswer(_) => None,
         };
+        if DIAG_998.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "DIAG998 stage={:?} status={:?} typed={:?} restarts={} claim={} ceiling={:?} token={:?}",
+                self.stage,
+                answer.map(|a| a.status),
+                answer.map(|a| &a.typed),
+                self.restarts,
+                self.header.claim.is_some(),
+                self.ceiling,
+                self.fetch.incarnation,
+            );
+        }
         match (self.stage, answer) {
             (BuildStage::Head, Some(answer)) => {
                 // A HEAD of another deployment (a route that flipped) or of an older server decides

@@ -2168,6 +2168,7 @@ fn a_build_that_keeps_meeting_410s_gives_up_after_its_restarts() {
 // never held still long enough to read one snapshot's index and packs.
 #[test]
 fn a_build_whose_snapshot_is_replaced_before_its_pack_read_gives_up_after_its_restarts() {
+    crate::open::DIAG_998.store(true, std::sync::atomic::Ordering::Relaxed);
     let dir_b = TempDir::new("driver-pack-404-b");
     let dir_c = TempDir::new("driver-pack-404-c");
     let mut w = World::new();
