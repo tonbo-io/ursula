@@ -402,3 +402,25 @@ fn the_host_directory_record_is_frozen() {
     assert_eq!(hostdir::record_name(dir), HOST_RECORD_NAME);
     assert_eq!(hostdir::recorded_dir(HOST_RECORD.as_bytes()).unwrap(), dir);
 }
+
+// Frozen for 0.12: generated independently of the Rust encoders, decoded and re-encoded.
+#[test]
+fn packed_index_vector() {
+    let bytes = unhex(include_str!("uss4.hex"));
+    let decoded = super::packed_snapshot::Index::decode(&bytes).unwrap();
+    assert_eq!(decoded, super::packed_snapshot::tests::sample(65));
+    assert_eq!(decoded.encode().unwrap(), bytes);
+}
+
+#[test]
+fn page_map_vectors() {
+    for (hex, has_ref) in [
+        (include_str!("upm1-ref.hex"), true),
+        (include_str!("upm1-no-ref.hex"), false),
+    ] {
+        let bytes = unhex(hex);
+        let decoded = super::page_map::PageMap::decode(&bytes).unwrap();
+        assert_eq!(decoded, super::page_map::tests::sample(65, has_ref));
+        assert_eq!(decoded.encode().unwrap(), bytes);
+    }
+}

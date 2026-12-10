@@ -198,14 +198,6 @@ async fn front_door_refusals_name_their_code() {
         "the typed header stays"
     );
     assert_refused(refused, StatusCode::CONFLICT, ErrorCode::StreamClosed).await;
-
-    // A node without a cold store takes no parts.
-    assert_refused(
-        send_body(&app, "POST", "/errors/s/snapshot/1/parts", &[], "part").await,
-        StatusCode::NOT_IMPLEMENTED,
-        ErrorCode::NoColdStore,
-    )
-    .await;
 }
 
 /// axum's own answers get a body too: an unknown path, a method the route

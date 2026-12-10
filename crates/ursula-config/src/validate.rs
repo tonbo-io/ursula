@@ -202,8 +202,8 @@ impl UrsulaConfig {
             }
         }
         let budget = self.server.http_inflight_body_size.as_bytes();
-        let minimum = crate::config::ServerConfig::MIN_INFLIGHT_BODY_SIZE_WITH_COLD;
-        if self.storage.cold.backend != ColdBackend::None && budget < minimum {
+        let minimum = crate::config::ServerConfig::MIN_INFLIGHT_BODY_SIZE;
+        if budget < minimum {
             return Err(ValidationError::InflightBodyBudgetTooSmall { budget, minimum });
         }
         self.validate_s3_health_gate()?;

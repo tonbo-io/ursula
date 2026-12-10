@@ -335,6 +335,46 @@ pub struct StreamVisibleSnapshot {
     pub packs: Vec<PackRef>,
 }
 
+/// An acknowledged part of the current stream incarnation. Its staging time
+/// comes from its immutable id and survives retries, snapshots and restores.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineSnapshotPart {
+    pub id: String,
+    pub payload: bytes::Bytes,
+    pub staged_at_ms: u64,
+}
+
+/// A bounded selection of staged parts and the stream's complete staged usage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineSnapshotParts {
+    pub parts: Vec<InlineSnapshotPart>,
+    pub staged_parts: u64,
+    pub staged_bytes: u64,
+}
+
+/// The most unused parts one stream holds: two manifests' worth.
+pub const MAX_STAGED_SNAPSHOT_PARTS: usize = 2 * ursula_headers::MAX_SNAPSHOT_PARTS as usize;
+/// The separate bound on replicated staged payload, visible payload and pending packs.
+pub const MAX_INLINE_SNAPSHOT_PART_BYTES: u64 = ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES;
+/// Staged parts expire one day after their id was minted.
+pub const SNAPSHOT_PART_TTL_MS: u64 = 86_400_000;
+
+/// The staging time encoded by Ursula's part-id grammar. This is shared by
+/// cold paths, inline apply and restore; a client cannot supply a fresh age.
+pub fn snapshot_part_staged_ms(id: &str) -> Option<u64> {
+    let bytes = id.as_bytes();
+    if bytes.len() != 54 || bytes.get(32) != Some(&b'-') || !id.ends_with(".part") {
+        return None;
+    }
+    for field in [bytes.get(..32)?, bytes.get(33..49)?] {
+        if !field.iter().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+    }
+    let nanos = u128::from_str_radix(id.get(..32)?, 16).ok()?;
+    u64::try_from(nanos.checked_div(1_000_000)?).ok()
+}
+
 /// One immutable pack of a packed snapshot: its logical id, unique within
 /// the stream's incarnation and never reused in it, and where its bytes are.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

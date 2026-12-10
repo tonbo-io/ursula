@@ -176,6 +176,7 @@ impl StreamStateMachine {
             retained_offset: 0,
             visible_snapshot: None,
             packs: crate::model::StreamPackState::default(),
+            inline_parts: Default::default(),
             producers: HashMap::new(),
             retired_epoch_watermark: None,
             history: self.history_id(),
@@ -298,6 +299,7 @@ impl StreamStateMachine {
             retained_offset: 0,
             visible_snapshot: None,
             packs: crate::model::StreamPackState::default(),
+            inline_parts: Default::default(),
             producers: HashMap::new(),
             retired_epoch_watermark: None,
             history: self.history_id(),
@@ -559,7 +561,10 @@ impl StreamStateMachine {
                     .map(crate::model::PackRef::inline_len)
                     .fold(index, u64::saturating_add)
             })
-            .saturating_add(slot.packs.pending_inline_bytes());
+            .saturating_add(slot.packs.pending_inline_bytes())
+            .saturating_add(super::inline_parts::staged_bytes(
+                slot.inline_parts.values(),
+            ));
         self.removed.streams = self.removed.streams.saturating_add(1);
         self.removed.bytes = self
             .removed
@@ -610,6 +615,14 @@ impl StreamStateMachine {
             | StreamCommand::PublishSnapshotPacked {
                 stream_id, now_ms, ..
             }
+            | StreamCommand::StageInlineSnapshotPart {
+                stream_id, now_ms, ..
+            }
+            | StreamCommand::RemoveInlineSnapshotParts {
+                stream_id, now_ms, ..
+            }
+            | StreamCommand::ExpireInlineSnapshotParts { stream_id, now_ms }
+            | StreamCommand::ExpirePendingPacks { stream_id, now_ms }
             | StreamCommand::StagePacks {
                 stream_id, now_ms, ..
             }

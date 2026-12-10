@@ -250,6 +250,27 @@ mod tests {
 
         let mut envelopes = std::collections::BTreeMap::new();
         let samples = &mut envelopes;
+        // Freeze protobuf field 26 and the staged part's field numbers as
+        // well as the command's MessagePack envelope below.
+        let (_, _, frame) = crate::snapshot_codec::inline_part_frame_sample();
+        samples.insert("inline_parts_stream_frame".to_owned(), frame);
+        add(
+            samples,
+            "inline_snapshot_part_entry",
+            &normal(23, StreamCommand::IfIncarnation {
+                incarnation: 0x0012_3456_789a_bcde,
+                command: Box::new(StreamCommand::StageInlineSnapshotPart {
+                    stream_id: ursula_shard::BucketStreamId::new("tenant", "inline"),
+                    part_id: format!(
+                        "{:032x}-0000000000000016.part",
+                        1_700_000_000_021_u128.saturating_mul(1_000_000)
+                    ),
+                    payload: bytes::Bytes::from_static(&[0x80, 0xfe, 0x23]),
+                    staged_at_ms: 1_700_000_000_021,
+                    now_ms: 1_700_000_000_024,
+                }),
+            }),
+        );
         add(samples, "vote", &vote());
         add(samples, "log_id", &log());
         add(samples, "membership", &membership());

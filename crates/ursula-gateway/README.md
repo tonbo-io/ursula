@@ -11,6 +11,8 @@ which upstreams it is skipping after transport failures. It buffers request
 bodies up to a configured limit only so it can replay requests when Ursula
 identifies the Raft leader.
 
+Packed snapshots use the same tenant authorization and request-body limit as other snapshots: `PUT {stream}/snapshot/packs` and the packed commit are snapshot publications; `GET`/`HEAD {stream}/snapshot/{offset}/pack/{id}` and `{stream}/incarnation/{token}/pack/{id}` are snapshot reads. The gateway forwards pack batch keys, pack/base/digest headers, byte ranges, validators and typed limits as end-to-end headers. It lowers only `Ursula-Max-Request-Bytes` to its effective request limit; the node's packed-snapshot and pending-pack bounds remain authoritative. Timeout sizing counts every part of a batch and only the assembled index of a packed commit, using the shared manifest parsers and copy allowance.
+
 ## Behavior
 
 - Sends each incoming request to the leader it learned for the request's
@@ -532,7 +534,7 @@ curl -N 'http://127.0.0.1:8080/demo/hello?offset=-1&live=sse'
     long-poll gets its own timeout plus 2 s. Every request gets the time the
     node may need to store or copy its bytes before it answers on top, at
     8 MiB/s: its body, which a node with a cold store writes to object
-    storage whole when it is large, and for a snapshot parts commit its parts
+    storage whole when it is large, and for a snapshot parts commit, pack batch or packed-index commit its assembled parts
     at the 32 MiB request limit each, up to the 1 GiB snapshot limit. A
     32 MiB body gets 4 s more, a commit of 4 parts 16 s more and one of 32
     parts or more 128 s more. The VFS adds the same allowance to its own

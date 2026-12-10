@@ -86,7 +86,7 @@ body = "index <k>" and the k part ids holding the index; at most L bytes
 - The leader answers from the key `(W, digest)` first, as a parts commit does today: a repeat of the published snapshot is `204`, another snapshot at `W` or a later one is `409` naming the latest.
 - The leader assembles the index into a new object under the stream's `external/` prefix as it assembles bodies today, checks its digest, and reads the snapshot's pack list from the object's **trailer**: the index ends with `n x (u8 len | pack id)`, `u32 m` (the byte length of those entries, so the trailer is found from the end), `u32 n` and the magic `UPKL`, a server-defined section the server parses without knowing the client's format. Every pack must be pending or in the pack set of the snapshot `Stream-Snapshot-Base` names, which must be the latest visible snapshot; otherwise `409` naming the latest. A pack of the latest snapshot named without a base, a trailer that does not parse, or `n` other than `Stream-Snapshot-Packs`, is `400`; the `400`s come before the `409`s of base and membership. Then it proposes `PublishSnapshotPacked`, fenced (F14j).
 - Bounds: at most 4,096 packs, a protocol constant (a larger `Stream-Snapshot-Packs` is malformed, `400`), and stored bytes (index plus packs) at most `MAX_PACKED_SNAPSHOT_BYTES` (D4); past it, `413` naming it.
-- `HEAD` advertises `Ursula-Max-Packed-Snapshot-Bytes` on every node of the release, with or without a cold store. Without a cold store, parts, packs and the index are held inline in state, as inline bodies are today, and the advertised bound, the pending-byte bound and the staged-part bytes are 32 MiB; this keeps one client path.
+- `HEAD` advertises `Ursula-Max-Packed-Snapshot-Bytes` on every node of the release, with or without a cold store. Without a cold store, parts, packs and the index are held inline in replicated state, and the advertised bound, the pending-byte bound and the staged-part bytes are separately 32 MiB; this keeps one client path. At most 8,192 parts belong to the current incarnation. A part's immutable id fixes its staging time; idempotent repeats preserve its original one-day expiry. Snapshots and backups preserve the bytes and ages. Cleanup removes exact ids, and the leader's bounded tidy pass expires staged parts and pending packs in either storage mode. Inline assembly buffers stay charged through the proposal.
 
 Reads:
 
@@ -177,6 +177,8 @@ page map = "UPM1" | [16] lineage | u64 base_offset | [32] base_digest
          | segments: u64 last_written per segment
          | u32 crc32c(body)
 ```
+
+All integers are little-endian. Page 1 uses the least significant bit of the first bitmap byte; the bitmap is exactly `ceil(pages / 8)` bytes with zero padding bits, and the segment array has `ceil(pages / 64)` entries. `has_ref` is 0 or 1; when 0, all reference fields are zero. `fetch_limit` is at most `pages`, and every page above it is present. The header checksum covers the bytes before it; the body checksum covers the bitmap and segment array.
 
 - **present**: the db file holds the page's bytes for the generation's current state. A page SQLite writes (`xWrite` on the main db), the Applier applies or zero-fills (materialize, catch-up, build tail), or the filler stores, is present.
 - **fetch_limit**: the lowest page count the database had since its base snapshot. A page above it is never fetched.
