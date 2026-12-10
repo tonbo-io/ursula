@@ -1751,6 +1751,7 @@ impl Core {
     /// Runs what is due at `now_ms`: resends, deadlines, ACK flushes, replicator timers.
     pub(crate) fn tick(&mut self, now_ms: u64) -> Vec<Io> {
         let mut ios = Vec::new();
+        self.tick_fills(now_ms, &mut ios);
         self.start_deferred(now_ms, &mut ios);
         let opens: Vec<OpenId> = self.opens.keys().copied().collect();
         for open in opens {
