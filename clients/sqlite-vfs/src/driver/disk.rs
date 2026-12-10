@@ -47,6 +47,9 @@ pub(crate) struct NewBuild {
     pub(crate) end: Offset,
     /// What becomes of the generation the build replaces when it publishes.
     pub(crate) fate: Fate,
+    /// The deadline of the open the build serves: a salvage's retries stop short of it and the
+    /// build publishes what it holds.
+    pub(crate) deadline_ms: Option<u64>,
 }
 
 #[derive(Debug)]

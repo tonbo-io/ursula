@@ -905,11 +905,12 @@ impl Build {
         header: SegmentHeader,
         end: Offset,
         mut fate: Fate,
+        deadline_ms: Option<u64>,
     ) -> Self {
         let salvage_fill = crate::salvage::fill::prepare(&root, &mut fate);
         Self {
             salvage_fill,
-            deadline_ms: None,
+            deadline_ms,
             building,
             root,
             base: Position(header.first_position.0.saturating_sub(1)),
@@ -1196,11 +1197,6 @@ impl Build {
         }
     }
 
-    /// An open drives the build, until `deadline_ms`.
-    pub(crate) fn until(&mut self, deadline_ms: u64) {
-        self.deadline_ms = Some(deadline_ms);
-    }
-
     fn salvage_succeeded(&mut self) {
         self.retry.succeeded();
         self.attempt = Attempt::default();
@@ -1462,10 +1458,11 @@ impl Build {
             restarts,
             rechecks,
             fate,
+            deadline_ms,
             ..
         } = self;
         building.discard().map_err(local)?;
-        let mut build = start_build(root, header, fetch.stream.end(), fate)?;
+        let mut build = start_build(root, header, fetch.stream.end(), fate, deadline_ms)?;
         build.retry = retry;
         build.restarts = restarts;
         build.rechecks = rechecks;
@@ -1582,6 +1579,7 @@ pub(crate) fn new_build(job: NewBuild) -> Result<Build, OpenError> {
         claim,
         end,
         fate,
+        deadline_ms,
     } = job;
     let before = Position(first.0.saturating_sub(1));
     let header = SegmentHeader {
@@ -1597,7 +1595,7 @@ pub(crate) fn new_build(job: NewBuild) -> Result<Build, OpenError> {
         log_bytes: 0,
         claim,
     };
-    start_build(root, header, end, fate)
+    start_build(root, header, end, fate, deadline_ms)
 }
 
 /// Starts building the generation `header` names, its claim (a rebuild's) logged and fsynced.
@@ -1606,6 +1604,7 @@ fn start_build(
     header: SegmentHeader,
     end: Offset,
     fate: Fate,
+    deadline_ms: Option<u64>,
 ) -> Result<Build, OpenError> {
     let mut building = root.build(header.clone()).map_err(local)?;
     if let Some((epoch, activation)) = header.claim {
@@ -1615,7 +1614,7 @@ fn start_build(
             .and_then(|_position| building.log.sync())
             .map_err(local)?;
     }
-    Ok(Build::new(building, root, header, end, fate))
+    Ok(Build::new(building, root, header, end, fate, deadline_ms))
 }
 
 /// A generation whose db file is not its own, or whose log's first segment header is unreadable:
@@ -2148,7 +2147,6 @@ impl Opening {
         cluster_id: ClusterId,
         head: StreamHead,
     ) -> OpenStep {
-        build.until(self.deadline_ms);
         match step {
             BuildStep::Send { request, attempt } => {
                 self.phase = Phase::Reading {
@@ -2511,6 +2509,7 @@ impl Opening {
             claim: None,
             end: head.next_offset(),
             fate,
+            deadline_ms: Some(self.deadline_ms),
         });
         self.phase = Phase::Building { cluster_id, head };
         OpenStep::Disk { opening: self, job }

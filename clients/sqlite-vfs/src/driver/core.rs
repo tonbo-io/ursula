@@ -1097,7 +1097,7 @@ impl Core {
                         salvage,
                         now_ms,
                         ios,
-                        |root, name, first, fate| NewBuild {
+                        |root, name, first, fate, deadline_ms| NewBuild {
                             root,
                             name,
                             lineage,
@@ -1107,6 +1107,7 @@ impl Core {
                             claim: Some((epoch, activation)),
                             end: to,
                             fate,
+                            deadline_ms: Some(deadline_ms),
                         },
                     );
                 }
@@ -1170,13 +1171,19 @@ impl Core {
         salvage: Option<Incarnation>,
         now_ms: u64,
         ios: &mut Vec<Io>,
-        job: impl FnOnce(Arc<Root>, CanonicalPath, Position, Fate) -> NewBuild,
+        job: impl FnOnce(Arc<Root>, CanonicalPath, Position, Fate, u64) -> NewBuild,
     ) {
         let Some(b) = self.bindings.get_mut(&binding) else {
             return;
         };
         let name = b.name.clone();
-        let Stage::Opening { root, local, .. } = &mut b.stage else {
+        let Stage::Opening {
+            root,
+            local,
+            deadline_ms,
+            ..
+        } = &mut b.stage
+        else {
             return self.reset(binding, ResetKind::Internal, now_ms);
         };
         if !matches!(local, Local::Ready(_)) {
@@ -1195,7 +1202,7 @@ impl Core {
         };
         // Its files stay; only this handle on them closes.
         drop(old);
-        let job = job(Arc::clone(root), name, first, fate);
+        let job = job(Arc::clone(root), name, first, fate, *deadline_ms);
         if let Some(from) = discard_from {
             b.unacked.retain(|(position, _)| *position < from);
         }

@@ -161,6 +161,7 @@ fn build(server: &mut ModelServer, dir: &TempDir) -> (Arc<Root>, Published) {
         claim: None,
         end: Offset::ZERO,
         fate: Fate::Trash,
+        deadline_ms: None,
     })
     .unwrap();
     let mut step = build.next();
@@ -820,9 +821,9 @@ fn a_sparse_generation_is_hydrated_before_salvage_or_kept_incomplete_on_failure(
             claim: None,
             end: offset,
             fate: Fate::Salvage(manifest),
+            deadline_ms: Some(60_000),
         })
         .unwrap();
-        rebuilding.until(60_000);
         let mut now = 0;
         let mut step = rebuilding.next();
         let mut salvage_requests = 0;
