@@ -1074,8 +1074,8 @@ pub(crate) async fn copy_parts(
     if digest.is_none()
         && let [part] = parts
     {
-        match cold_store.copy_object(&part.path, path).await {
-            Ok(Some(size)) if size == part.size => return Ok((size, size)),
+        match cold_store.copy_object(part.object_path(), path).await {
+            Ok(Some(size)) if size == part.size() => return Ok((size, size)),
             Ok(Some(_)) => {
                 return Err(PartsRefusal::ColdStore(io::Error::new(
                     io::ErrorKind::UnexpectedEof,

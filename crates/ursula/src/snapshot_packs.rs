@@ -379,9 +379,12 @@ impl Batch {
             };
             rest = tail;
             let payload = crate::snapshot_parts::assemble_inline_body(these)?;
-            let logical = new_external_payload_path(&self.stream_id);
             packs.push(PackRef {
-                id: pack_id_of(&logical).to_owned(),
+                id: pack_id_of(&new_snapshot_pack_path(
+                    &self.stream_id,
+                    self.raft_group_id,
+                    self.incarnation,
+                )),
                 body: PackBody::Inline(payload),
             });
         }
