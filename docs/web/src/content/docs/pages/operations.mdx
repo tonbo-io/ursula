@@ -767,9 +767,9 @@ What you can additionally rely on:
 
 - **Quorum durability.** Acknowledged writes survive as long as a majority of voters survives. Three voters across AZs tolerate any single-AZ outage.
 - **Cold-tier durability.** Once flushed to S3, a chunk inherits S3-grade durability. The unflushed window is bounded by the flush interval (seconds by default).
-- **Format epoch 7, no migration.** The Raft WAL, the meta journal,
+- **Format epoch 8, no migration.** The Raft WAL, the meta journal,
   snapshots, the object-storage prefix and the Raft gRPC protocol carry format
-  epoch 7. A node refuses data and peers of another format epoch and does not
+  epoch 8. A node refuses data and peers of another format epoch and does not
   migrate them.
   Backups have a format of their own (see Format compatibility above).
 
@@ -792,6 +792,21 @@ aws s3 sync s3://my-bucket/source/cold/ s3://my-bucket/target/cold/ \
 For MinIO or another S3-compatible store, add `--endpoint-url`. The copy must match the backup, so the source must not change its cold objects in between. Stopping writes is not enough: an idle cluster still compacts small cold chunks and deletes the ones it replaced a few minutes later. If the source cluster still runs, stop its nodes once the backup verifies, then copy. `restore` checks that the copy is complete.
 
 Never point two clusters at one prefix, and never point a new cluster at the source's prefix in place. After a restore both clusters hold the same streams under the same keys, but each one deletes cold objects by its own state alone: the cold GC after a delete, a retention advance or a compaction, the orphan sweep for unreferenced objects older than a day, and each node's snapshot GC of its own directory under `snapshots/`. Two clusters on one prefix delete objects the other still reads. A copy also leaves the source cluster and its prefix as they were, so the source stays a way back until clients switch.
+
+## Upgrading to 0.12
+
+**0.12.0 is a breaking release.** It moves the storage and protocol format to format epoch 8 and the backup format to 8. A 0.12 node refuses epoch-7 Raft WAL directories and object-storage prefixes at startup and refuses 0.11 peers, and a 0.11 node refuses 0.12 peers. 0.12 restores a backup of 0.11 (backup format 5), so the data moves by backup and restore, as it did from 0.10 to 0.11. There is no in-place upgrade, no rolling upgrade and no rollback. If you cannot move your data yet, stay on 0.11: its patches ship from `release/0.11`.
+
+1. **Install 0.12 fresh with the 0.11 cluster's `server.cluster_id` and `raft.group_count`** (Helm `server.clusterId` and `raft.groupCount`). Use empty PVCs and never-used prefixes for the cold store and S3 snapshots. Never reuse a prefix that 0.11, or a failed upgrade attempt, wrote to.
+2. **Stop client writes and every SQLite session, then back up the 0.11 cluster** with `ursulactl backup-create` and `ursulactl backup-verify` of 0.11 ([Backup and disaster recovery](#backup-and-disaster-recovery)).
+3. **Stop the 0.11 nodes and copy their cold objects** into the 0.12 cluster's cold root once the 0.12 cluster wrote its `URSULA_FORMAT_EPOCH` marker, skipping `URSULA_FORMAT_EPOCH` and `snapshots/` ([Copying cold objects](#copying-cold-objects)). The cold key layout and the cold-index pages are those of 0.11.
+4. **Restore with `ursulactl restore` of 0.12.** It reads the 0.11 backup (format 5): each stream keeps its id, offsets, bytes, retention, closure and visible snapshot, with no pending packs and no staged parts. It checks every group's cold references against the 0.12 cold store before the first import. Every restored stream answers with a new `Stream-Incarnation`, as after any restore.
+5. **Check usage continuity.** With writes stopped, each bucket's committed counters in the last 0.11 `/__ursula/usage` report equal those of the first 0.12 report. Per-stream usage starts at the restore, as from 0.10 to 0.11.
+6. **Upgrade the SQLite extension** to 0.12 together with the switch. `Ursula-Protocol` is `12`: the 0.12 extension refuses a 0.11 server with `protocol_mismatch`, and the 0.11 extension refuses a 0.12 server. Its default cache root is `sqlite-ursula/0.12`, so it never reads a 0.11 cache: each database's first open builds from the stream. A restored database holds its 0.11 snapshot, which that first open downloads whole, and becomes packed at its owner's next snapshot.
+7. **Switch the clients** to the 0.12 cluster.
+8. **Retire the 0.11 cluster** once no client reads it. Delete its volumes and its object-storage prefixes.
+
+`helm upgrade` from 0.11 stops at the first pod. The new pod finds the 0.11 data on its volume and exits at startup, so no second voter is replaced and the refused pod writes nothing. Recover with `helm rollback`. The 0.11 cluster and its prefix stay as they were, so they remain a way back until clients write to 0.12.
 
 ## Upgrading to 0.11
 

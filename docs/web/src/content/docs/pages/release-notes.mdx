@@ -5,12 +5,69 @@ description: Changes that affect clients and operators, newest first.
 
 ## 0.12.0
 
-**0.12.0 is a breaking release.** It moves the storage and protocol format to format epoch 8 for packed snapshots (CLD-2026). A 0.12 node refuses epoch-7 Raft WAL directories and object-storage prefixes at startup and refuses 0.11 peers, and a 0.11 node refuses 0.12 peers. There is no in-place upgrade, no rolling upgrade and no rollback. 0.11 patches ship from `release/0.11`.
+**0.12.0 is a breaking release.** It adds packed snapshots, so a SQLite database over Ursula can grow to 24 GiB of compressed snapshot, publishes only the pages that changed, and opens without downloading the whole database. It moves the storage and protocol format to format epoch 8 and the backup format to 8. A 0.12 node refuses epoch-7 Raft WAL directories and object-storage prefixes at startup and refuses 0.11 peers, and a 0.11 node refuses 0.12 peers. There is no in-place upgrade, no rolling upgrade and no rollback. 0.11 patches ship from `release/0.11`.
+
+- **If you cannot move your data yet, stay on 0.11.**
+- **Deploy 0.12 fresh and move your data with a backup.** Install 0.12 on empty PVCs and never-used object-storage prefixes for the cold store and S3 snapshots, with the 0.11 cluster's `server.cluster_id` and `raft.group_count`. Stop client writes and every SQLite session, back up 0.11 with `ursulactl backup-create` and `backup-verify` of 0.11, stop the 0.11 nodes, copy their cold objects into the new cold root, and restore with `ursulactl restore` of 0.12, which reads the 0.11 backup (backup format 5).
+- **A restore keeps each bucket's usage and starts per-stream usage at zero**, as from 0.10 to 0.11. Every restored stream answers with a new `Stream-Incarnation`.
+- **`helm upgrade` from 0.11 stops at the first pod**, which finds the 0.11 data on its volume and exits. Recover with `helm rollback`. Keep the peer lists of 0.11 and 0.12 nodes apart.
+- **Upgrade the SQLite extension with the server.** `Ursula-Protocol` is `12`. The 0.12 extension refuses a 0.11 server with `protocol_mismatch`, and the 0.11 extension refuses a 0.12 server. Its default cache root is `sqlite-ursula/0.12`, so it never reads a 0.11 cache.
+
+See [Upgrading to 0.12](/docs/operations#upgrading-to-012).
 
 ### Formats
 
-- **Format epoch 8.** The Raft WAL journals and state files, the meta journal, the WAL directory and object-storage markers, group snapshots and the Raft gRPC protocol carry format epoch 8. A node refuses data and peers of another epoch.
+- **Format epoch 8.** The Raft WAL journals and state files, the meta journal, the WAL directory and object-storage markers, group snapshots and the Raft gRPC protocol carry format epoch 8. A node refuses data and peers of another epoch. Replicated state gains each stream's packs: the pack set of its visible snapshot, its pending packs with their batch receipts, the ring of the 1,024 most recently consumed batch keys, and, on a node without a cold store, its staged snapshot parts held inline.
+- **Backup format 8.** A backup carries each stream's packs, pending packs and staged inline parts. A restore also reads backup format 5, which 0.9, 0.10 and 0.11 write, with no pending packs, no staged parts and snapshots of one body.
 - **Protocol line `12`.** A 0.12 SQLite extension refuses a 0.11 server and a 0.11 extension refuses a 0.12 server.
+
+### Packed snapshots
+
+A packed snapshot is an index that names immutable packs, which later snapshots keep instead of uploading them again ([Packed Snapshots](/docs/specs/extensions#26-packed-snapshots)).
+
+- **Pack batch.** `PUT {stream}/snapshot/packs` with `Stream-Snapshot-Pack-Batch: <key>` turns staged parts into pending packs and answers `201` with their ids. A repeat of the same key answers the same ids. A key whose packs are gone answers `409` with `Stream-Snapshot-Pack-Batch-State: consumed` (`PACK_BATCH_CONSUMED`).
+- **Packed commit.** A snapshot commit with `Stream-Snapshot-Packs` (and `Stream-Snapshot-Base` to keep packs of the latest snapshot) publishes an index and its packs. A publish releases the packs of the snapshot it supersedes that it does not keep.
+- **Pack reads.** `GET {stream}/snapshot/{offset}/pack/{id}` and the immutable `GET {stream}/incarnation/{token}/pack/{id}` serve a pack of the latest snapshot, with byte ranges and an `ETag`.
+- **Pack release.** `DELETE {stream}/snapshot/packs` releases pending packs that no publish will name, those of a failed or superseded attempt, at once instead of at their expiry.
+- **Limits.** `HEAD` advertises `Ursula-Max-Packed-Snapshot-Bytes`: 24 GiB on a node with a cold store, 32 MiB without one. A stream holds at most 4,096 pending packs and `Ursula-Max-Pending-Pack-Bytes` of them (24 GiB, or 32 MiB inline), refused with `413` `PENDING_PACKS_LIMIT` naming `Ursula-Max-Pending-Packs` or `Ursula-Max-Pending-Pack-Bytes`. Pending packs expire after a day.
+- **Without a cold store.** A node with no cold backend accepts snapshot parts, pack batches and packed commits, held inline in replicated state, up to 32 MiB per stream each for its snapshot, its pending packs and its staged parts.
+
+### Server
+
+- **Cold snapshot reads read ahead.** A cold snapshot or pack read fetches up to four 8 MiB pieces ahead, charged to `server.http_inflight_body_size`, so a large cold read is no longer bound to one object-store stream.
+- **Packs in the cold store.** Packs live in the stream's group directory. The cold GC and the orphan sweep know them, and a pack of one part is assembled with the store's server-side copy.
+
+### Gateway
+
+- **Pack routes.** `ursulagw` forwards pack batches, packed commits, pack reads and pack releases. It classifies pack reads as snapshot reads, and pack batches and releases as snapshot publishes, and gives a batch or a packed commit the time its copy needs.
+
+### SQLite VFS
+
+- **Opens that do not depend on the database's size.** A database whose stream holds a packed snapshot opens from its index, the segment holding page 1 and the log after the snapshot. A statement that reads an absent page fetches its 64-page segment and waits up to `pageFetchMs` (30 s), and past it fails with `SQLITE_IOERR_READ` and `refused` `unavailable`, action `retry`, without a reset.
+- **Background fill.** `fill: "background"` (the default) fetches the remaining pages at up to `fillBytesPerSecond` (32 MiB/s), and `fill: "lazy"` only the pages statements read. In Python: `page_fetch_ms`, `fill` and `fill_bytes_per_second`. `status().fill` reports `absent_pages`, `fetched_bytes`, `errors` and the last `error`.
+- **Incremental snapshots.** The snapshot thread and `importSqlite()` publish packed snapshots that upload only the 64-page segments written since the latest snapshot, and compact small packs. A snapshot falls due once 8 to 64 MiB of commits accumulate.
+- **Faster cold opens of a one-body snapshot.** An open downloads a snapshot of one body in concurrent ranged reads, up to 32 MiB per step, each read split at the request limit.
+- **Databases from 0.11.** A database whose latest snapshot is one body, as after a restore of a 0.11 backup, opens whole at its first open, and its owner's next snapshot publishes it packed, uploading every segment once. From then on its opens are lazy.
+- **Measured.** On Ursula's CI runners with AWS S3 ([run 48582763992](https://github.com/tonbo-io/ursula/actions/runs/48582763992)), databases of 2 GiB and 4 GiB (512 MiB and 1 GiB of compressed snapshot) open in an empty cache root in 100 to 175 ms, and an owner's open in 95 to 250 ms. A snapshot after 3.5 MiB of changes takes 2.8 to 3.2 s from falling due to publishing at 512 MiB, and 6.1 to 6.5 s at 1 GiB. An import publishes its first snapshot in 26 s and 48 s.
+- **History events during page fetches.** A fetch whose read meets another token sends a `HEAD` and carries on under a history that inherits its own. An owner's fetch never resets its binding: its replicator decides. A reader resets `rewound` when the history provably lost what it acknowledged, and `stale` when its absent pages lost their snapshot or the history names a token it never held.
+- **Incomplete salvages.** A database moved aside with absent pages first fetches them. One that cannot stays in `salvage/` with `plain: false` and `absent_pages` in its `manifest.json`, and keeps the cache's marker in place of SQLite's header magic.
+- **Cache root.** The default cache root is `sqlite-ursula/0.12`.
+
+### Python
+
+- **The `langgraph` extra installs `orjson`** (3.10.1 or later), which the LangGraph SQLite store imports without declaring it, so `pip install 'sqlite-ursula[langgraph]'` no longer leaves `sqlite_ursula.langgraph` failing at import.
+
+### Rust library APIs
+
+- **`ursula_headers`** gains the `packs` module (`PackId`, `PackBatchKey`, `PackBatchManifest`, `PacksStaged`, `PackBatchConsumed`, `PackedCommit`, `IndexManifest`, `PackTrailer`, `ImmutablePack`, `PackRelease`, `PacksReleased`), `SizeLimit::PackedSnapshot`, `PendingPacksLimit`, `MAX_PACKED_SNAPSHOT_BYTES`, `MAX_INLINE_PACKED_SNAPSHOT_BYTES` and `MAX_PENDING_PACKS`. `StreamHead` carries the packed limit.
+- **`ursula_stream`** gains `StreamPackState`, `PackRef`, `PendingPack`, `InlineSnapshotPart`, the commands `StagePacks`, `ExpirePendingPacks`, `ReleasePendingPacks`, `PublishSnapshotPacked`, `StageInlineSnapshotPart`, `RemoveInlineSnapshotParts` and `ExpireInlineSnapshotParts`, and `restores_backup_format`. `StreamVisibleSnapshot` gains `packs`, and `StreamSnapshotEntry` gains `packs` and `inline_parts`.
+
+### Known issues
+
+- A build whose pack read answers `404` (a pack a newer snapshot released) starts over at once, without backoff, up to its restart limit.
+- Retiring a database while a re-key of a sparse local generation still builds its source drops the re-key; the next open decides again. This is an error path only.
+- A sparse reopen whose new history's snapshot lies past what that history inherited moves the local generation into `salvage/` and builds afresh, though nothing acknowledged was lost.
+- A reader reset `stale` or `rewound` keeps its local generation, so an open of it while the stream is unreachable serves that view as it is.
 
 ## 0.11.9
 
