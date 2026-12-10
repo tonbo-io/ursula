@@ -140,7 +140,9 @@ fn dirty_segments(map: Option<&PageMap>, base: Option<&Index>, pages: u32) -> Ve
         .map(|j| {
             let count = pages.saturating_sub(j.saturating_mul(64)).min(64) as u8;
             match (map.and_then(|m| m.reference), map, base) {
-                (Some(reference), Some(map), Some(base)) => {
+                // A map that did not follow the database to `pages` missed a write path: it proves
+                // no segment clean.
+                (Some(reference), Some(map), Some(base)) if map.pages == pages => {
                     map.last_written
                         .get(j as usize)
                         .is_none_or(|p| *p > reference.position)
