@@ -668,9 +668,11 @@ pub(crate) struct Build {
     /// What becomes of the generation the publish supersedes.
     fate: Fate,
     salvage_fill: Option<crate::salvage::fill::Fill>,
-    /// The open's deadline, when an open drives the build: the salvage's retries stop short of
-    /// it and the build publishes what it holds.
+    /// The open's deadline, when an open drives the build.
     deadline_ms: Option<u64>,
+    /// When hydration ends ([`Build::cutoff`]): halfway from its first request to the open's
+    /// deadline, so the publish and the takeover keep the other half.
+    cutoff_ms: Option<u64>,
     /// The latest HEAD the build read: a fresh build that started over after a history change
     /// takes over with its token.
     head: Option<StreamHead>,
@@ -911,6 +913,7 @@ impl Build {
         Self {
             salvage_fill,
             deadline_ms,
+            cutoff_ms: None,
             building,
             root,
             base: Position(header.first_position.0.saturating_sub(1)),
@@ -1197,6 +1200,37 @@ impl Build {
         }
     }
 
+    /// Whether the build hydrates the generation it salvages: its tail is read, and only salvage
+    /// requests remain.
+    fn hydrating(&self) -> bool {
+        self.stage == BuildStage::Tail && self.fetch.done() && self.salvage_fill.is_some()
+    }
+
+    /// The driver sends a request of the build at `now_ms`. The first salvage request sets the
+    /// hydration's cutoff, halfway to the open's deadline.
+    pub(crate) fn sending(&mut self, now_ms: u64) {
+        if self.hydrating()
+            && self.cutoff_ms.is_none()
+            && let Some(deadline) = self.deadline_ms
+        {
+            self.cutoff_ms = Some(now_ms.saturating_add(deadline.saturating_sub(now_ms) / 2));
+        }
+    }
+
+    /// When hydration ends, while it lasts. A salvage request may take longer than the open has
+    /// left (requests time out only at the agent's global timeout); the cutoff does not wait for
+    /// one.
+    pub(crate) fn cutoff(&self) -> Option<u64> {
+        self.cutoff_ms.filter(|_| self.hydrating())
+    }
+
+    /// At the cutoff: hydration ends, and the build publishes what it holds. The driver never
+    /// hands the build the answer to a salvage request still out.
+    pub(crate) fn end_hydration(&mut self) -> BuildStep {
+        self.salvage_fill = None;
+        self.next()
+    }
+
     fn salvage_succeeded(&mut self) {
         self.retry.succeeded();
         self.attempt = Attempt::default();
@@ -1205,7 +1239,7 @@ impl Build {
     /// A salvage request that decided nothing (`exchange`), or an answer under another token
     /// (`None`). The build's own policy applies: its backoff, a fresh connection after no answer,
     /// a token refresh after a `401`, and the HEAD again after a `404` or `412`, at most
-    /// [`MAX_BUILD_RECHECKS`] times. A wait that would reach the open's deadline, or a refusal,
+    /// [`MAX_BUILD_RECHECKS`] times. A wait that would reach the hydration's cutoff, or a refusal,
     /// ends the hydration, and the build publishes what it holds.
     fn salvage_failed(&mut self, exchange: Option<&Exchange>, now_ms: u64) -> BuildStep {
         let failure = match exchange {
@@ -1239,8 +1273,8 @@ impl Build {
         match wait {
             Some((at_ms, jitter_ms))
                 if self
-                    .deadline_ms
-                    .is_none_or(|deadline| at_ms.saturating_add(jitter_ms) < deadline) =>
+                    .cutoff_ms
+                    .is_none_or(|cutoff| at_ms.saturating_add(jitter_ms) < cutoff) =>
             {
                 BuildStep::Timer { at_ms, jitter_ms }
             }
@@ -2008,6 +2042,38 @@ impl Opening {
     }
 
     /// The error of an open whose deadline passed.
+    /// The open sends a request at `now_ms` ([`Build::sending`]).
+    pub(crate) fn sending(&mut self, now_ms: u64) {
+        if let Phase::Reading { build, .. } = &mut self.phase {
+            build.sending(now_ms);
+        }
+    }
+
+    /// When its build's hydration ends, while it lasts ([`Build::cutoff`]).
+    pub(crate) fn cutoff(&self) -> Option<u64> {
+        match &self.phase {
+            Phase::Reading { build, .. } => build.cutoff(),
+            _ => None,
+        }
+    }
+
+    /// At its build's hydration cutoff ([`Build::end_hydration`]): the build publishes what it
+    /// holds. The driver drops the request still out, if any.
+    pub(crate) fn end_hydration(mut self: Box<Self>) -> OpenStep {
+        let phase = std::mem::replace(&mut self.phase, Phase::Head);
+        let Phase::Reading {
+            mut build,
+            cluster_id,
+            head,
+        } = phase
+        else {
+            self.phase = phase;
+            return OpenStep::Fail(OpenError::Panicked);
+        };
+        let step = build.end_hydration();
+        self.build_step(build, step, cluster_id, head)
+    }
+
     pub(crate) fn expired(&self) -> OpenError {
         let condition = match &self.phase {
             Phase::Reading { build, .. } => build.condition(),

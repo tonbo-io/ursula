@@ -174,7 +174,10 @@ impl OpenSlot {
         if self.failing.is_some() {
             return None;
         }
-        min(self.wake_at, Some(self.opening.deadline_ms()))
+        min(
+            min(self.wake_at, self.opening.cutoff()),
+            Some(self.opening.deadline_ms()),
+        )
     }
 }
 
@@ -347,8 +350,8 @@ impl Binding {
         } = &self.stage
         {
             at[0] = min(at[0], Some(*deadline_ms));
-            if let Local::Rebuilding { wake_at, .. } = local {
-                at[1] = min(at[1], *wake_at);
+            if let Local::Rebuilding { build, wake_at } = local {
+                at[1] = min(min(at[1], *wake_at), build.cutoff());
             }
         }
         at.into_iter().flatten().min()
@@ -708,10 +711,11 @@ impl Core {
     fn open_step(&mut self, open: OpenId, step: OpenStep, now_ms: u64, ios: &mut Vec<Io>) {
         match step {
             OpenStep::Send {
-                opening,
+                mut opening,
                 request,
                 attempt,
             } => {
+                opening.sending(now_ms);
                 let url: Arc<str> = Arc::from(opening.url());
                 self.send(Owner::Open(open), &url, request, attempt, ios);
                 self.opens.insert(open, OpenSlot {
@@ -1212,8 +1216,9 @@ impl Core {
     fn build_step(
         &mut self,
         binding: BindingId,
-        build: Box<Build>,
+        mut build: Box<Build>,
         step: BuildStep,
+        now_ms: u64,
         ios: &mut Vec<Io>,
     ) {
         let Some(b) = self.bindings.get_mut(&binding) else {
@@ -1224,6 +1229,7 @@ impl Core {
         };
         match step {
             BuildStep::Send { request, attempt } => {
+                build.sending(now_ms);
                 *local = Local::Rebuilding {
                     build,
                     wake_at: None,
@@ -1988,7 +1994,7 @@ impl Core {
                         return;
                     };
                     let step = build.answered(exchange, now_ms);
-                    core.build_step(binding, build, step, &mut ios);
+                    core.build_step(binding, build, step, now_ms, &mut ios);
                 });
             }
         }
@@ -2078,7 +2084,7 @@ impl Core {
                 result: Ok(()),
             } => {
                 let step = build.next();
-                self.build_step(binding, build, step, ios);
+                self.build_step(binding, build, step, now_ms, ios);
             }
             DiskDone::Published(Ok(Published { m, attach, .. })) => {
                 b.attach = attach;
@@ -2155,6 +2161,15 @@ impl Core {
                 } else {
                     self.opened(open, Err(e));
                 }
+            } else if slot.opening.cutoff().is_some_and(|at| now_ms >= at) {
+                // The salvage request still out, if any, is never answered to the open.
+                self.ios.retain(|_, owner| *owner != Owner::Open(open));
+                let step = guard::contain(
+                    "driver_open",
+                    || OpenStep::Fail(OpenError::Panicked),
+                    || slot.opening.end_hydration(),
+                );
+                self.open_step(open, step, now_ms, &mut ios);
             } else if slot.wake_at.is_some_and(|at| now_ms >= at) {
                 let step = guard::contain(
                     "driver_open",
@@ -2266,12 +2281,21 @@ impl Core {
                 };
                 return self.fail_open(binding, OpenError::Unavailable(condition));
             }
-            if let Local::Rebuilding { wake_at, .. } = local
+            if let Local::Rebuilding { build, .. } = local
+                && build.cutoff().is_some_and(|at| now_ms >= at)
+                && let Local::Rebuilding { mut build, .. } = std::mem::replace(local, Local::Idle)
+            {
+                // The salvage request still out, if any, is never answered to the rebuild.
+                self.ios
+                    .retain(|_, owner| *owner != Owner::Rebuild(binding));
+                let step = build.end_hydration();
+                self.build_step(binding, build, step, now_ms, ios);
+            } else if let Local::Rebuilding { wake_at, .. } = local
                 && wake_at.is_some_and(|at| now_ms >= at)
                 && let Local::Rebuilding { build, .. } = std::mem::replace(local, Local::Idle)
             {
                 let step = build.next();
-                self.build_step(binding, build, step, ios);
+                self.build_step(binding, build, step, now_ms, ios);
             }
         }
         let Some(b) = self.bindings.get_mut(&binding) else {
