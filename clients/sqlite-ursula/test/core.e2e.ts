@@ -417,8 +417,10 @@ describe("the 0.8 core on node:sqlite", () => {
 		// Retention trails one snapshot behind.
 		expect(await retention(s.path)).toEqual({ snapshot: second.snapshot.offset, retained: first.snapshot.offset });
 		if (onModel()) {
-			// 120 MiB of zero pages, which compress to almost nothing: a snapshot index of 480 segments and more, above 10 KiB.
-			await owner.exec("CREATE TABLE z(b); INSERT INTO z VALUES (zeroblob(125829120))");
+			// 120 MiB of zero pages, which compress to almost nothing, in two commits each well below the 128 MiB commit
+			// limit: a snapshot index of 480 segments and more, above 8 KiB.
+			await owner.exec("CREATE TABLE z(b); INSERT INTO z VALUES (zeroblob(62914560))");
+			await owner.exec("INSERT INTO z VALUES (zeroblob(62914560))");
 			expect((await owner.send({ synced: 60_000 })).synced).toMatchObject({ synced: true });
 			await waitStatus(owner, (st) => (st.snapshot.offset ?? 0) > (second.snapshot.offset ?? 0) && st.snapshot.log_bytes === 0, 60_000);
 		}
@@ -428,8 +430,8 @@ describe("the 0.8 core on node:sqlite", () => {
 		expect(await fromStream(s.url, "SELECT x, hex(pad) AS pad FROM t ORDER BY x")).toEqual(rows);
 		expect(await fromStream(s.url, "PRAGMA integrity_check")).toEqual([{ integrity_check: "ok" }]);
 		if (onModel()) {
-			// Under the model's 4 KiB request limit, the least a build reads at once, a fresh build reads the index in three
-			// ranged reads and more, and t's segment, whose random pads do not compress, in ranged pack reads.
+			// Under the model's 4 KiB request limit, the least a build reads at once, a fresh build reads the index, above 8 KiB,
+			// in three ranged reads or more, and t's segment, whose random pads do not compress, in ranged pack reads.
 			const index = await snapshotIndex(s.path);
 			expect(index.length).toBeGreaterThan(2 * 4096);
 			expect(Math.max(...index.segments)).toBeGreaterThan(4096);
@@ -447,7 +449,7 @@ describe("the 0.8 core on node:sqlite", () => {
 				await modelLimits(32 << 20, "none");
 			}
 		}
-	});
+	}, 240_000);
 
 	/**
 	 * An owner under a 32 KiB request limit whose snapshot body is above it, after `before` ran on the opened owner: the
