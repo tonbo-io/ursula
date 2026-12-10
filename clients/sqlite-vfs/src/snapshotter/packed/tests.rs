@@ -625,7 +625,7 @@ fn publishes_keep_retention_one_snapshot_behind() {
     assert_eq!(retention(&world), (1, Some(2)));
     world.publish(fields(3, 3), &source, None);
     assert_eq!(retention(&world), (2, Some(3)));
-    let other = publish(
+    let Err(other) = publish(
         &world.remote(&world.transport),
         world.dir.path(),
         fields(3, 9),
@@ -635,8 +635,9 @@ fn publishes_keep_retention_one_snapshot_behind() {
         |first, count| Ok(source[first as usize * PAGE..(first + count) as usize * PAGE].to_vec()),
         || Ok(()),
         |_snapshot| Ok(()),
-    )
-    .unwrap_err();
+    ) else {
+        panic!("another body at a published boundary was published");
+    };
     assert!(matches!(other, SnapshotFailure::Conflict { .. }), "{other}");
     assert_eq!(retention(&world), (2, Some(3)));
 }
