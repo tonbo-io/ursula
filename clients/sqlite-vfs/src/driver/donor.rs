@@ -460,6 +460,8 @@ impl Start {
             claim: None,
             end: self.acknowledged,
             fate: Fate::Trash,
+            // A donor serves no open: it has no deadline to stop short of.
+            deadline_ms: None,
         })
         .map_err(fail)?;
         build.bound_to(self.acknowledged);

@@ -929,7 +929,7 @@ impl ModelServer {
         let staged_bound = if self.limits.max_snapshot_bytes.is_some() {
             self.limits.max_staged_bytes
         } else {
-            self.limits.max_staged_bytes.min(self.packed_limit())
+            self.limits.max_staged_bytes.min(self.batch_limit())
         };
         let over = if count >= self.limits.max_staged_parts {
             Some(StagedPartsLimit::Parts(self.limits.max_staged_parts))

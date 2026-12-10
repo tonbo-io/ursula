@@ -1760,6 +1760,43 @@ fn a_part_past_the_staged_bound_is_429_staged_parts_limit_per_stream_id() {
     );
 }
 
+// Without a cold store HEAD advertises the inline bound, 33554432 bytes, as both the snapshot and
+// the packed snapshot limit, and a part that would stage past it is 429 naming
+// `Ursula-Max-Staged-Bytes`.
+#[test]
+fn without_a_cold_store_snapshots_are_bounded_at_32_mib() {
+    const INLINE: u64 = 33_554_432;
+    let world = World::new();
+    let token = world.create();
+    let head = world.stream_head();
+    assert_eq!(head.max_snapshot_bytes(), Some(INLINE));
+    assert_eq!(head.max_packed_snapshot_bytes(), Some(INLINE));
+    let raw = world
+        .server()
+        .handle(PATH, &Request::new(Method::Head, Target::Stream));
+    for name in [
+        names::URSULA_MAX_SNAPSHOT_BYTES,
+        names::URSULA_MAX_PACKED_SNAPSHOT_BYTES,
+    ] {
+        assert!(
+            raw.headers.contains(&(name, INLINE.to_string())),
+            "{name}: {raw:?}"
+        );
+    }
+    world.server().foreign_append(PATH, &[0; 64]).unwrap();
+    let half = vec![0_u8; 16 << 20];
+    stage(&world, token, 64, &half).unwrap();
+    stage(&world, token, 64, &half).unwrap();
+    let past = stage_request(token, 64, b"x");
+    assert_eq!(world.send(&past).status, 429, "staged past 32 MiB");
+    let raw = world.server().handle(PATH, &past);
+    assert!(
+        raw.headers
+            .contains(&(names::URSULA_MAX_STAGED_BYTES, INLINE.to_string())),
+        "{raw:?}"
+    );
+}
+
 // `DELETE {stream}/snapshot/parts` as the server answers it: 404 without the stream;
 // 412 naming the current token under
 // another; 204 with the token, discarding the current incarnation's parts and an earlier one's

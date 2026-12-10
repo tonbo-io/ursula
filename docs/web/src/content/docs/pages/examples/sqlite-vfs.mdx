@@ -38,7 +38,7 @@ db.close();
 | are taken over | statements and `synced()` throw `UrsulaResetError` (`fenced`), and `reset` listeners run |
 | crash | commits the stream never acknowledged come back from the log at the next open and are resent |
 
-The local cache outlives the node. The quick-start node keeps nothing across restarts and sets no `server.cluster_id`, so a restarted node is a new deployment with a new random cluster id, and `open` refuses the old cache with `wrong_cluster`. Open with a fresh `dir`, or delete the stream's directory in the cache root (`demo-notes-*` in `~/Library/Caches/sqlite-ursula/0.8`, `~/.cache/sqlite-ursula/0.8` on Linux). For anything beyond a throwaway quick start, give the server a `server.cluster_id` and a Raft WAL path (see [Configuration](/docs/configuration)), so a restart keeps both the stream and its deployment.
+The local cache outlives the node. The quick-start node keeps nothing across restarts and sets no `server.cluster_id`, so a restarted node is a new deployment with a new random cluster id, and `open` refuses the old cache with `wrong_cluster`. Open with a fresh `dir`, or delete the stream's directory in the cache root (`demo-notes-*` in `~/Library/Caches/sqlite-ursula/0.12`, `~/.cache/sqlite-ursula/0.12` on Linux). For anything beyond a throwaway quick start, give the server a `server.cluster_id` and a Raft WAL path (see [Configuration](/docs/configuration)), so a restart keeps both the stream and its deployment.
 
 ## How it works
 
@@ -85,7 +85,7 @@ The gate does not cover effects inside `work` before it returns (an outbound cal
 
 | option | default | meaning |
 | --- | --- | --- |
-| `dir` | `<user cache>/sqlite-ursula/0.8` | The cache root, created when missing |
+| `dir` | `<user cache>/sqlite-ursula/0.12` | The cache root, created when missing |
 | `token` | none | The bearer token requests carry, or a provider that hands out tokens, see [TLS and tokens](#tls-and-tokens). One per process: the last open's applies |
 | `signal` | 30 s | Bounds the open |
 | `maxPendingBytes` | 64 MiB | Compressed commits that may wait for the stream before writes fail with `backlog_full` |
@@ -269,7 +269,7 @@ Code changes:
 Operations changes:
 
 - `URSULA_VFS_RETRY_MS` is gone: appends are resent until a definite answer. `URSULA_VFS_MAX_FRAME_BYTES` becomes `URSULA_VFS_MAX_REQUEST_BYTES`. Commits up to the commit limit (`URSULA_VFS_MAX_COMMIT_BYTES`) go out, in parts above the request limit. `URSULA_VFS_SNAPSHOT_MIN_BYTES` is gone: a snapshot is due past the database's size or 8 MiB, whichever is larger.
-- The default cache root is `<user cache>/sqlite-ursula/0.8`, and the `sqlite3` shell cannot open a cache.
+- The default cache root is `<user cache>/sqlite-ursula/0.12`, and the `sqlite3` shell cannot open a cache.
 - The extension sends `User-Agent: sqlite-ursula-vfs/0.8.x`. Update any proxy, WAF or log rule keyed on it.
 - Multi-node clusters need `server.cluster_id`, and snapshots above 32 MiB compressed need a cold backend (see [What the cluster needs](#what-the-cluster-needs)).
 

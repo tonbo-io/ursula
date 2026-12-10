@@ -700,4 +700,4 @@ fn stray_sqlite_files_are_deleted() {
     }
 }
 
-mod lazy;
+pub(crate) mod lazy;

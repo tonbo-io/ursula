@@ -124,14 +124,14 @@ fn without_the_default_the_hook_decides() {
 // a record is a flat object, so a nested value is not a record.
 #[test]
 fn a_record_names_the_real_path_under_its_hash() {
-    let a = "/home/app/.cache/sqlite-ursula/0.8";
+    let a = "/home/app/.cache/sqlite-ursula/0.12";
     let name = record_name(a);
     let hash = blake3::hash(a.as_bytes()).to_hex();
     assert_eq!(name, format!("dir-{}", hash.as_str().get(..32).unwrap()));
     assert_ne!(record_name("/home/app/.cache/sqlite-ursula/0.9"), name);
     assert_eq!(
         record_line(a),
-        "{\"v\":1,\"dir\":\"/home/app/.cache/sqlite-ursula/0.8\"}\n"
+        "{\"v\":1,\"dir\":\"/home/app/.cache/sqlite-ursula/0.12\"}\n"
     );
     for path in [a, "/a \"quoted\"\\dir", "/caf\u{e9}/\u{1}"] {
         assert_eq!(recorded_dir(record_line(path).as_bytes()).unwrap(), path);

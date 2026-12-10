@@ -42,6 +42,8 @@ pub(crate) enum OwnerMode {
 pub(crate) struct OpenOptions {
     /// Deadline of an on-demand page fetch, independent of the open deadline.
     pub(crate) page_fetch_ms: u64,
+    pub(crate) background_fill: bool,
+    pub(crate) fill_bytes_per_second: u64,
     pub(crate) max_pending_bytes: u64,
     /// The platform activation id, 32 hex digits; a random one per open otherwise.
     pub(crate) activation: Option<Activation>,
@@ -60,6 +62,8 @@ impl Default for OpenOptions {
     fn default() -> Self {
         OpenOptions {
             page_fetch_ms: crate::lazy::DEFAULT_PAGE_FETCH_MS,
+            background_fill: true,
+            fill_bytes_per_second: 32 << 20,
             max_pending_bytes: DEFAULT_MAX_PENDING_BYTES,
             activation: None,
             token: None,
@@ -120,6 +124,24 @@ impl TryFrom<&str> for OpenOptions {
                     }
                     options.activation = Some(parsed);
                 }
+                ("fill", Value::Text(mode)) if matches!(mode.as_str(), "background" | "lazy") => {
+                    options.background_fill = mode == "background";
+                }
+                ("fill", _) => {
+                    return Err(OptionsError::Type {
+                        name: "fill",
+                        expected: "background or lazy",
+                    });
+                }
+                ("fill_bytes_per_second", Value::Number(n)) => {
+                    options.fill_bytes_per_second =
+                        whole(n)
+                            .filter(|&rate| rate > 0)
+                            .ok_or(OptionsError::Type {
+                                name: "fill_bytes_per_second",
+                                expected: "a positive whole number of bytes per second",
+                            })?;
+                }
                 ("page_fetch_ms", Value::Number(n)) => {
                     options.page_fetch_ms =
                         whole(n).filter(|&ms| ms > 0).ok_or(OptionsError::Type {
@@ -139,15 +161,23 @@ impl TryFrom<&str> for OpenOptions {
                 ("read_only", Value::Bool(value)) => read_only = value,
                 ("recreate", Value::Bool(value)) => recreate = value,
                 (
-                    name @ ("max_pending_bytes" | "timeout_ms" | "page_fetch_ms" | "activation"
-                    | "token" | "agent"),
+                    name @ ("max_pending_bytes"
+                    | "timeout_ms"
+                    | "page_fetch_ms"
+                    | "fill_bytes_per_second"
+                    | "activation"
+                    | "token"
+                    | "agent"),
                     _,
                 ) => {
                     return Err(OptionsError::Type {
                         name: known(name),
                         expected: if matches!(
                             name,
-                            "max_pending_bytes" | "timeout_ms" | "page_fetch_ms"
+                            "max_pending_bytes"
+                                | "timeout_ms"
+                                | "page_fetch_ms"
+                                | "fill_bytes_per_second"
                         ) {
                             "a number"
                         } else {
@@ -179,6 +209,7 @@ fn known(name: &str) -> &'static str {
     [
         "max_pending_bytes",
         "page_fetch_ms",
+        "fill_bytes_per_second",
         "timeout_ms",
         "activation",
         "token",

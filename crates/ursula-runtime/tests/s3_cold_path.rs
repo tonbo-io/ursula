@@ -130,6 +130,69 @@ async fn s3_cold_path_flushes_reads_and_cleans_up_object() {
     .await
     .expect("load cold chunks");
     assert_eq!(chunks.len(), 1);
+    // Assemble a multipart pack with the same bounded writer used by HTTP
+    // assembly. Every piece exceeds S3's multipart minimum (including SSE).
+    let group = runtime.locate(&stream).raft_group_id.0;
+    let staged = ursula_runtime::snapshot_part_path(
+        &stream,
+        group,
+        1,
+        &ursula_runtime::new_snapshot_part_id(),
+    );
+    let piece = vec![0x5a; ursula_runtime::COLD_OBJECT_WRITE_PART_BYTES];
+    cold_store
+        .write_chunk(&staged, &piece)
+        .await
+        .expect("stage S3 pack part");
+    let assembled = ursula_runtime::new_snapshot_pack_path(&stream, group, 1);
+    let mut writer = cold_store
+        .open_object_writer(&assembled)
+        .await
+        .expect("open multipart pack");
+    for _ in 0..2 {
+        let bytes = cold_store
+            .read_whole_object_range(&staged, piece.len() as u64, 0, piece.len())
+            .await
+            .expect("read part for assembly");
+        writer.write(bytes.into()).await.expect("assemble in order");
+    }
+    let size = writer.close().await.expect("complete multipart assembly");
+    assert_eq!(size, (piece.len() as u64).saturating_mul(2));
+    let boundary = cold_store
+        .read_whole_object_range(&assembled, size, (piece.len() as u64).saturating_sub(8), 16)
+        .await
+        .expect("read across assembly boundary");
+    assert_eq!(boundary, vec![0x5a; 16]);
+    // A one-part pack uses native CopyObject. The source survives, and an
+    // exact-path delete cannot affect the source or another attempt's copy.
+    let copied = ursula_runtime::new_snapshot_pack_path(&stream, group, 1);
+    assert_eq!(
+        cold_store
+            .copy_object(&staged, &copied)
+            .await
+            .expect("S3 server-side copy"),
+        Some(piece.len() as u64)
+    );
+    assert_eq!(
+        cold_store
+            .read_whole_object_range(&copied, piece.len() as u64, 0, piece.len())
+            .await
+            .unwrap(),
+        piece
+    );
+    cold_store
+        .delete_chunk(&copied)
+        .await
+        .expect("delete copied pack");
+    assert_eq!(
+        cold_store.object_size(&copied).await.unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(cold_store.object_size(&assembled).await.unwrap(), size);
+    assert_eq!(
+        cold_store.object_size(&staged).await.unwrap(),
+        piece.len() as u64
+    );
     cold_store
         .remove_all("")
         .await

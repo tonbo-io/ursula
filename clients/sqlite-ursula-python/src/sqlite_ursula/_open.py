@@ -111,6 +111,8 @@ def open(  # noqa: A001 - the package's entry point, as Node's `open`
     recreate: bool = False,
     max_pending_bytes: int | None = None,
     page_fetch_ms: int | None = None,
+    fill: str = "background",
+    fill_bytes_per_second: int | None = None,
     timeout: float = DEFAULT_OPEN_S,
     busy_timeout: float = DEFAULT_BUSY_S,
     **connect_kwargs: Any,
@@ -128,7 +130,7 @@ def open(  # noqa: A001 - the package's entry point, as Node's `open`
       each expiry and at once after a 401 (:class:`TokenProvider`). The token is one per process,
       whichever provider minted it: an open with another provider names the one the next call
       runs.
-    - ``dir``: the cache root, created when missing. By default ``<user cache>/sqlite-ursula/0.8``.
+    - ``dir``: the cache root, created when missing. By default ``<user cache>/sqlite-ursula/0.12``.
     - ``read_only``: claims nothing, so it never fences the owner, and writes fail with
       ``SQLITE_READONLY``. In a process that owns the stream it is a read-only connection on the
       owner's binding. Otherwise the extension builds or catches up a reader cache of its own.
@@ -137,6 +139,8 @@ def open(  # noqa: A001 - the package's entry point, as Node's `open`
     - ``max_pending_bytes``: how many bytes of compressed commits may wait for the stream before
       writes fail with ``backlog_full``. By default 64 MiB.
     - ``page_fetch_ms``: an absent page fetch deadline in milliseconds, 30000 by default.
+    - ``fill``: ``"background"`` (default) fills missing segments, ``"lazy"`` fetches only on reads.
+    - ``fill_bytes_per_second``: background download limit, 32 MiB/s by default.
     - ``timeout``: how many seconds the open may take, 30 by default.
     - ``busy_timeout``: ``sqlite3.connect``'s ``timeout``, 5 seconds by default, since the
       connections of a binding share its files.
@@ -162,6 +166,8 @@ def open(  # noqa: A001 - the package's entry point, as Node's `open`
         recreate,
         max_pending_bytes,
         page_fetch_ms,
+        fill,
+        fill_bytes_per_second,
         timeout,
         busy_timeout,
         connect_kwargs,
@@ -208,6 +214,8 @@ async def aopen(
     recreate: bool = False,
     max_pending_bytes: int | None = None,
     page_fetch_ms: int | None = None,
+    fill: str = "background",
+    fill_bytes_per_second: int | None = None,
     timeout: float = DEFAULT_OPEN_S,
     busy_timeout: float = DEFAULT_BUSY_S,
     **connect_kwargs: Any,
@@ -229,6 +237,8 @@ async def aopen(
         recreate,
         max_pending_bytes,
         page_fetch_ms,
+        fill,
+        fill_bytes_per_second,
         timeout,
         busy_timeout,
         connect_kwargs,
@@ -291,6 +301,8 @@ def _plan(
     recreate: object,
     max_pending_bytes: object,
     page_fetch_ms: object,
+    fill: object,
+    fill_bytes_per_second: object,
     timeout: object,
     busy_timeout: object,
     connect_kwargs: dict[str, Any],
@@ -309,6 +321,17 @@ def _plan(
                 f"max_pending_bytes must be a whole number of bytes, not {max_pending_bytes!r}"
             )
         settings["max_pending_bytes"] = max_pending_bytes
+    if fill not in ("background", "lazy"):
+        raise invalid("fill must be background or lazy")
+    settings["fill"] = fill
+    if fill_bytes_per_second is not None:
+        if (
+            isinstance(fill_bytes_per_second, bool)
+            or not isinstance(fill_bytes_per_second, int)
+            or fill_bytes_per_second <= 0
+        ):
+            raise invalid("fill_bytes_per_second must be a positive whole number of bytes")
+        settings["fill_bytes_per_second"] = fill_bytes_per_second
     if page_fetch_ms is not None:
         if (
             isinstance(page_fetch_ms, bool)

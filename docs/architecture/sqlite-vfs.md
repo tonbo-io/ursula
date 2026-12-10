@@ -556,6 +556,8 @@ HEAD supplies request, batch, packed-snapshot, pending-pack count and pending-pa
 
 Tests in `snapshotter/packed/tests.rs` pin V3 across reuse, shrink/regrowth, invalid references and a crash before reference movement, P2/P5 pack membership and batch retries, physical-size compaction, typed refusals and request bounds. The USS4/UPM1 codec vectors pin the wire formats. The runner size benchmark owns the M1–M7 performance evidence; these tests make no size-promise claim.
 
+Background fills bootstrap one verified index, then fetch at most two segments concurrently through the same fill path as demand reads. Only pack ranges reserve the per-binding byte budget, before dispatch and without idle credit. A bounded cursor scan advances through absent segments; deadline calculation never takes the fill lock. Demand reads take over a matching background segment and park other background work without turning that wait into a fetch failure. Autonomous failures use the shared exponential retry policy; the VFS counts demand failures once. Retirement fences installation under the fill lock, cancels pending HTTP and timer work, and retains the root until all fill disk jobs return, so reopening the same generation with a new handle cannot race an old fill's writes.
+
 ### Transport
 
 - The driver routes every machine request through `transport::send`, which expands split snapshot reads for both HTTP and model transports. The shared `send_all` helper sends independent `(Request, Attempt)` pairs on at most four scoped threads and returns their exchanges in input order. These threads call the transport directly, without using or waiting on the driver's lane queues; the model holds its server mutex only for an exchange. Each sub-range has its own size-based time limits and a hard body buffer bound equal to its range length; HTTP and model transports share the bounded body reader. The open keeps only one machine chunk outstanding, at most 32 MiB of requested snapshot bytes.
@@ -615,7 +617,7 @@ The extension owns its files. `open(url, { dir })` and `ursula_open(url, dir, ..
 directory and return the db path.
 
 ```text
-<dir>/                                    default <user cache>/sqlite-ursula/0.8
+<dir>/                                    default <user cache>/sqlite-ursula/0.12
   <label>-<hash32>/                       BLAKE3 of the canonical stream path, first 32 hex digits
     lock                                  flock, held with the binding
     gen-<id32>/                           the current generation
@@ -1032,12 +1034,7 @@ carries none, so it reports the current token and, after a history event,
   A rebuild that discards pending records after a re-key at open salvages too.
 - **Otherwise, while bound**, a `412` confirmed by HEAD resets `rewound` (`reopen`). The retiring
   binding fsyncs an exact ACK, so the reopen's test fails the same way and salvages.
-- **Salvage.** One rename of the whole generation directory, so it needs no free space. The db
-  gets SQLite's magic back (a replaced one stays as found) and holds every commit of its valid log.
-  `manifest.json` names the path, the cluster id, both tokens, the acknowledged position and
-  offset, and the unacknowledged count. The extension never reads or deletes a salvage, and
-  `status().salvage` lists it. Unacknowledged tails a takeover or a `stale` reset discards within
-  one history are not salvaged, since no gated output showed them.
+- **Salvage.** One rename of the whole generation directory, so it needs no free space. The db holds every commit of its valid log. Before publishing its replacement, the build tries to fetch any absent pages under the token currently serving the old base snapshot. The exact index digest proves the old base across a token change; a newer snapshot is usable only with qualifying offsets and explicit inherited-history evidence. A fully present db gets SQLite's magic back (a replaced one stays as found); a sparse salvage keeps its generation marker and cannot be opened as plain SQLite. `manifest.json` names the path, the cluster id, both tokens, the acknowledged position and offset, the unacknowledged count, `plain` and `absent_pages` (u32::MAX when the page map is unreadable). Completion restores the magic only when `plain` is true and no page is absent, including after a crash. The extension never reads or deletes a salvage, and `status().salvage` lists it. Unacknowledged tails a takeover or a `stale` reset discards within one history are not salvaged, since no gated output showed them.
 - **No history change discards a local commit without a salvage.**
 
 Tests:
@@ -1195,7 +1192,7 @@ must not be a link.
 
 An owner open that locks a stream's root records the root's cache directory there before it claims
 anything, as `dir-<key>`: one JSON line with the directory's real path, such as
-`{"v":1,"dir":"/home/app/.cache/sqlite-ursula/0.8"}`, where `<key>` is the first 32 hex digits of
+`{"v":1,"dir":"/home/app/.cache/sqlite-ursula/0.12"}`, where `<key>` is the first 32 hex digits of
 the BLAKE3 of that path. Every owner open that locks a root records, a fresh lock as much as one
 beside a reset binding or after an abandoned build, so every root an owner open locks while the
 host directory exists lives in a recorded directory, wherever the application put it. A record is
@@ -1301,8 +1298,8 @@ every root and every process's descriptors. One pass reads:
 ```json
 {"v":1,"dir":"/var/lib/sqlite-ursula/host","complete":true,"clean":false,"incomplete":null,
  "unacknowledged_bytes":14336,
- "dirs":[{"dir":"/home/app/.cache/sqlite-ursula/0.8","from":"record","present":true,"error":null}],
- "roots":[{"id":"notes-1f3a…","root":"/home/app/.cache/sqlite-ursula/0.8/notes-1f3a…",
+ "dirs":[{"dir":"/home/app/.cache/sqlite-ursula/0.12","from":"record","present":true,"error":null}],
+ "roots":[{"id":"notes-1f3a…","root":"/home/app/.cache/sqlite-ursula/0.12/notes-1f3a…",
            "stream":"/acme/notes","cluster":"c1","state":"pending","held":true,
            "unacknowledged_bytes":14336,"commits":3,"salvaged":0,"error":null}],
  "unread_locks":[],"unrecognized":[],"error":null}
@@ -1454,7 +1451,7 @@ is one more reason a host runs `prune` as root.
 
 ```json
 {"v":1,"dir":"/var/lib/sqlite-ursula/host","pruned":true,"incomplete":null,
- "removed":[{"name":"dir-5e0c…","dir":"/home/app/.cache/sqlite-ursula/0.8"}],
+ "removed":[{"name":"dir-5e0c…","dir":"/home/app/.cache/sqlite-ursula/0.12"}],
  "tmp_removed":[],"error":null}
 ```
 
@@ -1579,10 +1576,10 @@ commits it came to send if that owner wrote.
 
 ```json
 {"v":1,"origin":"https://db.example.com","uid":1000,"dir":"/var/lib/sqlite-ursula/host","roots":[
- {"id":"notes-1f3a…","root":"/home/app/.cache/sqlite-ursula/0.8/notes-1f3a…","stream":"/acme/notes",
+ {"id":"notes-1f3a…","root":"/home/app/.cache/sqlite-ursula/0.12/notes-1f3a…","stream":"/acme/notes",
   "cluster":"c1","uid":1000,"outcome":"drained","kind":null,"later":null,"before_bytes":14336,
   "unacknowledged_bytes":0,"commits":0,"salvaged":0,"error":null},
- {"id":"todo-9c0e…","root":"/home/app/.cache/sqlite-ursula/0.8/todo-9c0e…","stream":"/acme/todo",
+ {"id":"todo-9c0e…","root":"/home/app/.cache/sqlite-ursula/0.12/todo-9c0e…","stream":"/acme/todo",
   "cluster":"c1","uid":1000,"outcome":"pending","kind":"fenced","later":"no","before_bytes":2048,
   "unacknowledged_bytes":2048,"commits":1,"salvaged":0,"error":"fenced: ..."}],
  "error":null}
@@ -1729,7 +1726,7 @@ export function open(url: string | URL, options?: OpenOptions): Promise<UrsulaDa
 export function importSqlite(url: string | URL, file: string, options?: ImportOptions): Imported;
 
 export interface OpenOptions extends Omit<DatabaseSyncOptions, "open" | "readOnly"> {
-  dir?: string;             // cache root, default <user cache>/sqlite-ursula/0.8
+  dir?: string;             // cache root, default <user cache>/sqlite-ursula/0.12
   token?: string | TokenProvider; // one per process: the last open's applies (Tokens)
   signal?: AbortSignal;     // bounds the open, 30 s without one
   maxPendingBytes?: number; // default 64 MiB of compressed frames

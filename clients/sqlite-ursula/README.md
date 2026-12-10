@@ -28,7 +28,7 @@ A commit is local. The extension appends it to a log it owns and replicates the 
 
 `open(url, { dir, token, signal, maxPendingBytes, recreate, readOnly, ...sqlite })` returns a promise of an `UrsulaDatabase`, a `node:sqlite` `DatabaseSync` subclass, so drizzle, kysely and Pi's driver take it. The rest of the options go to `DatabaseSync`.
 
-- The first open of a stream in the process binds its cache in `dir` (by default `<user cache>/sqlite-ursula/0.8`), catches it up and claims the stream: the last open that reaches the stream owns it. Later opens in the process return another connection on the same binding, with no network. Concurrent opens share one. Worker threads call `open` too.
+- The first open of a stream in the process binds its cache in `dir` (by default `<user cache>/sqlite-ursula/0.12`), catches it up and claims the stream: the last open that reaches the stream owns it. Later opens in the process return another connection on the same binding, with no network. Concurrent opens share one. Worker threads call `open` too.
 - `token` is the bearer token requests carry, or a provider that hands out tokens: see [Tokens](#tokens).
 - The open gives up when `signal` fires, after 30 s without one.
 - Several connections share one binding and its files, so node:sqlite's busy `timeout` defaults to 5000 ms. Pass `timeout` to change it.

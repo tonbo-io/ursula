@@ -6,7 +6,7 @@
 //! acknowledged: `ursula_synced` is the output gate.
 //!
 //! * `SELECT ursula_open(url, dir, options_json, timeout_ms)` binds the stream at `url`: it takes
-//!   the stream's root in `dir` (`<dir>/<label>-<hash32>/`, the user cache's `sqlite-ursula/0.8` by
+//!   the stream's root in `dir` (`<dir>/<label>-<hash32>/`, the user cache's `sqlite-ursula/0.12` by
 //!   default), materializes or builds its generation, takes the stream over and reconciles, and
 //!   returns `{done, path, name, state}`; connections then open `path` with plain SQLite. With
 //!   `timeout_ms` 0 it returns `{done: false, request}` at once, and `ursula_events` reports the
