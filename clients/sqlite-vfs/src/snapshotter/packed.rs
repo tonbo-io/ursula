@@ -294,11 +294,18 @@ fn read_index(
 
 /// USS4 stores live ranges, not physical sizes; Content-Range supplies each kept pack's exact
 /// size, including dead suffixes. Inferring its size from live segments undercounts compaction.
-fn pack_sizes(remote: &Remote<'_>, base: &Index) -> Result<Vec<u64>, SnapshotFailure> {
+fn pack_sizes(
+    remote: &Remote<'_>,
+    base: &Index,
+    known: &mut BTreeMap<PackId, u64>,
+) -> Result<Vec<u64>, SnapshotFailure> {
     base.packs
         .packs()
         .iter()
         .map(|pack| {
+            if let Some(size) = known.get(pack) {
+                return Ok(*size);
+            }
             let mut request = Request::new(Method::Get, Target::Pack {
                 offset: base.fields.offset,
                 pack: Box::new(pack.clone()),
@@ -317,6 +324,7 @@ fn pack_sizes(remote: &Remote<'_>, base: &Index) -> Result<Vec<u64>, SnapshotFai
                     && span.last() == 0
                     && answer.body.len() == 1 =>
                 {
+                    known.insert(pack.clone(), span.total());
                     Ok(span.total())
                 }
                 _ => Err(refusal("pack size", &answer, 0)),
@@ -510,6 +518,32 @@ pub(crate) fn publish(
     pages: u32,
     map: Option<&PageMap>,
     configured: u64,
+    read: impl FnMut(u32, u32) -> Result<Vec<u8>, SnapshotFailure>,
+    confirmed: impl FnMut(SnapshotRef) -> Result<(), SnapshotFailure>,
+) -> Result<Published, SnapshotFailure> {
+    publish_cached(
+        remote,
+        fields,
+        pages,
+        map,
+        configured,
+        &mut BTreeMap::new(),
+        read,
+        confirmed,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the fixed read boundary, independent pack cache and confirmation callback have distinct ownership"
+)]
+pub(crate) fn publish_cached(
+    remote: &Remote<'_>,
+    fields: SnapshotFields,
+    pages: u32,
+    map: Option<&PageMap>,
+    configured: u64,
+    known: &mut BTreeMap<PackId, u64>,
     mut read: impl FnMut(u32, u32) -> Result<Vec<u8>, SnapshotFailure>,
     mut confirmed: impl FnMut(SnapshotRef) -> Result<(), SnapshotFailure>,
 ) -> Result<Published, SnapshotFailure> {
@@ -519,6 +553,7 @@ pub(crate) fn publish(
         pages,
         map,
         configured,
+        known,
         &mut read,
         &mut confirmed,
     );
@@ -532,12 +567,17 @@ pub(crate) fn publish(
     result
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "same publication context as publish_cached, with callbacks borrowed for one attempt"
+)]
 fn publish_inner(
     remote: &Remote<'_>,
     fields: SnapshotFields,
     pages: u32,
     map: Option<&PageMap>,
     configured: u64,
+    known: &mut BTreeMap<PackId, u64>,
     read: &mut impl FnMut(u32, u32) -> Result<Vec<u8>, SnapshotFailure>,
     confirmed: &mut impl FnMut(SnapshotRef) -> Result<(), SnapshotFailure>,
 ) -> Result<Published, SnapshotFailure> {
@@ -587,9 +627,10 @@ fn publish_inner(
         }
         _ => None,
     };
+    known.retain(|id, _size| base.as_ref().is_some_and(|b| b.packs.packs().contains(id)));
     let sizes = base
         .as_ref()
-        .map(|base| pack_sizes(remote, base))
+        .map(|base| pack_sizes(remote, base, known))
         .transpose()?
         .unwrap_or_default();
     let mut dirty = dirty_segments(map.filter(|_| base.is_some()), base.as_ref(), pages);
@@ -713,6 +754,7 @@ fn publish_inner(
                 segment.pack = packs.len() as u32;
             }
         }
+        known.insert(id.clone(), pack.len() as u64);
         packs.push(id);
         pack_sizes.push(pack.len() as u64);
         pack.clear();
@@ -889,6 +931,7 @@ fn publish_inner(
             let _retention = remote.send("retention move", &request);
         }
     }
+    known.retain(|id, _size| index.packs.packs().contains(id));
     Ok(Published {
         outcome,
         snapshot,

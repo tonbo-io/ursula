@@ -512,11 +512,15 @@ impl ImportError {
                 SnapshotFailure::NoServerIdentity => ErrorKind::NoServerIdentity,
                 SnapshotFailure::ProtocolMismatch { .. } => ErrorKind::ProtocolMismatch,
                 SnapshotFailure::Status { status, .. } => status_kind(*status),
-                SnapshotFailure::Io { .. } | SnapshotFailure::Body(_) => ErrorKind::LocalSetup,
+                SnapshotFailure::Io { .. }
+                | SnapshotFailure::Body(_)
+                | SnapshotFailure::PageMap(_) => ErrorKind::LocalSetup,
+                SnapshotFailure::Packed(_) => ErrorKind::StreamFormat,
                 SnapshotFailure::Host(_) | SnapshotFailure::Driver(_) => ErrorKind::Internal,
                 SnapshotFailure::Malformed { .. }
                 | SnapshotFailure::Outage { .. }
                 | SnapshotFailure::StagedPartsFull { .. }
+                | SnapshotFailure::Replan { .. }
                 | SnapshotFailure::Reset => ErrorKind::Unavailable,
             },
         }

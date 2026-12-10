@@ -238,8 +238,11 @@ fn fill(
 
 fn source(pages: u32, salt: u8) -> (ModelServer, Vec<u8>, Offset) {
     let mut server = ModelServer::new(ClusterId::new("cluster").unwrap(), 1);
-    server.limits.max_request_bytes = 4096;
-    server.limits.max_snapshot_bytes = Some(ursula_headers::MAX_SNAPSHOT_BYTES);
+    server.set_limits(crate::model::Limits {
+        max_request_bytes: 4096,
+        max_snapshot_bytes: Some(ursula_headers::MAX_SNAPSHOT_BYTES),
+        ..server.limits()
+    });
     let create = Request {
         content_type: Some(CONTENT_TYPE.into()),
         ..Request::new(Method::Put, Target::Stream)
