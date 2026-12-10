@@ -931,7 +931,7 @@ fn copying_the_db_before_the_map_fails_the_page_oracle() {
         fill(&mut server, &cache, 1, false).unwrap();
         let found = fs::read(cache.generation.db()).unwrap();
         assert_eq!(
-            &found[64 * PAGE..128 * PAGE] == &source[64 * PAGE..128 * PAGE],
+            found[64 * PAGE..128 * PAGE] == source[64 * PAGE..128 * PAGE],
             !reversed
         );
     }
