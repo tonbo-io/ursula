@@ -7,6 +7,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -2159,6 +2160,73 @@ fn a_build_that_keeps_meeting_410s_gives_up_after_its_restarts() {
         .filter(|s| s.core == c && s.request.method == Method::Head)
         .count();
     assert_eq!(heads, 10, "the open's HEAD and one per build");
+}
+
+// A later snapshot replacing, between a fresh build's index read and its pack read, the one the
+// build installs: the pack read answers `404`, and the build restarts from the HEAD's latest. A
+// snapshot replaced under every build ends it after 8 restarts with `Contradiction`: the stream
+// never held still long enough to read one snapshot's index and packs.
+#[test]
+fn a_build_whose_snapshot_is_replaced_before_its_pack_read_gives_up_after_its_restarts() {
+    let dir_b = TempDir::new("driver-pack-404-b");
+    let dir_c = TempDir::new("driver-pack-404-c");
+    let mut w = World::new();
+    let b = w.core();
+    let bound_b = w.open(b, spec(dir_b.path(), 2));
+    w.commit(b, &bound_b, 1).unwrap();
+    w.run_for(1_000);
+    snapshot_and_retain(&mut w.server);
+    foreign_commit(&mut w.server, 9);
+    let c = w.core();
+    let started = w.now;
+    let open = OpenId(w.id());
+    let ios = w.c(c).open(open, spec(dir_c.path(), 3), started);
+    w.queue_ios(c, ios);
+    let last = CommitId {
+        lineage: crate::ids::Lineage([0x5a; 16]),
+        position: Position(9),
+    };
+    let mut installs = 0;
+    let mut result = None;
+    for salt in 10..200u8 {
+        // The index download, before page 1's pack read.
+        w.hold = Some(
+            |job| matches!(job, DiskJob::Download { bytes, .. } if bytes.starts_with(b"USS4")),
+        );
+        w.run_for(100);
+        if let Some(r) = w.c(c).take_opened(open) {
+            result = Some(r);
+            break;
+        }
+        if !w.held.is_empty() {
+            // A later snapshot replaces the one being installed; retention stays.
+            installs += 1;
+            foreign_commit(&mut w.server, salt);
+            let bytes = w.server.frames(PATH).unwrap().to_vec();
+            publish_image(&mut w.server, last, &image_of(&bytes));
+            w.release_held();
+        }
+    }
+    let e = kind(result.expect("the open resolved"));
+    assert!(
+        matches!(*e, OpenError::StreamState(StreamState::Contradiction)),
+        "{e}"
+    );
+    assert_eq!(installs, 9, "one install, then 8 restarts");
+    let pack_reads: BTreeSet<_> = w
+        .sent
+        .iter()
+        .filter(|s| s.core == c)
+        .filter_map(|s| match &s.request.target {
+            Target::Pack { offset, .. } => Some(*offset),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        pack_reads.len(),
+        9,
+        "each build reads its own snapshot's pack"
+    );
 }
 
 #[test]
