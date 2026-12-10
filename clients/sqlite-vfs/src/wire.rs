@@ -549,6 +549,13 @@ impl RawAnswer {
 
     /// Receives a model answer through the same body bound as HTTP, without first cloning a
     /// whole snapshot into a split sub-answer. The raw body belongs to the model server.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the in-process model transport, which only tests drive"
+        )
+    )]
     pub(crate) fn received(&self, request: &Request) -> Exchange {
         let Some(limit) = request.answer_limit() else {
             return Exchange::Answered(Box::new(self.parse(request)));
