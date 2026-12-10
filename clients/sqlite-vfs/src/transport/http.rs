@@ -112,15 +112,14 @@ impl Transport for HttpTransport {
         // a 200 or overflow is Lost, and only the subsequent unsplit retry can read a whole body.
         let status = response.status().as_u16();
         if let Some(limit) = request.answer_limit {
-            let answer = parse_answer(
-                request,
-                status,
-                response
+            let answer = {
+                let headers: Vec<(&str, &[u8])> = response
                     .headers()
                     .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_bytes())),
-                Vec::new(),
-            );
+                    .map(|(name, value)| (name.as_str(), value.as_bytes()))
+                    .collect();
+                parse_answer(request, status, headers.iter().copied(), Vec::new())
+            };
             return crate::transport::read_split_answer(
                 request,
                 answer,
