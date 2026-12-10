@@ -231,6 +231,7 @@ pub enum ResponseKind {
     RemoveInlineSnapshotParts,
     ExpireInlineSnapshotParts,
     ExpirePendingPacks,
+    ReleasePendingPacks,
     /// A state-machine answer that no group write answers.
     BucketCreated,
     BucketAlreadyExists,
@@ -263,6 +264,7 @@ impl ResponseKind {
             StreamCommand::ExpireInlineSnapshotParts { .. } => Self::ExpireInlineSnapshotParts,
             StreamCommand::StagePacks { .. } => Self::StagePacks,
             StreamCommand::ExpirePendingPacks { .. } => Self::ExpirePendingPacks,
+            StreamCommand::ReleasePendingPacks { .. } => Self::ReleasePendingPacks,
             StreamCommand::AdvanceRetention { .. } => Self::AdvanceRetention,
             StreamCommand::TouchStreamAccess { .. } => Self::TouchStreamAccess,
             StreamCommand::FlushCold { .. } => Self::FlushCold,
@@ -301,6 +303,7 @@ impl From<&StreamResponse> for ResponseKind {
             StreamResponse::InlineSnapshotPartsExpired { .. } => Self::ExpireInlineSnapshotParts,
             StreamResponse::PacksStaged { .. } => Self::StagePacks,
             StreamResponse::PendingPacksExpired { .. } => Self::ExpirePendingPacks,
+            StreamResponse::PendingPacksReleased { .. } => Self::ReleasePendingPacks,
             StreamResponse::RetentionAdvanced { .. } => Self::AdvanceRetention,
             StreamResponse::Accessed { .. } => Self::TouchStreamAccess,
             StreamResponse::ColdGcAcked { .. } => Self::AckColdGc,
@@ -340,6 +343,7 @@ pub enum EngineOperation {
     ReadInlineSnapshotParts,
     StageInlineSnapshotPart,
     RemoveInlineSnapshotParts,
+    ReleasePendingPacks,
 }
 
 /// The cold-tier operation that failed ([`GroupInfraError::ColdStore`]).

@@ -271,6 +271,11 @@ pub fn stream_commands() -> Vec<StreamCommand> {
             stream_id: stream(),
             now_ms: 1_700_000_000_017,
         },
+        StreamCommand::ReleasePendingPacks { .. } => StreamCommand::ReleasePendingPacks {
+            stream_id: stream(),
+            pack_ids: vec!["pack-a".to_owned(), "pack-b".to_owned()],
+            now_ms: 1_700_000_000_027,
+        },
         StreamCommand::PublishSnapshotPacked { .. } => StreamCommand::PublishSnapshotPacked {
             stream_id: stream(),
             snapshot_offset: 20,
@@ -515,6 +520,7 @@ pub fn group_write_responses() -> Vec<GroupWriteResponse> {
         GroupWriteResponse::RemoveInlineSnapshotParts(_) => GroupWriteResponse::RemoveInlineSnapshotParts(crate::RemoveInlineSnapshotPartsResponse { placement: placement(), group_commit_index: 61, removed: 2, }),
         GroupWriteResponse::ExpireInlineSnapshotParts(_) => GroupWriteResponse::ExpireInlineSnapshotParts(crate::ExpireInlineSnapshotPartsResponse { placement: placement(), group_commit_index: 62, expired: 3, }),
         GroupWriteResponse::ExpirePendingPacks(_) => GroupWriteResponse::ExpirePendingPacks(crate::ExpirePendingPacksResponse { placement: placement(), group_commit_index: 63, released: 4, }),
+        GroupWriteResponse::ReleasePendingPacks(_) => GroupWriteResponse::ReleasePendingPacks(crate::ReleasePendingPacksResponse { placement: placement(), group_commit_index: 64, released: 5, }),
         GroupWriteResponse::StagePacks(_) => {
             GroupWriteResponse::StagePacks(crate::request::StagePacksResponse {
                 placement: placement(),
@@ -913,6 +919,15 @@ fn vary_command_by(command: StreamCommand, mask: &mut Mask) -> StreamCommand {
         StreamCommand::ExpirePendingPacks { stream_id, now_ms } => {
             StreamCommand::ExpirePendingPacks { stream_id, now_ms }
         }
+        StreamCommand::ReleasePendingPacks {
+            stream_id,
+            pack_ids,
+            now_ms,
+        } => StreamCommand::ReleasePendingPacks {
+            stream_id,
+            pack_ids,
+            now_ms,
+        },
         StreamCommand::PublishSnapshotPacked {
             stream_id,
             snapshot_offset,
@@ -1287,6 +1302,9 @@ pub fn vary_response(response: GroupWriteResponse, mask: u64) -> GroupWriteRespo
         }
         GroupWriteResponse::ExpirePendingPacks(response) => {
             GroupWriteResponse::ExpirePendingPacks(response)
+        }
+        GroupWriteResponse::ReleasePendingPacks(response) => {
+            GroupWriteResponse::ReleasePendingPacks(response)
         }
         GroupWriteResponse::StagePacks(response) => GroupWriteResponse::StagePacks(response),
     }

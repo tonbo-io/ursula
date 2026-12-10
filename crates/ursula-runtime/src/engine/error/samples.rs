@@ -499,6 +499,7 @@ fn infra_errors() -> Vec<GroupInfraError> {
             RemoveInlineSnapshotParts,
             ExpireInlineSnapshotParts,
             ExpirePendingPacks,
+            ReleasePendingPacks,
             BucketCreated,
             BucketAlreadyExists,
             StreamError,
@@ -535,6 +536,7 @@ fn infra_errors() -> Vec<GroupInfraError> {
             ReadInlineSnapshotParts,
             StageInlineSnapshotPart,
             RemoveInlineSnapshotParts,
+            ReleasePendingPacks,
             StagePacks,
         })
         .into_iter()

@@ -209,6 +209,14 @@ pub type GroupRemoveInlineSnapshotPartsFuture<'a> = Pin<
             + 'a,
     >,
 >;
+pub type GroupReleasePendingPacksFuture<'a> = Pin<
+    Box<
+        dyn Future<
+                Output = Result<crate::request::ReleasePendingPacksResponse, GroupEngineError>,
+            > + Send
+            + 'a,
+    >,
+>;
 pub type GroupInlineSnapshotPartUsageFuture<'a> = Pin<
     Box<
         dyn Future<
@@ -326,6 +334,7 @@ pub enum GroupWriteResponse {
     RemoveInlineSnapshotParts(crate::request::RemoveInlineSnapshotPartsResponse),
     ExpireInlineSnapshotParts(crate::request::ExpireInlineSnapshotPartsResponse),
     ExpirePendingPacks(crate::request::ExpirePendingPacksResponse),
+    ReleasePendingPacks(crate::request::ReleasePendingPacksResponse),
     StagePacks(crate::request::StagePacksResponse),
 }
 
@@ -384,6 +393,7 @@ group_write_responses! {
     RemoveInlineSnapshotParts(crate::request::RemoveInlineSnapshotPartsResponse),
     ExpireInlineSnapshotParts(crate::request::ExpireInlineSnapshotPartsResponse),
     ExpirePendingPacks(crate::request::ExpirePendingPacksResponse),
+    ReleasePendingPacks(crate::request::ReleasePendingPacksResponse),
     StagePacks(crate::request::StagePacksResponse),
 }
 
@@ -567,6 +577,16 @@ pub trait GroupEngine: Send + 'static {
         _placement: ShardPlacement,
     ) -> GroupRemoveInlineSnapshotPartsFuture<'a> {
         Box::pin(async { Err(unsupported(EngineOperation::RemoveInlineSnapshotParts)) })
+    }
+
+    /// Releases named pending packs (extensions Section 2.6): the
+    /// replicated `ReleasePendingPacks`.
+    fn release_pending_packs<'a>(
+        &'a mut self,
+        _request: crate::request::ReleasePendingPacksRequest,
+        _placement: ShardPlacement,
+    ) -> GroupReleasePendingPacksFuture<'a> {
+        Box::pin(async { Err(unsupported(EngineOperation::ReleasePendingPacks)) })
     }
 
     /// A pack batch's packs become pending (extensions Section 2.6): the

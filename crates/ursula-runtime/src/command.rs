@@ -181,6 +181,17 @@ impl From<crate::request::RemoveInlineSnapshotPartsRequest> for StreamCommand {
     }
 }
 
+impl From<crate::request::ReleasePendingPacksRequest> for StreamCommand {
+    fn from(request: crate::request::ReleasePendingPacksRequest) -> Self {
+        let command = Self::ReleasePendingPacks {
+            stream_id: request.stream_id,
+            pack_ids: request.pack_ids,
+            now_ms: request.now_ms,
+        };
+        if_incarnation(command, Some(request.incarnation))
+    }
+}
+
 impl From<StagePacksRequest> for StreamCommand {
     fn from(request: StagePacksRequest) -> Self {
         let command = Self::StagePacks {

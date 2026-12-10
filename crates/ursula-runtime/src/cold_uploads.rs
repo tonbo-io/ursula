@@ -180,6 +180,7 @@ pub fn uploaded_objects(command: &StreamCommand) -> Vec<&str> {
         | StreamCommand::RemoveInlineSnapshotParts { .. }
         | StreamCommand::ExpireInlineSnapshotParts { .. }
         | StreamCommand::ExpirePendingPacks { .. }
+        | StreamCommand::ReleasePendingPacks { .. }
         | StreamCommand::OffloadColdRefs { .. } => Vec::new(),
     }
 }

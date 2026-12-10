@@ -714,6 +714,16 @@ impl InMemoryGroupEngine {
                     },
                 ))
             }
+            StreamResponse::PendingPacksReleased { released } => {
+                self.advance_commit_index();
+                Ok(GroupWriteResponse::ReleasePendingPacks(
+                    crate::request::ReleasePendingPacksResponse {
+                        placement,
+                        group_commit_index: self.commit_index,
+                        released,
+                    },
+                ))
+            }
             StreamResponse::PacksStaged { pack_ids } => {
                 let stream_id = require_response_stream_id(stream_id, ResponseKind::StagePacks)?;
                 self.advance_commit_index();
@@ -1690,6 +1700,18 @@ impl GroupEngine for InMemoryGroupEngine {
         })
     }
 
+    fn release_pending_packs<'a>(
+        &'a mut self,
+        request: crate::request::ReleasePendingPacksRequest,
+        placement: ShardPlacement,
+    ) -> super::GroupReleasePendingPacksFuture<'a> {
+        Box::pin(async move {
+            crate::request::ReleasePendingPacksResponse::try_from(
+                self.apply_committed_write(StreamCommand::from(request), placement)?,
+            )
+        })
+    }
+
     fn read_inline_snapshot_parts<'a>(
         &'a mut self,
         request: crate::request::ReadInlineSnapshotPartsRequest,
@@ -2501,6 +2523,7 @@ fn command_stream_id(command: &StreamCommand) -> Option<BucketStreamId> {
         | StreamCommand::ExpireInlineSnapshotParts { stream_id, .. }
         | StreamCommand::StagePacks { stream_id, .. }
         | StreamCommand::ExpirePendingPacks { stream_id, .. }
+        | StreamCommand::ReleasePendingPacks { stream_id, .. }
         | StreamCommand::AdvanceRetention { stream_id, .. }
         | StreamCommand::TouchStreamAccess { stream_id, .. }
         | StreamCommand::FlushCold { stream_id, .. }

@@ -1298,6 +1298,32 @@ impl CoreWorker {
         response
     }
 
+    pub(crate) async fn release_pending_packs(
+        group: &mut Box<dyn GroupEngine>,
+        metrics: Arc<RuntimeMetricsInner>,
+        request: crate::request::ReleasePendingPacksRequest,
+        placement: ShardPlacement,
+    ) -> Result<crate::request::ReleasePendingPacksResponse, RuntimeError> {
+        let started_at = Instant::now();
+        let response = group
+            .release_pending_packs(request, placement)
+            .await
+            .map_err(|err| RuntimeError::group_engine(placement, err));
+        metrics.record_group_engine_exec(
+            placement.core_id,
+            placement.raft_group_id,
+            elapsed_ns(started_at),
+        );
+        if response.is_ok() {
+            metrics.record_applied_mutation(
+                placement.core_id,
+                placement.raft_group_id,
+                elapsed_ns(started_at),
+            );
+        }
+        response
+    }
+
     pub(crate) async fn inline_snapshot_part_usage(
         group: &mut Box<dyn GroupEngine>,
         placement: ShardPlacement,
