@@ -71,7 +71,7 @@ fn part(server: &mut ModelServer, body: &[u8]) -> PartId {
 fn batch(server: &mut ModelServer, key: u64, bodies: &[&[u8]]) -> (Request, Vec<PackId>) {
     let parts = bodies.iter().map(|body| vec![part(server, body)]).collect();
     let request = Request {
-        pack_batch: Some(PackBatchKey::new(format!("{key:032x}")).unwrap()),
+        pack_batch: Some(Box::new(PackBatchKey::new(format!("{key:032x}")).unwrap())),
         body: Arc::from(PackBatchManifest::new(parts).unwrap().render().into_bytes()),
         ..Request::new(Method::Put, Target::PackBatch)
     };
@@ -214,7 +214,9 @@ fn expiry_partial_batch_consumption_and_forgotten_key_floor() {
     assert!(server.streams[PATH].packs.floor_ms.is_some());
     assert_eq!(server.handle(PATH, &request).status, 409); // forgotten repeat, swept parts
     let unknown = Request {
-        pack_batch: Some(PackBatchKey::new(format!("{:032x}", 99999)).unwrap()),
+        pack_batch: Some(Box::new(
+            PackBatchKey::new(format!("{:032x}", 99999)).unwrap(),
+        )),
         body: Arc::from(
             PackBatchManifest::new(vec![vec![old]])
                 .unwrap()
@@ -260,7 +262,7 @@ fn malformed_digest_trailer_base_foreign_pack_and_byte_bounds() {
     server.limits.max_snapshot_bytes = Some(2);
     let a = part(&mut server, b"abc");
     let request = Request {
-        pack_batch: Some(PackBatchKey::new(format!("{:032x}", 2)).unwrap()),
+        pack_batch: Some(Box::new(PackBatchKey::new(format!("{:032x}", 2)).unwrap())),
         body: Arc::from(
             PackBatchManifest::new(vec![vec![a]])
                 .unwrap()
@@ -367,7 +369,7 @@ fn inline_pending_and_published_bytes_apply_the_shared_bound() {
     let (_, ids) = batch(&mut server, 1, &[&payload]);
     let extra = part(&mut server, b"x");
     let request = Request {
-        pack_batch: Some(PackBatchKey::new(format!("{:032x}", 2)).unwrap()),
+        pack_batch: Some(Box::new(PackBatchKey::new(format!("{:032x}", 2)).unwrap())),
         body: Arc::from(
             PackBatchManifest::new(vec![vec![extra]])
                 .unwrap()

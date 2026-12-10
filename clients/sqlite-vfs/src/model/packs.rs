@@ -13,7 +13,7 @@ use ursula_headers::PackedCommit;
 use ursula_headers::PacksStaged;
 use ursula_headers::PendingPacksLimit;
 use ursula_headers::SnapshotRef;
-use ursula_headers::pack_etag;
+use ursula_headers::packs::pack_etag;
 
 use super::ACCEPT_RANGES_BYTES;
 use super::CACHE_CONTROL;
