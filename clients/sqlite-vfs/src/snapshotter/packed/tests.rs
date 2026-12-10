@@ -585,3 +585,106 @@ proptest::proptest! {
         }
     }
 }
+
+/// The stream's retained offset and its latest snapshot's offset, as HEAD names them.
+fn retention(world: &World) -> (u64, Option<u64>) {
+    let request = Request::new(Method::Head, Target::Stream);
+    let answer = world
+        .server
+        .lock()
+        .unwrap()
+        .handle(PATH, &request)
+        .parse(&request);
+    match answer.typed {
+        Ok(crate::wire::Typed::Head {
+            stream: Some(head), ..
+        }) => (
+            head.retained_offset().get(),
+            head.snapshot().map(|s| s.offset.get()),
+        ),
+        other => panic!("HEAD answered {other:?}"),
+    }
+}
+
+/// A publish moves retention to the snapshot before it, one behind, and never before a first
+/// snapshot. The same boundary again is published; another body at that boundary conflicts.
+#[test]
+fn publishes_keep_retention_one_snapshot_behind() {
+    let world = World::new(64 << 10);
+    let source: Vec<u8> = (0..130 * PAGE).map(|i| (i / PAGE) as u8).collect();
+    let first = world.publish(fields(1, 1), &source, None);
+    assert_eq!(first.outcome, super::Outcome::Published {
+        offset: Offset::from_u64(1),
+    });
+    assert_eq!(retention(&world), (0, Some(1)));
+    let again = world.publish(fields(1, 1), &source, None);
+    assert_eq!(again.outcome, first.outcome);
+    assert_eq!(again.snapshot, first.snapshot);
+    assert_eq!(retention(&world), (0, Some(1)));
+    world.publish(fields(2, 2), &source, None);
+    assert_eq!(retention(&world), (1, Some(2)));
+    world.publish(fields(3, 3), &source, None);
+    assert_eq!(retention(&world), (2, Some(3)));
+    let other = publish(
+        &world.remote(&world.transport),
+        world.dir.path(),
+        fields(3, 9),
+        130,
+        None,
+        u64::MAX,
+        |first, count| Ok(source[first as usize * PAGE..(first + count) as usize * PAGE].to_vec()),
+        || Ok(()),
+        |_snapshot| Ok(()),
+    )
+    .unwrap_err();
+    assert!(matches!(other, SnapshotFailure::Conflict { .. }), "{other}");
+    assert_eq!(retention(&world), (2, Some(3)));
+}
+
+/// A publish behind a later snapshot is superseded and moves nothing: whether HEAD names the
+/// later snapshot before the upload, or the commit finds it.
+#[test]
+fn a_publish_behind_a_later_snapshot_is_superseded() {
+    let world = World::new(64 << 10);
+    let source: Vec<u8> = (0..130 * PAGE).map(|i| (i / PAGE) as u8).collect();
+    world.publish(fields(5, 5), &source, None);
+    assert_eq!(retention(&world), (0, Some(5)));
+    let seen = world.publish(fields(2, 2), &source, None);
+    assert_eq!(seen.outcome, super::Outcome::Superseded {
+        offset: Offset::from_u64(5),
+    });
+    assert_eq!(retention(&world), (0, Some(5)));
+    let hidden = HiddenSnapshot {
+        world: &world,
+        committed: Mutex::new(false),
+        discards: Mutex::new(0),
+    };
+    let mut confirmed = Vec::new();
+    let found = publish(
+        &world.remote(&hidden),
+        world.dir.path(),
+        fields(2, 2),
+        130,
+        None,
+        u64::MAX,
+        |first, count| Ok(source[first as usize * PAGE..(first + count) as usize * PAGE].to_vec()),
+        || Ok(()),
+        |snapshot| {
+            confirmed.push(snapshot);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(
+        *hidden.committed.lock().unwrap(),
+        "the attempt never reached its commit"
+    );
+    assert_eq!(found.outcome, super::Outcome::Superseded {
+        offset: Offset::from_u64(5),
+    });
+    assert!(
+        confirmed.is_empty(),
+        "a superseded publish confirms nothing"
+    );
+    assert_eq!(retention(&world), (0, Some(5)));
+}
