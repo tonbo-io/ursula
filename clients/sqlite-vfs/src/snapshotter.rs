@@ -831,6 +831,9 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
         .filter(|(token, _sizes)| *token == remote.incarnation)
         .map(|(_token, sizes)| sizes)
         .unwrap_or_default();
+    // The read view at `k` ends once every page the publish needs is encoded (`encoded`), before
+    // the uploads.
+    let ended = std::cell::Cell::new(false);
     let published = packed::publish_cached(
         &remote,
         dir,
@@ -844,9 +847,14 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
             conn.copy_page_range(first, count, &mut image)?;
             Ok(image)
         },
+        || {
+            conn.exec(c"COMMIT")?;
+            ended.set(true);
+            Ok(())
+        },
         |snapshot| {
-            conn.sync_db()?;
             let _commits = b.lock();
+            conn.sync_db()?;
             if b.reset_kind().is_some() {
                 return Err(SnapshotFailure::Reset);
             }
@@ -874,7 +882,9 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = Some((remote.incarnation, known_sizes));
     let published = published?;
-    conn.exec(c"COMMIT")?;
+    if !ended.get() {
+        conn.exec(c"COMMIT")?;
+    }
     if let Some(index) = &published.index {
         *snapshots_lengths(b) = index.segments.iter().map(|s| s.length).collect();
     }

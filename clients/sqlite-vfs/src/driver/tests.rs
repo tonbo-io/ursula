@@ -1212,6 +1212,7 @@ fn publish_image(server: &mut ModelServer, last: CommitId, image: &[u8]) -> ursu
         None,
         u64::MAX,
         |first, count| Ok(image[first as usize * 4096..(first + count) as usize * 4096].to_vec()),
+        || Ok(()),
         |_snapshot| Ok(()),
     )
     .unwrap();

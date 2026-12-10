@@ -526,6 +526,7 @@ pub(crate) fn publish(
     map: Option<&PageMap>,
     configured: u64,
     read: impl FnMut(u32, u32) -> Result<Vec<u8>, SnapshotFailure>,
+    encoded: impl FnOnce() -> Result<(), SnapshotFailure>,
     confirmed: impl FnMut(SnapshotRef) -> Result<(), SnapshotFailure>,
 ) -> Result<Published, SnapshotFailure> {
     publish_cached(
@@ -537,6 +538,7 @@ pub(crate) fn publish(
         configured,
         &mut BTreeMap::new(),
         read,
+        encoded,
         confirmed,
     )
 }
@@ -550,8 +552,10 @@ pub(crate) fn publish_cached(
     configured: u64,
     known: &mut BTreeMap<PackId, u64>,
     mut read: impl FnMut(u32, u32) -> Result<Vec<u8>, SnapshotFailure>,
+    encoded: impl FnOnce() -> Result<(), SnapshotFailure>,
     mut confirmed: impl FnMut(SnapshotRef) -> Result<(), SnapshotFailure>,
 ) -> Result<Published, SnapshotFailure> {
+    let mut release = Some(encoded);
     let result = publish_inner(
         remote,
         spool,
@@ -561,6 +565,7 @@ pub(crate) fn publish_cached(
         configured,
         known,
         &mut read,
+        &mut || release.take().map_or(Ok(()), |release| release()),
         &mut confirmed,
     );
     if result.is_err() {
@@ -582,6 +587,7 @@ fn publish_inner(
     configured: u64,
     known: &mut BTreeMap<PackId, u64>,
     read: &mut impl FnMut(u32, u32) -> Result<Vec<u8>, SnapshotFailure>,
+    release: &mut impl FnMut() -> Result<(), SnapshotFailure>,
     confirmed: &mut impl FnMut(SnapshotRef) -> Result<(), SnapshotFailure>,
 ) -> Result<Published, SnapshotFailure> {
     let head = remote.head()?;
@@ -713,6 +719,9 @@ fn publish_inner(
             end = end.saturating_add(bytes.len() as u64);
         }
     }
+    // Every page this publish needs is in the spool: the caller's read view at k can end before
+    // the uploads, so a long upload neither holds back checkpoints nor keeps the binding alive.
+    release()?;
     let mut packs = base
         .as_ref()
         .map_or_else(Vec::new, |b| b.packs.packs().to_vec());

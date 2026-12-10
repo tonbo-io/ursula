@@ -104,6 +104,7 @@ impl World {
             |first, count| {
                 Ok(source[first as usize * PAGE..(first + count) as usize * PAGE].to_vec())
             },
+            || Ok(()),
             |_snapshot| Ok(()),
         )
         .unwrap()
@@ -373,6 +374,7 @@ fn a_lost_batch_receipt_repeats_its_key_and_all_bodies_fit_head() {
         None,
         u64::MAX,
         |first, count| Ok(source[first as usize * PAGE..(first + count) as usize * PAGE].to_vec()),
+        || Ok(()),
         |_snapshot| Ok(()),
     )
     .unwrap();
@@ -464,6 +466,7 @@ fn publication_recovers_a_failed_reference_write_without_republishing() {
         None,
         u64::MAX,
         |_, _| Ok(source.clone()),
+        || Ok(()),
         |_| Err(SnapshotFailure::Replan { retry_after: None }),
     );
     assert!(matches!(first, Err(SnapshotFailure::Replan { .. })));
@@ -477,6 +480,7 @@ fn publication_recovers_a_failed_reference_write_without_republishing() {
         None,
         u64::MAX,
         |_, _| panic!("an already published boundary must not be read or uploaded again"),
+        || Ok(()),
         |_| Ok(()),
     )
     .unwrap();

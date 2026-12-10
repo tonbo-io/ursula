@@ -748,6 +748,7 @@ fn steps(
                 .map_err(crate::snapshotter::io("read", &staged.image))?;
             Ok(bytes)
         },
+        || Ok(()),
         |_snapshot| Ok(()),
     )
     .map_err(fail)?;
