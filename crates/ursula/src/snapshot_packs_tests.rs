@@ -168,9 +168,15 @@ async fn packed_flow(
         head.max_pending_packs(),
         Some(ursula_headers::MAX_PENDING_PACKS)
     );
+    // Pending bytes are bounded like the snapshot: inline on a node without a cold store, as the
+    // pack state machine and its `413` have them.
     assert_eq!(
         head.max_pending_pack_bytes(),
-        Some(ursula_stream::MAX_PENDING_PACK_BYTES)
+        Some(if recovery.is_some() {
+            ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES
+        } else {
+            ursula_stream::MAX_PENDING_PACK_BYTES
+        })
     );
     let token = head.incarnation();
 
