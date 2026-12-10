@@ -10,6 +10,8 @@
 //   and an owner's and a reader's open in that window, after the claim, refuse `stream_state` and
 //   build nothing. Once the import is done, a fresh open works.
 // - A second import into that stream fails with `stream_state` and changes nothing.
+// - On every server, with or without a cold store: after an import, an owner's updates publish two
+//   packed snapshots in turn, and a fresh open from the second alone reads every update.
 // - A file with 8192-byte pages, or with a `-wal` beside it, is refused before anything is sent:
 //   the stream is never created.
 import { existsSync, readdirSync } from "node:fs";
@@ -82,6 +84,17 @@ async function takesParts(): Promise<boolean> {
 	return r.headers.get("ursula-max-snapshot-bytes") !== null;
 }
 
+/** Waits until `c` has published a snapshot other than the one at `after` and none is due. */
+async function snapshotAfter(c: Child, after: number): Promise<number> {
+	const deadline = Date.now() + 60_000;
+	for (;;) {
+		const { snapshot } = (await c.send({ status: true })).status as { snapshot: { offset: number | null; log_bytes: number; due_bytes: number; error: string | null } };
+		if (snapshot.offset !== null && snapshot.offset !== after && snapshot.log_bytes <= snapshot.due_bytes) return snapshot.offset;
+		expect(Date.now(), JSON.stringify(snapshot)).toBeLessThan(deadline);
+		await new Promise((r) => setTimeout(r, 50));
+	}
+}
+
 /** Whether the cache root `dir` holds a published generation of any stream. */
 function built(dir: string): boolean {
 	return readdirSync(dir, { withFileTypes: true })
@@ -147,6 +160,34 @@ describe("ursula_import", () => {
 			expect(kindOf(again)).toBe("stream_state");
 			expect(await head(s.path)).toEqual(settled);
 		});
+	});
+
+	// Incremental packed snapshots (clients/sqlite-vfs/src/snapshotter/packed.rs) after an import,
+	// on every server, with or without a cold store. The owner's updates rewrite existing pages
+	// through SQLite and publish two snapshots in turn. A fresh open from the second, with no log
+	// after it, reads every update: a publisher that reused an earlier snapshot's segments for pages
+	// written since reads back the old rows.
+	it("publishes the updates of an imported database in two snapshots that a fresh open reads", async () => {
+		const s = stream("import-packed");
+		const file = plainDb(freshDir(), "plain.db", 3);
+		const reply = await runImport(s.url, file);
+		expect(reply.ok, JSON.stringify(reply)).toBe(true);
+		const owner = new Child(s.url, freshDir(), { URSULA_VFS_SNAPSHOT_DUE_BYTES: "100000" });
+		await owner.opened();
+		let published = (reply.imported as Imported).offset;
+		for (let round = 1; round <= 2; round++) {
+			await owner.exec(`UPDATE t SET b = randomblob(65536) WHERE i <= ${round + 1}`);
+			expect((await owner.send({ synced: 60_000 })).synced).toMatchObject({ synced: true });
+			published = await snapshotAfter(owner, published);
+		}
+		const expected = await owner.rows(ROWS_SQL);
+		await owner.stop();
+		expect(Number((await head(s.path)).snapshot), "the second snapshot is the latest").toBe(published);
+		const fresh = new Child(s.url, freshDir());
+		await fresh.opened();
+		expect(await fresh.rows(ROWS_SQL)).toEqual(expected);
+		expect(await fresh.rows("PRAGMA integrity_check")).toEqual([{ integrity_check: "ok" }]);
+		await fresh.stop();
 	});
 
 	it.runIf(onModel())("refuses an owner's and a reader's open between the claim and the publish", async () => {
