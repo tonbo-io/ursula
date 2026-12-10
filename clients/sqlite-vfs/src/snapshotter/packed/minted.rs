@@ -46,6 +46,7 @@ const RELEASE_BATCH: usize = 512;
 
 /// The minted ids of one stream incarnation, in a spool directory.
 pub(crate) struct Minted<'a> {
+    dir: &'a Path,
     path: PathBuf,
     stream: &'a str,
     incarnation: Incarnation,
@@ -54,12 +55,18 @@ pub(crate) struct Minted<'a> {
 impl<'a> Minted<'a> {
     /// The ids `stream` minted under `incarnation`, in `dir`. `stream` names the stream (its
     /// URL); a publish in a directory of its own, as an import's, may name it `""`.
-    pub(crate) fn new(dir: &Path, stream: &'a str, incarnation: Incarnation) -> Self {
+    pub(crate) fn new(dir: &'a Path, stream: &'a str, incarnation: Incarnation) -> Self {
         Self {
+            dir,
             path: dir.join(MINTED),
             stream,
             incarnation,
         }
+    }
+
+    /// The spool directory the file is in.
+    pub(crate) fn dir(&self) -> &'a Path {
+        self.dir
     }
 
     /// Adds `id`, durably.

@@ -537,7 +537,6 @@ pub(crate) fn publish(
 ) -> Result<Published, SnapshotFailure> {
     publish_cached(
         remote,
-        spool,
         &Minted::new(spool, "", remote.incarnation),
         fields,
         pages,
@@ -550,12 +549,11 @@ pub(crate) fn publish(
     )
 }
 
-/// [`publish`], with the pack sizes `known` from earlier attempts and the ids attempts minted
-/// in `minted`. It releases the ids earlier attempts left first, and after the attempt every
-/// id no published snapshot names.
+/// [`publish`] in the spool directory of `minted`, with the pack sizes `known` from earlier
+/// attempts. It releases the ids earlier attempts left in `minted` first, and after the attempt
+/// every id no published snapshot names.
 pub(crate) fn publish_cached(
     remote: &Remote<'_>,
-    spool: &Path,
     minted: &Minted<'_>,
     fields: SnapshotFields,
     pages: u32,
@@ -571,7 +569,6 @@ pub(crate) fn publish_cached(
     let mut release = Some(encoded);
     let result = publish_inner(
         remote,
-        spool,
         minted,
         fields,
         pages,
@@ -613,7 +610,6 @@ fn discard_staged(remote: &Remote<'_>) {
 
 fn publish_inner(
     remote: &Remote<'_>,
-    spool_dir: &Path,
     minted_ids: &Minted<'_>,
     fields: SnapshotFields,
     pages: u32,
@@ -624,6 +620,7 @@ fn publish_inner(
     release: &mut impl FnMut() -> Result<(), SnapshotFailure>,
     confirmed: &mut impl FnMut(SnapshotRef) -> Result<(), SnapshotFailure>,
 ) -> Result<Published, SnapshotFailure> {
+    let spool_dir = minted_ids.dir();
     let head = remote.head()?;
     let limits = Limits::new(&head, configured)?;
     if let Some(latest) = head

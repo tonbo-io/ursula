@@ -810,7 +810,6 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
     let ended = std::cell::Cell::new(false);
     let published = packed::publish_cached(
         &remote,
-        dir,
         &packed::Minted::new(dir, &b.url, remote.incarnation),
         fields,
         pages,

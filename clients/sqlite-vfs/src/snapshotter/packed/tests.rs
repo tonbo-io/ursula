@@ -764,7 +764,9 @@ fn publish_through(
 fn leftover(world: &World) -> (usize, Vec<u8>) {
     let refused = Faulty::new(&world.transport, true, true);
     let source = vec![5; 128 * PAGE];
-    publish_through(world, &refused, &source).unwrap_err();
+    let Err(_refused) = publish_through(world, &refused, &source) else {
+        panic!("the commit is refused");
+    };
     let pending = world.server.lock().unwrap().pending_packs(PATH);
     assert!(pending > 0);
     let file = std::fs::read(world.dir.path().join(super::minted::MINTED)).unwrap();
@@ -779,7 +781,9 @@ fn a_failed_attempt_releases_its_pending_packs() {
     let world = World::new(64 << 10);
     let refused = Faulty::new(&world.transport, true, false);
     let source = vec![7; 128 * PAGE];
-    publish_through(&world, &refused, &source).unwrap_err();
+    let Err(_refused) = publish_through(&world, &refused, &source) else {
+        panic!("the commit is refused");
+    };
     assert_eq!(releases(&refused.requests), 1);
     assert_eq!(world.server.lock().unwrap().pending_packs(PATH), 0);
     assert!(!world.dir.path().join(super::minted::MINTED).exists());
