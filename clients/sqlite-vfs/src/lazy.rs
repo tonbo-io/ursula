@@ -89,6 +89,8 @@ pub(crate) struct Cache {
 #[derive(Debug, Clone)]
 pub(crate) struct CachedIndex {
     pub(crate) snapshot: SnapshotRef,
+    /// The token it was read under: the binding's, or one whose history inherits it.
+    pub(crate) token: Incarnation,
     pub(crate) index: std::sync::Arc<Index>,
     pub(crate) limit: u64,
 }

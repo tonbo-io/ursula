@@ -277,6 +277,48 @@ fn fill_traced(
     )
 }
 
+/// [`fill_traced`] with `event` on the server once the fill's first request was answered: a
+/// history event while the fill is in flight. Its result, and the HEADs it sent after the event.
+fn fill_across(
+    server: &mut ModelServer,
+    handle: &Arc<BindingHandle>,
+    segment: u32,
+    event: crate::model::HistoryEvent,
+) -> (Result<(), FetchError>, usize) {
+    let mut fill = Fill::new(
+        Arc::clone(handle),
+        Arc::from("http://model/v1/stream/db"),
+        segment,
+        0,
+    )
+    .unwrap();
+    let mut event = Some(event);
+    let mut heads = 0;
+    let mut now = 0;
+    let mut step = fill.next();
+    for _ in 0..10000 {
+        step = match step {
+            Step::Send(request, _) => {
+                if event.is_none() && request.method == Method::Head {
+                    heads += 1;
+                }
+                let answer = server.handle(PATH, &request).received(&request);
+                if let Some(event) = event.take() {
+                    server.history_event(event).unwrap();
+                }
+                fill.answered(answer, now)
+            }
+            Step::Disk(job) => fill.disk_done(job.run(), now),
+            Step::Done(result) => return (result, heads),
+            Step::Wait { at_ms, jitter_ms } => {
+                now = at_ms.saturating_add(jitter_ms).max(now + 1);
+                fill.next()
+            }
+        }
+    }
+    panic!("the fill did not finish")
+}
+
 fn source(pages: u32, salt: u8) -> (ModelServer, Vec<u8>, Offset) {
     let mut server = ModelServer::new(ClusterId::new("cluster").unwrap(), 1);
     server.set_limits(crate::model::Limits {
@@ -2047,6 +2089,84 @@ fn a_fill_disk_result_from_before_a_rekey_never_resets_the_rekeyed_binding() {
     );
     let found = fs::read(bound.handle.generation.db()).unwrap();
     assert_eq!(&found[64 * PAGE..65 * PAGE], &image[64 * PAGE..65 * PAGE]);
+}
+
+/// A history event while a fill is in flight (design: History): one that inherits the history the
+/// fill reads from (an accepted loss that lost nothing) carries the fill on under its token, for a
+/// lazy reader and a lazy owner alike. The HEAD decides it, the page lands, and nothing resets or
+/// re-keys: the binding keeps its token until its own re-key.
+#[test]
+fn a_fill_across_an_inheriting_history_carries_on_under_its_token() {
+    for role in [Role::Reader, Role::Owner] {
+        let (mut server, image, offset) = source(65, 1);
+        publish(&mut server, &image, offset, 1, None);
+        let dir = TempDir::new("fill-across-inheriting");
+        let (root, lazy) = build(&mut server, &dir);
+        let before = server.token(PATH).unwrap();
+        let handle = handle_role(root, lazy, before, role);
+        let (result, heads) = fill_across(
+            &mut server,
+            &handle,
+            1,
+            crate::model::HistoryEvent::NewHistory,
+        );
+        assert_eq!(result, Ok(()), "{role:?}");
+        assert_ne!(server.token(PATH).unwrap(), before);
+        assert!(heads >= 1, "a HEAD decided the new token: {role:?}");
+        assert_eq!(handle.reset(), None, "{role:?}");
+        assert_eq!(handle.incarnation(), before, "{role:?}");
+        assert!(
+            handle
+                .fill
+                .lock()
+                .unwrap()
+                .map
+                .as_ref()
+                .unwrap()
+                .is_present(65)
+        );
+        let found = fs::read(handle.generation.db()).unwrap();
+        assert_eq!(&found[64 * PAGE..65 * PAGE], &image[64 * PAGE..65 * PAGE]);
+    }
+}
+
+/// A history event while a fill is in flight that does not inherit the fill's history (a restore
+/// that lost an acknowledged frame) resets the binding `rewound`, for a reader and an owner alike.
+#[test]
+fn a_fill_across_a_restore_that_lost_an_acknowledged_frame_resets_rewound() {
+    for role in [Role::Reader, Role::Owner] {
+        let (mut server, mut image, _) = source(65, 1);
+        let checkpoint = server.checkpoint();
+        let page = super::image(1, 0x5c);
+        let commit = encode_commit(
+            CommitId {
+                lineage: LINEAGE,
+                position: Position(2),
+            },
+            &CommitRecord {
+                db_pages_after: 65,
+                pages: vec![(1, page.clone())],
+            },
+        )
+        .unwrap();
+        let offset = server.foreign_append(PATH, &commit).unwrap();
+        image[..PAGE].copy_from_slice(&page[..]);
+        publish(&mut server, &image, offset, 2, None);
+        let dir = TempDir::new("fill-across-rewound");
+        let (root, lazy) = build(&mut server, &dir);
+        let handle = handle_role(root, lazy, server.token(PATH).unwrap(), role);
+        let (result, _) = fill_across(
+            &mut server,
+            &handle,
+            1,
+            crate::model::HistoryEvent::Restore(checkpoint),
+        );
+        assert_eq!(
+            result,
+            Err(FetchError::Reset(crate::replicator::ResetKind::Rewound)),
+            "{role:?}"
+        );
+    }
 }
 
 fn rebound(root: Arc<Root>, m: Materialized, token: Incarnation) -> Arc<BindingHandle> {

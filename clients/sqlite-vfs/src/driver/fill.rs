@@ -48,7 +48,12 @@ pub(crate) struct Fill {
     pub(crate) wake_at: Option<u64>,
     base: SnapshotRef,
     acknowledged: Offset,
+    /// The token its requests carry: the binding's, or one whose history inherits it (a re-key
+    /// the binding has not made yet, or a reader's, which never re-keys).
     token: Incarnation,
+    /// The binding's token when the fill began. Under the fill lock only a re-key changes it, so
+    /// a disk job that finds another one returns after a re-key ([`Job::run`]).
+    binding_token: Incarnation,
     limit: u64,
     stage: Stage,
     retry: Retry,
@@ -99,9 +104,10 @@ impl Fill {
                 .map_err(|e| FetchError::Unavailable(e.to_string()))?;
             log.acknowledged_offset()
         };
-        let token = handle.incarnation();
+        let binding_token = handle.incarnation();
         // A verified index of a snapshot that still qualifies serves the segment from its pack at
-        // once. The HEAD and the index come back only after a refusal or a release.
+        // once, under the token it was read under. The HEAD and the index come back only after a
+        // refusal or a release.
         let cached = handle
             .fill
             .lock()
@@ -110,15 +116,16 @@ impl Fill {
             .clone()
             .filter(|c| crate::lazy::qualifies(base.offset, c.snapshot.offset, acknowledged))
             .and_then(|c| {
-                PackDownload::new(&c.index, c.snapshot, token, segment, c.limit)
+                PackDownload::new(&c.index, c.snapshot, c.token, segment, c.limit)
                     .ok()
-                    .map(|pack| (pack, c.limit))
+                    .map(|pack| (pack, c.limit, c.token))
             });
-        let (stage, limit) = match cached {
-            Some((pack, limit)) => (Stage::Pack(pack), limit),
+        let (stage, limit, token) = match cached {
+            Some((pack, limit, token)) => (Stage::Pack(pack), limit, token),
             None => (
                 Stage::Head { released: false },
                 handle.replication().request_limit.max(4096),
+                binding_token,
             ),
         };
         let deadline = now_ms.saturating_add(
@@ -139,6 +146,7 @@ impl Fill {
             base,
             acknowledged,
             token,
+            binding_token,
             limit,
             stage,
             retry: Retry::default(),
@@ -228,10 +236,13 @@ impl Fill {
                 Ok(Typed::IncarnationMismatch(mismatch)) => mismatch.current,
                 Ok(Typed::ReadRefused { incarnation }) => *incarnation,
                 Ok(Typed::PackRead { incarnation, .. }) => Some(*incarnation),
+                Ok(Typed::SnapshotRead { read, .. }) => Some(read.incarnation),
                 _ => None,
             };
+            // The history changed: the HEAD decides between a history that inherits this one and
+            // a rewind.
             if other_token.is_some_and(|token| token != self.token) {
-                return Step::Done(Err(FetchError::Reset(ResetKind::Rewound)));
+                return self.recheck(false, now_ms);
             }
             match &mut self.stage {
                 Stage::Head { released } => {
@@ -251,8 +262,19 @@ impl Fill {
                                 "page fetch HEAD belongs to another server".into(),
                             )));
                         }
+                        // Another token whose history inherits ours from at or after the
+                        // acknowledged offset, as the replicator decides a re-key: the bytes this
+                        // fill reads (a snapshot at or below that offset) are the same under it,
+                        // so the fill carries on under it. Any other history rewound.
                         if head.incarnation() != self.token {
-                            return Step::Done(Err(FetchError::Reset(ResetKind::Rewound)));
+                            if !crate::replicator::answer::inherits(
+                                head,
+                                self.token,
+                                self.acknowledged,
+                            ) {
+                                return Step::Done(Err(FetchError::Reset(ResetKind::Rewound)));
+                            }
+                            self.token = head.incarnation();
                         }
                         self.limit = head.max_request_bytes().max(1);
                         let snapshot = match head.snapshot().filter(|s| {
@@ -315,6 +337,7 @@ impl Fill {
                                         .unwrap_or_else(PoisonError::into_inner)
                                         .index = Some(CachedIndex {
                                         snapshot: download.snapshot,
+                                        token: self.token,
                                         index: Arc::new(index),
                                         limit: self.limit,
                                     });
@@ -347,7 +370,7 @@ impl Fill {
                             Some(bytes) => {
                                 let job = Job {
                                     handle: Arc::clone(&self.handle),
-                                    token: self.token,
+                                    token: self.binding_token,
                                     segment: self.segment,
                                     entry: pack.segment.clone(),
                                     bytes,
@@ -443,6 +466,7 @@ impl Fill {
 #[derive(Debug)]
 pub(crate) struct Job {
     handle: Arc<BindingHandle>,
+    /// The binding's token when its fill began.
     token: Incarnation,
     segment: u32,
     entry: crate::codec::packed_snapshot::Segment,
@@ -474,12 +498,12 @@ impl Job {
                 "sparse re-key is preparing its source".into(),
             ));
         }
-        // Under the fill lock only a re-key changes the token (a rewind marks a reset, checked
-        // above): these bytes were read under the history before it, so the fill reads again
+        // Under the fill lock only a re-key changes the binding's token (a rewind marks a reset,
+        // checked above): the binding re-keyed since this fill began, so the fill reads again
         // under the new token and nothing resets.
         if self.handle.incarnation() != self.token {
             return Err(FetchError::Unavailable(
-                "the binding re-keyed since this segment was read".into(),
+                "the binding re-keyed since this fill began".into(),
             ));
         }
         let map = cache
