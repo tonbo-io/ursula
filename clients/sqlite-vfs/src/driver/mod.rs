@@ -481,7 +481,7 @@ impl BindingHandle {
 
     /// The generation re-keyed to `incarnation`. The caller holds the fill lock, so a fill disk
     /// job sees the token change only between jobs.
-    pub(crate) fn set_incarnation(&self, incarnation: Incarnation) {
+    fn set_incarnation(&self, incarnation: Incarnation) {
         *self
             .incarnation
             .lock()

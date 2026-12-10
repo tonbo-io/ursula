@@ -1879,6 +1879,8 @@ impl Core {
             Step::Wait { at_ms, jitter_ms } => {
                 work.donor.wake_at = Some(at_ms.saturating_add(self.rng.up_to(jitter_ms)))
             }
+            // Retirement fenced the donor's disk job: the binding is going, nothing retries.
+            Step::Done(Err(crate::lazy::FetchError::Retired)) => return,
             Step::Done(Err(crate::lazy::FetchError::Reset(kind))) => {
                 return self.reset(binding, kind, now_ms);
             }
@@ -1895,6 +1897,10 @@ impl Core {
                     ..
                 } = work;
                 drop(donor);
+                // The background filler skipped the binding while it re-keyed; it resumes now.
+                if let Some(bg) = self.background.get_mut(&binding) {
+                    bg.retry_at = now_ms;
+                }
                 self.rekey_ready.insert(binding);
                 self.execute(binding, actions, now_ms, ios);
                 let keys: Vec<_> = self

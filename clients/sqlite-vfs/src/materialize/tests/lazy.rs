@@ -1838,6 +1838,217 @@ fn a_timed_out_demand_disk_job_cannot_write_after_its_binding_retires() {
     assert!(core.disk_done(disk.id, done, 30_003).is_empty());
 }
 
+/// A fill whose disk job read its segment under the old token and returns only after the binding
+/// re-keyed (its donor finished, the fills were rebuilt under the new token) never resets the
+/// binding: the stale result is a retryable failure, and the rebuilt fill serves the read under
+/// the new token.
+#[test]
+fn a_fill_disk_result_from_before_a_rekey_never_resets_the_rekeyed_binding() {
+    use crate::driver::DiskIo;
+    use crate::driver::DriverEvent;
+    use crate::driver::Holder;
+    use crate::driver::Io;
+    use crate::driver::OpenId;
+    use crate::driver::Ticket;
+    use crate::driver::core::Core;
+    use crate::driver::disk::DiskJob;
+    use crate::replicator::Pending;
+
+    const URL: &str = "http://model/v1/stream/db";
+    let (mut server, image, offset) = source(65, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("rekey-late-fill");
+    let spec = crate::open::OpenSpec {
+        url: URL.to_owned(),
+        dir: dir.path().to_owned(),
+        activation: crate::ids::Activation([1; 16]),
+        max_pending_bytes: 1 << 20,
+        max_request_bytes: None,
+        max_commit_bytes: crate::capture::DEFAULT_MAX_COMMIT_BYTES,
+        timeout_ms: 30_000,
+        access: crate::options::Access::Owner {
+            mode: crate::options::OwnerMode::Open { recreate: false },
+        },
+    };
+    // Runs the core's work against the server; while `hold`, fill disk jobs stay out.
+    let run = |core: &mut Core,
+               server: &mut ModelServer,
+               ios: Vec<Io>,
+               held: &mut Vec<DiskIo>,
+               hold: bool,
+               now: u64| {
+        let mut ios = ios;
+        while let Some(io) = ios.pop() {
+            let next = match io {
+                Io::Http(http) => core.completed(
+                    http.id,
+                    server.handle(PATH, &http.request).received(&http.request),
+                    now,
+                ),
+                Io::Disk(disk) if hold && matches!(disk.job, DiskJob::Fill(_)) => {
+                    held.push(disk);
+                    Vec::new()
+                }
+                Io::Disk(disk) => core.disk_done(disk.id, disk.job.run(), now),
+            };
+            ios.extend(next);
+        }
+    };
+    // Ticks the core until `done` holds.
+    let settle = |core: &mut Core,
+                  server: &mut ModelServer,
+                  held: &mut Vec<DiskIo>,
+                  hold: bool,
+                  now: &mut u64,
+                  done: &mut dyn FnMut(&mut Core) -> bool| {
+        for _ in 0..1000 {
+            if done(&mut *core) {
+                return;
+            }
+            *now = core.next_deadline().unwrap_or(*now + 100).max(*now + 1);
+            let ios = core.tick(*now);
+            run(&mut *core, &mut *server, ios, &mut *held, hold, *now);
+        }
+        panic!("the core never settled");
+    };
+
+    let mut core = Core::new([1; 32]);
+    let mut held = Vec::new();
+    let mut now = 0;
+    let ios = core.open(OpenId(1), spec, now);
+    run(&mut core, &mut server, ios, &mut held, true, now);
+    let mut opened = None;
+    settle(
+        &mut core,
+        &mut server,
+        &mut held,
+        true,
+        &mut now,
+        &mut |core: &mut Core| {
+            opened = opened.take().or_else(|| core.take_opened(OpenId(1)));
+            opened.is_some()
+        },
+    );
+    let bound = opened.unwrap().unwrap();
+    assert!(bound.handle.connect(Holder::Host).is_some());
+    assert!(
+        bound.handle.fill.lock().unwrap().absent_pages() > 0,
+        "built lazily"
+    );
+    // The demand outlives the re-key below.
+    bound
+        .handle
+        .page_fetch_ms
+        .store(600_000, std::sync::atomic::Ordering::Release);
+    let before = bound.handle.incarnation();
+    let (send, recv) = std::sync::mpsc::channel();
+    let ios = core.fetch_page(
+        bound.binding,
+        Arc::clone(&bound.handle),
+        Arc::from(URL),
+        1,
+        send,
+        now,
+    );
+    run(&mut core, &mut server, ios, &mut held, true, now);
+    assert_eq!(held.len(), 1, "segment 1 was read under the old token");
+    let stale = held.remove(0);
+
+    // A history event the generation inherits; the next append meets the new token and re-keys.
+    server
+        .history_event(crate::model::HistoryEvent::NewHistory)
+        .unwrap();
+    let pending = {
+        let handle = &bound.handle;
+        let mut log = handle.log().unwrap();
+        let position = log.next_position();
+        let id = CommitId {
+            lineage: handle.generation.lineage,
+            position,
+        };
+        let frame = encode_commit(id, &CommitRecord {
+            db_pages_after: 65,
+            pages: vec![(2, super::image(2, 0x77))],
+        })
+        .unwrap();
+        handle.admit(frame.len() as u64).unwrap();
+        log.append(&RecordBody::Commit {
+            frame: frame.clone(),
+        })
+        .unwrap();
+        handle.record_commit(position);
+        handle.add_pending(frame.len() as u64);
+        Pending {
+            id,
+            frame: Arc::from(frame),
+        }
+    };
+    let ios = core.logged(bound.binding, pending, now);
+    run(&mut core, &mut server, ios, &mut held, true, now);
+    let ios = core.sync(Ticket(1), bound.binding, None, now);
+    run(&mut core, &mut server, ios, &mut held, true, now);
+    settle(
+        &mut core,
+        &mut server,
+        &mut held,
+        true,
+        &mut now,
+        &mut |core: &mut Core| {
+            core.events_since(0).0.iter().any(|e| {
+                matches!(e, DriverEvent::Synced { binding, through }
+                if *binding == bound.binding && *through >= Ticket(1))
+            })
+        },
+    );
+    let token = server.token(PATH).unwrap();
+    assert_ne!(token, before);
+    assert_eq!(bound.handle.incarnation(), token, "the binding re-keyed");
+
+    // The disk job read under the old token returns only now.
+    let done = stale.job.run();
+    let ios = core.disk_done(stale.id, done, now);
+    run(&mut core, &mut server, ios, &mut held, false, now);
+    for disk in std::mem::take(&mut held) {
+        let ios = core.disk_done(disk.id, disk.job.run(), now);
+        run(&mut core, &mut server, ios, &mut held, false, now);
+    }
+    let mut served = None;
+    settle(
+        &mut core,
+        &mut server,
+        &mut held,
+        false,
+        &mut now,
+        &mut |_: &mut Core| {
+            served = served.take().or_else(|| recv.try_recv().ok());
+            served.is_some()
+        },
+    );
+    assert_eq!(served, Some(Ok(())));
+    assert_eq!(bound.handle.reset(), None);
+    assert!(
+        !core
+            .events_since(0)
+            .0
+            .iter()
+            .any(|e| matches!(e, DriverEvent::Reset { .. })),
+        "no reset"
+    );
+    assert!(
+        bound
+            .handle
+            .fill
+            .lock()
+            .unwrap()
+            .map
+            .as_ref()
+            .unwrap()
+            .is_present(65)
+    );
+    let found = fs::read(bound.handle.generation.db()).unwrap();
+    assert_eq!(&found[64 * PAGE..65 * PAGE], &image[64 * PAGE..65 * PAGE]);
+}
+
 fn rebound(root: Arc<Root>, m: Materialized, token: Incarnation) -> Arc<BindingHandle> {
     handle(
         root,
@@ -2479,78 +2690,4 @@ fn tail_pages_stay_present_after_catch_up_or_materialize_and_restart() {
                 .is_present(66)
         );
     }
-}
-
-/// The disk job of a fill of `segment` under `handle`'s token, read from `server`.
-fn fill_job(
-    server: &mut ModelServer,
-    handle: &Arc<BindingHandle>,
-    segment: u32,
-) -> crate::driver::fill::Job {
-    let mut now = 0;
-    let mut fetch = Fill::new(
-        Arc::clone(handle),
-        Arc::from("http://model/v1/stream/db"),
-        segment,
-        now,
-    )
-    .unwrap();
-    let mut step = fetch.next();
-    loop {
-        step = match step {
-            Step::Send(request, _) => {
-                fetch.answered(server.handle(PATH, &request).received(&request), now)
-            }
-            Step::Wait { at_ms, jitter_ms } => {
-                now = at_ms + jitter_ms;
-                fetch.next()
-            }
-            Step::Disk(job) => return job,
-            Step::Done(other) => panic!("no disk job: {other:?}"),
-        };
-    }
-}
-
-/// A fill's disk job read under the token before a re-key reaches the fill lock after it: it
-/// installs nothing and the fill reads again, so the re-keyed binding never resets `rewound`. A
-/// binding that did reset still fails with its reset.
-#[test]
-fn a_fill_disk_result_from_before_a_rekey_never_resets_the_rekeyed_binding() {
-    use crate::replicator::ResetKind;
-
-    let (mut server, image, offset) = source(65, 1);
-    publish(&mut server, &image, offset, 1, None);
-    let dir = TempDir::new("fill-before-rekey");
-    let (root, lazy) = build(&mut server, &dir);
-    let token = server.token(PATH).unwrap();
-    let handle = handle(root, lazy, token);
-    let before = fill_job(&mut server, &handle, 1);
-    let reset = fill_job(&mut server, &handle, 1);
-    {
-        let _fill = handle.fill.lock().unwrap();
-        let rekeyed = Incarnation::parse("test", &(token.get() + 1).to_string()).unwrap();
-        handle.set_incarnation(rekeyed);
-    }
-    assert!(
-        matches!(before.run(), Err(FetchError::Unavailable(_))),
-        "a result from before the re-key asks for a retry"
-    );
-    assert!(
-        !handle
-            .fill
-            .lock()
-            .unwrap()
-            .map
-            .as_ref()
-            .unwrap()
-            .is_present(65),
-        "it installs nothing"
-    );
-    assert_eq!(handle.reset(), None);
-    assert!(handle.mark_reset(ResetKind::Rewound));
-    assert_eq!(
-        reset.run(),
-        Err(FetchError::Reset(ResetKind::Rewound)),
-        "a reset binding still fails with its reset"
-    );
 }
