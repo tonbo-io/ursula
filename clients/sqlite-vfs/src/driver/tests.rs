@@ -1198,6 +1198,7 @@ fn publish_image(server: &mut ModelServer, last: CommitId, image: &[u8]) -> ursu
     let token = server.token(PATH).unwrap();
     let transport = Inline(Mutex::new(server));
     let snapper = crate::snapshotter::Snapper::default();
+    let spool = crate::testdir::TempDir::new("driver-publish-spool");
     crate::snapshotter::packed::publish(
         &crate::snapshotter::Remote {
             transport: &transport,
@@ -1205,6 +1206,7 @@ fn publish_image(server: &mut ModelServer, last: CommitId, image: &[u8]) -> ursu
             cluster_id: "cluster-a",
             incarnation: token,
         },
+        spool.path(),
         fields,
         (image.len() / crate::codec::PAGE) as u32,
         None,

@@ -833,6 +833,7 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
         .unwrap_or_default();
     let published = packed::publish_cached(
         &remote,
+        dir,
         fields,
         pages,
         Some(&map),

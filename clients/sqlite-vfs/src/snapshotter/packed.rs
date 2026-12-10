@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use ursula_headers::ByteRange;
@@ -46,6 +47,9 @@ use crate::wire::Target;
 use crate::wire::Typed;
 
 const PACK_BYTES: u64 = 8 << 20;
+
+/// The encoded segments of one publish, in the directory it is given.
+pub(crate) const SPOOL: &str = "snapshot.packs";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -166,8 +170,10 @@ fn compact(base: &Index, sizes: &[u64], dirty: &mut [bool], live: u64, pack_byte
             *bytes = bytes.saturating_add(u64::from(segment.length));
         }
     }
+    // The bound follows the packs this publish writes, which `limits.pack` sizes: a small request
+    // limit makes small packs, and a cap counted in 8 MiB packs would rewrite every one of them.
     let cap = 2_u64
-        .saturating_mul(live.div_ceil(PACK_BYTES))
+        .saturating_mul(live.div_ceil(pack_bytes.max(1)))
         .saturating_add(16);
     let mut selected = BTreeSet::new();
     for (p, (live, size)) in kept.iter().zip(sizes).enumerate() {
@@ -514,6 +520,7 @@ fn check_references(
 /// retention, preserving a conservative dirty set across a crash after the remote 204 (V3).
 pub(crate) fn publish(
     remote: &Remote<'_>,
+    spool: &Path,
     fields: SnapshotFields,
     pages: u32,
     map: Option<&PageMap>,
@@ -523,6 +530,7 @@ pub(crate) fn publish(
 ) -> Result<Published, SnapshotFailure> {
     publish_cached(
         remote,
+        spool,
         fields,
         pages,
         map,
@@ -535,6 +543,7 @@ pub(crate) fn publish(
 
 pub(crate) fn publish_cached(
     remote: &Remote<'_>,
+    spool: &Path,
     fields: SnapshotFields,
     pages: u32,
     map: Option<&PageMap>,
@@ -545,6 +554,7 @@ pub(crate) fn publish_cached(
 ) -> Result<Published, SnapshotFailure> {
     let result = publish_inner(
         remote,
+        spool,
         fields,
         pages,
         map,
@@ -565,6 +575,7 @@ pub(crate) fn publish_cached(
 
 fn publish_inner(
     remote: &Remote<'_>,
+    spool_dir: &Path,
     fields: SnapshotFields,
     pages: u32,
     map: Option<&PageMap>,
@@ -627,15 +638,14 @@ fn publish_inner(
         .unwrap_or_default();
     let mut dirty = dirty_segments(map.filter(|_| base.is_some()), base.as_ref(), pages);
     // Compression lengths for the dirty set give the compactor a size-independent live-byte
-    // estimate. Encoded segments spill to one temporary file, never a whole image in memory.
-    let spool_id = crate::ids::GenId::random().map_err(super::io(
-        "draw spool id",
-        std::path::Path::new(crate::ids::URANDOM),
-    ))?;
-    let spool = super::Temp(std::env::temp_dir().join(format!("ursula-packed-{}", spool_id.hex())));
+    // estimate. Encoded segments spill to one file of a fixed name in `spool_dir` (the
+    // generation's directory), never a whole image in memory: one name per directory, so a crash
+    // leaves at most one, which the next attempt truncates.
+    let spool = super::Temp(spool_dir.join(SPOOL));
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
+        .create(true)
+        .truncate(true)
         .mode(0o600)
         .read(true)
         .write(true)

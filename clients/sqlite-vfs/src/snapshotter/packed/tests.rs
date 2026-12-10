@@ -55,6 +55,7 @@ struct World {
     transport: ModelTransport,
     snapper: Snapper,
     token: Incarnation,
+    dir: crate::testdir::TempDir,
 }
 
 impl World {
@@ -79,6 +80,7 @@ impl World {
             transport,
             snapper: Snapper::default(),
             token,
+            dir: crate::testdir::TempDir::new("packed-spool"),
         }
     }
 
@@ -94,6 +96,7 @@ impl World {
     fn publish(&self, fields: SnapshotFields, source: &[u8], map: Option<&PageMap>) -> Published {
         publish(
             &self.remote(&self.transport),
+            self.dir.path(),
             fields,
             (source.len() / PAGE) as u32,
             map,
@@ -277,6 +280,59 @@ fn compaction_rewrites_sparse_packs_and_reduces_small_pack_count() {
     assert!(sparse.iter().all(|d| *d));
 }
 
+/// The pack-count cap counts packs of the size this publish writes. With small packs (a small
+/// request limit) and no dead bytes, a full, live database keeps every pack.
+#[test]
+fn compaction_keeps_full_small_packs_under_a_cap_of_their_own_size() {
+    let count = 300_u32;
+    let pack_bytes = 1000_u64;
+    let index = Index {
+        fields: fields(1, 1),
+        pages: count * 64,
+        segments: (0..count)
+            .map(|j| Segment {
+                pack: j,
+                offset: 0,
+                length: 1000,
+                pages: 64,
+                crc: 0,
+            })
+            .collect(),
+        packs: PackTrailer::new(
+            (0..count)
+                .map(|j| PackId::new(format!("p{j}")).unwrap())
+                .collect(),
+        )
+        .unwrap(),
+    };
+    let mut dirty = vec![false; count as usize];
+    compact(
+        &index,
+        &vec![pack_bytes; count as usize],
+        &mut dirty,
+        u64::from(count) * pack_bytes,
+        pack_bytes,
+    );
+    assert!(
+        dirty.iter().all(|d| !*d),
+        "a full database of full packs is rewritten"
+    );
+}
+
+/// The encoded segments spill to one file of a fixed name in the directory the publish is given,
+/// never the system temp directory: a crash's leftover is truncated by the next attempt, and a
+/// finished publish leaves none.
+#[test]
+fn the_spool_lives_in_the_given_directory_and_a_leftover_is_replaced() {
+    let world = World::new(64 << 10);
+    let spool = world.dir.path().join(super::SPOOL);
+    std::fs::write(&spool, vec![0xee; 3 * PAGE]).unwrap();
+    let source: Vec<u8> = (0..130 * PAGE).map(|i| (i / PAGE) as u8).collect();
+    let published = world.publish(fields(1, 1), &source, None);
+    assert!(!spool.exists(), "the publish left its spool behind");
+    assert_eq!(world.image(published.index.as_ref().unwrap()), source);
+}
+
 struct LostBatch<'a> {
     inner: &'a dyn Transport,
     requests: Mutex<Vec<Request>>,
@@ -311,6 +367,7 @@ fn a_lost_batch_receipt_repeats_its_key_and_all_bodies_fit_head() {
     let source = vec![3; 128 * PAGE];
     let result = publish(
         &world.remote(&recorder),
+        world.dir.path(),
         fields(1, 1),
         128,
         None,
@@ -401,6 +458,7 @@ fn publication_recovers_a_failed_reference_write_without_republishing() {
     let source = vec![4; PAGE];
     let first = publish(
         &world.remote(&world.transport),
+        world.dir.path(),
         fields(1, 1),
         1,
         None,
@@ -413,6 +471,7 @@ fn publication_recovers_a_failed_reference_write_without_republishing() {
     let before = world.server.lock().unwrap().handle(PATH, &request);
     let second = publish(
         &world.remote(&world.transport),
+        world.dir.path(),
         fields(1, 1),
         1,
         None,

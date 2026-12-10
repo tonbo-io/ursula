@@ -352,7 +352,7 @@ impl Drop for TempDir {
 
 /// The checked copy of the source file, page 1 marked WAL.
 pub(crate) struct Staged {
-    _dir: TempDir,
+    dir: TempDir,
     image: PathBuf,
     pages: u32,
 }
@@ -468,11 +468,7 @@ impl Staged {
         let pages = check_header(file, &header, len).map_err(ImportError::Source)?;
         copy.write_all_at(&WAL_VERSIONS, WRITE_VERSION_AT)
             .map_err(io("write", &image))?;
-        Ok(Self {
-            _dir: dir,
-            image,
-            pages,
-        })
+        Ok(Self { dir, image, pages })
     }
 }
 
@@ -737,6 +733,7 @@ fn steps(
     check_after(&before, w, None).map_err(ImportError::NotNew)?;
     let publication = crate::snapshotter::packed::publish(
         &remote,
+        &staged.dir.0,
         fields,
         staged.pages,
         None,
