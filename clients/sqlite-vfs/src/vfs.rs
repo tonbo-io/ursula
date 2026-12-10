@@ -997,8 +997,9 @@ fn forward(file: *mut ffi::sqlite3_file, b: &Binding, data: &[u8], off: i64) -> 
 ///
 /// The fsync runs under the commit lock `c` alone, so readers and fills are not held for it: a
 /// fill fdatasyncs its pages before it sets their bits, and writers take `c` before the fill lock.
-/// The fill lock is taken after the fsync only to encode the map; the write of the encoding runs
-/// under `c`, which every writer of a bound generation's map holds.
+/// The map is then written under the handle's map writer lock, which every writer of the
+/// generation's map holds from its encoding through its rename; the fill lock is taken only to
+/// encode it.
 ///
 /// # Safety
 ///
@@ -1017,21 +1018,7 @@ unsafe fn base(b: &Binding, c: &mut Commit, before: &'static str) -> c_int {
         return rc;
     }
     abort_at(Step::BaseSynced);
-    let encoded = b
-        .handle
-        .fill
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .checkpointed_encoding(c.confirmed);
-    let persisted = encoded.and_then(|bytes| {
-        bytes.map_or(Ok(()), |bytes| {
-            crate::codec::page_map::PageMap::write_encoded(
-                &bytes,
-                &crate::lazy::map_path(&b.handle.generation.db()),
-            )
-        })
-    });
-    if let Err(e) = persisted {
+    if let Err(e) = b.handle.persist_map(c.confirmed) {
         b.reset(ResetKind::LocalDamage, &e);
         return ffi::SQLITE_IOERR_FSYNC;
     }

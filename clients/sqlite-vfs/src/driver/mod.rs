@@ -163,6 +163,10 @@ pub(crate) enum SyncError {
 #[derive(Debug)]
 pub(crate) struct BindingHandle {
     pub(crate) fill: Mutex<crate::lazy::Cache>,
+    /// Held by every writer of this generation's `db-upm` from its encoding through its rename,
+    /// so an older encoding never lands over a newer one. Ordered after the commit lock and
+    /// before `fill`: the BASE paths take it under the commit lock, a re-key's donor without it.
+    pub(crate) map_writer: Mutex<()>,
     pub(crate) page_fetch_ms: AtomicU64,
     pub(crate) generation: Generation,
     /// The cache root the open bound under, as its spec named it.
@@ -375,6 +379,7 @@ impl BindingHandle {
         let fill = Mutex::new(crate::lazy::Cache::load(&bind.generation));
         Self {
             fill,
+            map_writer: Mutex::new(()),
             page_fetch_ms: AtomicU64::new(crate::lazy::DEFAULT_PAGE_FETCH_MS),
             generation: bind.generation,
             dir: bind.dir,
@@ -429,6 +434,31 @@ impl BindingHandle {
     /// provisional until now.
     fn set_live(&self) -> bool {
         self.provisional.swap(false, Ordering::AcqRel)
+    }
+
+    /// F2's map step, after the db fsync through `through`: the WAL size changes a complete
+    /// checkpoint covers go into the map, which is written atomically under [`Self::map_writer`].
+    /// The fill lock is held only to encode it.
+    pub(crate) fn persist_map(
+        &self,
+        through: crate::ids::Position,
+    ) -> Result<(), crate::codec::page_map::PageMapError> {
+        let _writer = self
+            .map_writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let encoded = self
+            .fill
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .checkpointed_encoding(through)?;
+        match encoded {
+            Some(bytes) => crate::codec::page_map::PageMap::write_encoded(
+                &bytes,
+                &crate::lazy::map_path(&self.generation.db()),
+            ),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn held_root(&self) -> Option<Arc<Root>> {

@@ -486,6 +486,13 @@ impl Finish {
             .write(true)
             .open(self.target.generation.db())
             .map_err(|e| FetchError::Unavailable(e.to_string()))?;
+        // The map writer lock first, as the BASE paths take it, held through the rename: an
+        // encoding they made before this write cannot land over it.
+        let _writer = self
+            .target
+            .handle
+            .as_ref()
+            .map(|h| h.map_writer.lock().unwrap_or_else(PoisonError::into_inner));
         let mut cache = self
             .target
             .handle

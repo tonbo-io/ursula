@@ -849,6 +849,109 @@ fn a_restore_below_the_base_or_before_the_first_snapshot_requires_a_donor() {
     }
 }
 
+// A BASE that encoded the map before a re-key's donor wrote its own cannot rename that older
+// encoding over the donor's: both hold the map writer lock from encoding through rename, so the
+// donor's write waits for the BASE's and lands last.
+#[test]
+fn a_base_encoding_never_lands_over_a_donors_newer_map() {
+    use crate::driver::disk::DiskJob;
+    use crate::driver::donor::Donor;
+    use crate::driver::donor::Step as DonorStep;
+    use crate::driver::donor::TargetGeneration;
+
+    let (mut server, image, _offset) = source(130, 4);
+    let changed = encode_commit(
+        CommitId {
+            lineage: LINEAGE,
+            position: Position(2),
+        },
+        &CommitRecord {
+            db_pages_after: 130,
+            pages: vec![(65, Box::new([222; PAGE]))],
+        },
+    )
+    .unwrap();
+    let end = server.foreign_append(PATH, &changed).unwrap();
+    let checkpoint = server.checkpoint();
+    let mut current = image.clone();
+    current[64 * PAGE..65 * PAGE].fill(222);
+    publish(&mut server, &current, end, 2, None);
+    let dir = TempDir::new("base-vs-donor");
+    let (root, published) = build(&mut server, &dir);
+    let handle = handle(Arc::clone(&root), published, server.token(PATH).unwrap());
+    server
+        .history_event(crate::model::HistoryEvent::Restore(checkpoint))
+        .unwrap();
+    handle.fill.lock().unwrap().rekeying = true;
+    let mut donor = Donor::new(
+        TargetGeneration {
+            generation: handle.generation.clone(),
+            handle: Some(Arc::clone(&handle)),
+            root,
+        },
+        Arc::from("http://model/v1/stream/db"),
+        ClusterId::new("cluster").unwrap(),
+        server.token(PATH).unwrap(),
+        handle.log().unwrap().acknowledged_offset(),
+    );
+    let map_path = crate::lazy::map_path(&handle.generation.db());
+    let mut interleaved = false;
+    let mut now = 0;
+    let mut step = donor.next(now);
+    for _ in 0..10000 {
+        step = match step {
+            DonorStep::Send(request, _) => {
+                donor.answered(server.handle(PATH, &request).received(&request), now)
+            }
+            DonorStep::Disk(job @ DiskJob::DonorFinish(_)) => {
+                // The BASE, as `persist_map` runs it: the writer lock, then the encoding of the
+                // map as it stands, the old reference with absent pages.
+                let writer = handle.map_writer.lock().unwrap();
+                let stale = handle
+                    .fill
+                    .lock()
+                    .unwrap()
+                    .checkpointed_encoding(Position(0))
+                    .unwrap()
+                    .unwrap();
+                let (send, recv) = std::sync::mpsc::channel();
+                let worker = std::thread::spawn(move || {
+                    let done = job.run();
+                    let _sent = send.send(());
+                    done
+                });
+                assert!(
+                    recv.recv_timeout(std::time::Duration::from_millis(300))
+                        .is_err(),
+                    "the donor's map write waits for the BASE's"
+                );
+                crate::codec::page_map::PageMap::write_encoded(&stale, &map_path).unwrap();
+                drop(writer);
+                interleaved = true;
+                donor.disk_done(worker.join().unwrap(), now)
+            }
+            DonorStep::Disk(job) => donor.disk_done(job.run(), now),
+            DonorStep::Wait { at_ms, .. } => {
+                now = at_ms;
+                donor.next(now)
+            }
+            DonorStep::Done(result) => {
+                result.unwrap();
+                break;
+            }
+        };
+    }
+    assert!(interleaved, "the donor finished through its disk job");
+    let on_disk = crate::lazy::load_map(&handle.generation.db(), LINEAGE)
+        .unwrap()
+        .unwrap();
+    assert!(
+        on_disk.reference.is_none(),
+        "the donor's map is the last one"
+    );
+    assert!((1..=on_disk.fetch_limit).all(|p| on_disk.is_present(p)));
+}
+
 #[test]
 fn ignoring_size_changes_in_last_written_breaks_segment_reuse() {
     for ignore_size in [false, true] {

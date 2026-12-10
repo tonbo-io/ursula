@@ -750,7 +750,7 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
         out.flush().map_err(io("write", &image_path.0))?;
     }
     conn.exec(c"COMMIT")?;
-    // F2 includes the map under the same fill lock as the db fsync.
+    // F2: the db fsync, then the map (`base`).
     base(b, k, &conn)?;
     let hold = SnapshotHold::begin();
     drop(conn);
@@ -852,26 +852,13 @@ fn base(b: &Binding, k: Position, conn: &Private) -> Result<(), SnapshotFailure>
     if c.based >= k {
         return Ok(());
     }
-    // As in `vfs::base`: the fsync under `c` alone, the fill lock only to encode the map.
+    // As in `vfs::base`: the fsync under `c` alone, then the map under the map writer lock.
     if let Err(e) = conn.sync_db() {
         drop(c);
         b.reset(ResetKind::LocalDamage, &e);
         return Err(SnapshotFailure::Reset);
     }
-    let encoded = b
-        .handle
-        .fill
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .checkpointed_encoding(k);
-    let persisted = encoded.and_then(|bytes| {
-        bytes.map_or(Ok(()), |bytes| {
-            crate::codec::page_map::PageMap::write_encoded(
-                &bytes,
-                &crate::lazy::map_path(&b.handle.generation.db()),
-            )
-        })
-    });
+    let persisted = b.handle.persist_map(k);
     if let Err(e) = persisted {
         drop(c);
         b.reset(ResetKind::LocalDamage, &e);
