@@ -41,7 +41,13 @@ def pinned(group: list[str]) -> dict[str, str]:
 
 def groups() -> dict[str, list[str]]:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    (extra,) = project["project"]["optional-dependencies"]["langgraph"]
+    listed = project["project"]["optional-dependencies"]["langgraph"]
+    named = [entry for entry in listed if entry.startswith(f"{PACKAGE}>=")]
+    if len(named) != 1:
+        raise SystemExit(
+            f"the langgraph extra does not name {PACKAGE} exactly once with a range: {listed}"
+        )
+    (extra,) = named
     bounds = RANGE.fullmatch(extra)
     if bounds is None:
         raise SystemExit(
