@@ -3392,6 +3392,153 @@ fn a_readers_fill_after_a_chain_it_cannot_see_through_resets_stale_and_the_reope
     }
 }
 
+/// A database restored from a 0.11 backup: its stream's visible snapshot is a `USS3` body of one
+/// image, as 0.11's extension wrote it. A 0.12 owner builds it whole (no page map, no absent page,
+/// the image's pages). Its next snapshot, of a generation with no page map and so no reference,
+/// publishes a `USS4` index, and a fresh reader then opens the database packed, fetching an absent
+/// page lazily.
+#[test]
+fn a_0_11_uss3_snapshot_opens_whole_and_the_next_snapshot_is_packed() {
+    use std::sync::Mutex;
+
+    use crate::driver::Attach;
+    use crate::driver::OpenId;
+    use crate::driver::core::Core;
+
+    let (mut server, image, offset) = source(129, 1);
+    let fields = SnapshotFields {
+        offset,
+        epoch: epoch(1),
+        last: CommitId {
+            lineage: LINEAGE,
+            position: Position(1),
+        },
+    };
+    let body = crate::codec::snapshot_v3::encode_body(&fields, &image);
+    let mut digest = SnapshotDigester::new(CONTENT_TYPE);
+    digest.update(&body);
+    let request = Request {
+        content_type: Some(CONTENT_TYPE.into()),
+        snapshot_digest: Some(digest.finalize()),
+        body: Arc::from(body),
+        ..Request::new(Method::Put, Target::Snapshot { offset })
+    };
+    assert!(server.handle(PATH, &request).status < 300);
+
+    let dir = TempDir::new("uss3-owner");
+    let mut core = Core::new([1; 32]);
+    let mut now = 0;
+    let bound = open_core(
+        &mut core,
+        &mut server,
+        owner_spec(dir.path(), 30_000),
+        &mut now,
+    );
+    assert!(
+        matches!(bound.handle.attach, Attach::Built { snapshot: Some(at), .. } if at == offset),
+        "{:?}",
+        bound.handle.attach
+    );
+    assert_eq!(bound.handle.fill.lock().unwrap().absent_pages(), 0);
+    let map = crate::lazy::load_map(
+        &bound.handle.generation.db(),
+        bound.handle.generation.lineage,
+    )
+    .unwrap();
+    assert!(map.is_none(), "a whole generation has no page map");
+    let db = fs::read(bound.handle.generation.db()).unwrap();
+    assert_eq!(db.len(), image.len());
+    assert_eq!(&db[PAGE..], &image[PAGE..]);
+    assert!(marker::is_marked(
+        &db[..marker::LEN],
+        bound.handle.generation.lineage
+    ));
+
+    // The owner's next snapshot, as its snapshot thread publishes it from this generation.
+    struct Inline<'a>(Mutex<&'a mut ModelServer>);
+    impl crate::transport::Transport for Inline<'_> {
+        fn send(
+            &self,
+            request: &Request,
+            _attempt: crate::transport::Attempt,
+        ) -> crate::wire::Exchange {
+            let mut server = self.0.lock().unwrap();
+            server.handle(PATH, request).received(request)
+        }
+    }
+    let tail = Offset::from_u64(server.frames(PATH).unwrap().len() as u64);
+    let next = SnapshotFields {
+        offset: tail,
+        ..fields
+    };
+    let token = server.token(PATH).unwrap();
+    {
+        let transport = Inline(Mutex::new(&mut server));
+        let snapper = crate::snapshotter::Snapper::default();
+        let spool = TempDir::new("uss3-owner-spool");
+        crate::snapshotter::packed::publish(
+            &crate::snapshotter::Remote {
+                transport: &transport,
+                snapper: &snapper,
+                cluster_id: "cluster",
+                incarnation: token,
+            },
+            spool.path(),
+            next,
+            129,
+            map.as_ref(),
+            u64::MAX,
+            |first, count| {
+                Ok(image[first as usize * PAGE..(first + count) as usize * PAGE].to_vec())
+            },
+            || Ok(()),
+            |_snapshot| Ok(()),
+        )
+        .unwrap();
+    }
+    let read = Request::new(Method::Get, Target::Snapshot { offset: tail });
+    let latest = server.handle(PATH, &read).received(&read);
+    let crate::wire::Exchange::Answered(answer) = latest else {
+        panic!("no answer to the snapshot read");
+    };
+    assert_eq!(&answer.body[..4], b"USS4", "the next snapshot is packed");
+
+    let reader_dir = TempDir::new("uss3-reader");
+    let spec = crate::open::OpenSpec {
+        access: crate::options::Access::Reader,
+        ..owner_spec(reader_dir.path(), 30_000)
+    };
+    let ios = core.open(OpenId(2), spec, now);
+    let mut opened = None;
+    run_core(
+        &mut core,
+        &mut server,
+        ios,
+        &mut now,
+        |_| false,
+        |core| {
+            opened = opened.take().or_else(|| core.take_opened(OpenId(2)));
+            opened.is_some()
+        },
+    );
+    let reader = opened.unwrap().unwrap();
+    assert!(reader.handle.connect(crate::driver::Holder::Host).is_some());
+    assert!(
+        reader.handle.fill.lock().unwrap().absent_pages() > 0,
+        "opened lazily"
+    );
+    assert!(!present(&reader.handle, 129));
+    assert_eq!(
+        fetch_core(&mut core, &mut server, &reader, &mut now, 2, |_| false),
+        Ok(())
+    );
+    let found = fs::read(reader.handle.generation.db()).unwrap();
+    assert_eq!(
+        &found[128 * PAGE..129 * PAGE],
+        &image[128 * PAGE..129 * PAGE]
+    );
+}
+
 fn rebound(root: Arc<Root>, m: Materialized, token: Incarnation) -> Arc<BindingHandle> {
     handle(
         root,

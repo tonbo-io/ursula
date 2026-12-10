@@ -47,8 +47,8 @@ pub struct SnapshotHeader {
 pub enum SnapshotError {
     /// A snapshot of another minor version's format (an incompatible change bumps the magic).
     #[error(
-        "snapshot magic \"{}\": this extension reads \"USS4\" snapshots, so the snapshot was \
-         taken by an extension of another minor version",
+        "snapshot magic \"{}\": this extension reads \"USS4\" snapshots, and \"USS3\" ones of \
+         the 0.11 extension, so the snapshot was taken by an extension of another minor version",
         .found.escape_ascii()
     )]
     Magic { found: Vec<u8> },
@@ -75,13 +75,32 @@ pub(super) fn encode_prefix(h: &SnapshotHeader) -> Vec<u8> {
     out
 }
 
-/// The prefix's fields and where the rest of the index starts, its own checksum verified. It is
-/// all the `410` rule reads of a snapshot.
+/// The prefix's fields and where the rest of the index starts, its own checksum verified.
 pub fn read_prefix(body: &[u8]) -> Result<(SnapshotHeader, usize), SnapshotError> {
+    read_prefix_of(body, MAGIC)
+}
+
+/// The fields of a snapshot's first 56 bytes, its own checksum verified, whether a `USS4` index or
+/// a `USS3` body of one image ([`super::snapshot_v3`]), whose header has the same layout. It is all
+/// the `410` rule reads of a snapshot.
+pub fn read_any_prefix(body: &[u8]) -> Result<(SnapshotHeader, usize), SnapshotError> {
+    match body.get(..4) {
+        Some(magic) if magic == super::snapshot_v3::MAGIC => {
+            read_prefix_of(body, super::snapshot_v3::MAGIC)
+        }
+        _ => read_prefix_of(body, MAGIC),
+    }
+}
+
+/// [`read_prefix`] of a header that starts with `magic`.
+pub(crate) fn read_prefix_of(
+    body: &[u8],
+    expected_magic: &[u8; 4],
+) -> Result<(SnapshotHeader, usize), SnapshotError> {
     let truncated = || SnapshotError::HeaderTruncated { len: body.len() };
     let mut t = Take(body);
     let Some(magic) = t.array::<4>() else {
-        return Err(if MAGIC.starts_with(body) {
+        return Err(if expected_magic.starts_with(body) {
             truncated()
         } else {
             SnapshotError::Magic {
@@ -89,7 +108,7 @@ pub fn read_prefix(body: &[u8]) -> Result<(SnapshotHeader, usize), SnapshotError
             }
         });
     };
-    if &magic != MAGIC {
+    if &magic != expected_magic {
         return Err(SnapshotError::Magic {
             found: magic.to_vec(),
         });

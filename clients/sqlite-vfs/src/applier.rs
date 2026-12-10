@@ -127,8 +127,8 @@ impl PageBatch {
 
 /// Stamps page 1 of the db file `f` (at `path`) of a generation of `lineage`, a snapshot's image
 /// written outside the applier with SQLite's magic: the marker replaces the magic in place.
-/// Anything else there is refused, nothing written.
-#[cfg(test)]
+/// Anything else there is refused, nothing written. A build that installs a 0.11 `USS3` image
+/// whole stamps it so.
 pub(crate) fn stamp_page_one(f: &File, path: &Path, lineage: Lineage) -> Result<(), ApplyError> {
     let mut head = [0u8; marker::LEN];
     f.read_exact_at(&mut head, 0).map_err(io("read", path))?;
