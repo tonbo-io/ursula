@@ -250,6 +250,10 @@ mod tests {
 
         let mut envelopes = std::collections::BTreeMap::new();
         let samples = &mut envelopes;
+        // Freeze protobuf field 26 and the staged part's field numbers as
+        // well as the command's MessagePack envelope below.
+        let (_, _, frame) = crate::snapshot_codec::inline_part_frame_sample();
+        samples.insert("inline_parts_stream_frame".to_owned(), frame);
         add(
             samples,
             "inline_snapshot_part_entry",

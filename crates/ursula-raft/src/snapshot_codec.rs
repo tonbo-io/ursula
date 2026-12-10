@@ -958,6 +958,9 @@ fn required<T>(value: Option<T>, field: &'static str) -> Result<T, SnapshotStore
 }
 
 #[cfg(test)]
+pub(crate) use tests::inline_part_frame_sample;
+
+#[cfg(test)]
 mod tests {
     use ursula_shard::BucketStreamId;
 
@@ -1441,9 +1444,8 @@ mod tests {
         ));
     }
 
-    /// Stream frame field 26 preserves every staged byte and original age.
-    #[test]
-    fn inline_part_stream_frames_round_trip_without_refreshing_ages() {
+    /// One stream frame with nonempty staging, shared with the epoch fixture.
+    pub(crate) fn inline_part_frame_sample() -> (StreamSnapshotEntry, VersionUsage, Vec<u8>) {
         let mut entry = ursula_runtime::wire_samples::stream_snapshot()
             .streams
             .remove(0);
@@ -1462,6 +1464,13 @@ mod tests {
         let encoded = stream_to_proto(entry.clone(), usage)
             .unwrap()
             .encode_to_vec();
+        (entry, usage, encoded)
+    }
+
+    /// Stream frame field 26 preserves every staged byte and original age.
+    #[test]
+    fn inline_part_stream_frames_round_trip_without_refreshing_ages() {
+        let (entry, usage, encoded) = inline_part_frame_sample();
         let decoded =
             stream_from_proto(proto::StreamSnapshotEntryV1::decode(encoded.as_slice()).unwrap())
                 .unwrap();
