@@ -1427,6 +1427,36 @@ fn request_classifier_maps_durable_stream_routes_to_bucket_resources() {
         ("HEAD", "/owner-a/orders", Action::Head, Some("orders")),
         ("DELETE", "/owner-a/orders", Action::Delete, Some("orders")),
         (
+            "PUT",
+            "/owner-a/orders/snapshot/packs",
+            Action::PublishSnapshot,
+            Some("orders"),
+        ),
+        (
+            "GET",
+            "/owner-a/orders/snapshot/42/pack/p-1",
+            Action::ReadSnapshot,
+            Some("orders"),
+        ),
+        (
+            "HEAD",
+            "/owner-a/orders/snapshot/42/pack/p-1",
+            Action::ReadSnapshot,
+            Some("orders"),
+        ),
+        (
+            "GET",
+            "/owner-a/orders/incarnation/4503599627370497/pack/p-1",
+            Action::ReadSnapshot,
+            Some("orders"),
+        ),
+        (
+            "HEAD",
+            "/owner-a/orders/incarnation/4503599627370497/pack/p-1",
+            Action::ReadSnapshot,
+            Some("orders"),
+        ),
+        (
             "GET",
             "/owner-a/orders/snapshot",
             Action::ReadSnapshot,
@@ -3493,7 +3523,8 @@ fn gateway_caps_long_poll_timeout_headroom_at_server_limit() {
                 "/bucket/stream?live=long-poll&timeout_ms=999999",
                 &[]
             ),
-            0
+            0,
+            &[]
         ),
         Duration::from_secs(62)
     );
@@ -3501,7 +3532,8 @@ fn gateway_caps_long_poll_timeout_headroom_at_server_limit() {
         gateway.response_header_timeout_for(
             &request_parts(Method::GET, "/bucket/stream?live=sse&timeout_ms=999999", &[
             ]),
-            0
+            0,
+            &[]
         ),
         Duration::from_secs(30)
     );
@@ -3518,7 +3550,7 @@ fn a_request_gets_a_response_header_allowance_by_its_size() {
     let base = Duration::from_secs(3);
     let gateway = gateway_with_response_header_timeout("http://127.0.0.1:1", base);
     let timeout = |method: Method, uri: &str, headers: &[(&str, &str)], body_len: u64| {
-        gateway.response_header_timeout_for(&request_parts(method, uri, headers), body_len)
+        gateway.response_header_timeout_for(&request_parts(method, uri, headers), body_len, &[])
     };
     let commit = |parts: &'static str| {
         [
@@ -3559,6 +3591,52 @@ fn a_request_gets_a_response_header_allowance_by_its_size() {
         timeout(Method::PUT, publish, &commit("4096"), 160_000),
         base + secs(128)
     );
+    // Pack batches count every staged part once, capped at the batch's
+    // 1 GiB bound. A packed commit copies only its index, not kept packs.
+    let batch_headers = [(
+        names::STREAM_SNAPSHOT_PACK_BATCH,
+        "00000000000000000000000000000001",
+    )];
+    let packed_headers = [
+        (names::STREAM_SNAPSHOT_PACKS, "4096"),
+        (names::STREAM_SNAPSHOT_DIGEST, DIGEST),
+    ];
+    for (uri, headers, body, expected) in [
+        (
+            "/b/s/snapshot/packs",
+            batch_headers.as_slice(),
+            "pack 2\na\nb\npack 1\nc\n",
+            secs(12),
+        ),
+        (
+            publish,
+            packed_headers.as_slice(),
+            "index 2\na\nb\n",
+            secs(8),
+        ),
+        // Bad manifests are refused before assembly, so only their bytes count.
+        (
+            "/b/s/snapshot/packs",
+            batch_headers.as_slice(),
+            "pack 2\na\n",
+            Duration::ZERO,
+        ),
+        (
+            publish,
+            packed_headers.as_slice(),
+            "index 3\na\nb\n",
+            Duration::ZERO,
+        ),
+    ] {
+        assert_eq!(
+            gateway.response_header_timeout_for(
+                &request_parts(Method::PUT, uri, headers),
+                body.len() as u64,
+                body.as_bytes()
+            ),
+            base + expected
+        );
+    }
     // Parts headers the node refuses before it copies: no allowance for a
     // copy, only for the manifest.
     assert_eq!(
@@ -6333,4 +6411,187 @@ async fn transport_failure_keeps_no_url() {
     let shown = format!("{error:?} {error}");
     assert!(!shown.contains("stream-a"), "{shown}");
     assert!(shown.contains(&address.to_string()), "{shown}");
+}
+
+/// The hosted gateway preserves the packed protocol's request/response
+/// boundary, including typed refusals and immutable validators, while
+/// authorizing every route against its owning bucket and stream.
+#[tokio::test]
+async fn packed_routes_preserve_headers_bodies_and_request_sizing() {
+    const DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+    for (method, path, action, status, body, request_headers, response_headers) in [
+        (
+            Method::PUT,
+            "/bucket/stream/snapshot/packs",
+            Action::PublishSnapshot,
+            StatusCode::CREATED,
+            "pack 1\na\n",
+            vec![
+                (
+                    names::STREAM_SNAPSHOT_PACK_BATCH,
+                    "00000000000000000000000000000001",
+                ),
+                (names::STREAM_INCARNATION, "4503599627370497"),
+            ],
+            vec![(names::STREAM_INCARNATION, "4503599627370497")],
+        ),
+        (
+            Method::PUT,
+            "/bucket/stream/snapshot/7",
+            Action::PublishSnapshot,
+            StatusCode::NO_CONTENT,
+            "index 1\ni\n",
+            vec![
+                (names::STREAM_SNAPSHOT_PACKS, "2"),
+                (names::STREAM_SNAPSHOT_BASE, "6"),
+                (names::STREAM_SNAPSHOT_DIGEST, DIGEST),
+                (names::STREAM_INCARNATION, "4503599627370497"),
+            ],
+            vec![(names::STREAM_SNAPSHOT_PACKS, "2")],
+        ),
+        (
+            Method::GET,
+            "/bucket/stream/snapshot/7/pack/p-1",
+            Action::ReadSnapshot,
+            StatusCode::PARTIAL_CONTENT,
+            "",
+            vec![("range", "bytes=1-3"), ("if-match", "\"pack-tag\"")],
+            vec![
+                ("content-range", "bytes 1-3/4"),
+                ("accept-ranges", "bytes"),
+                ("etag", "\"pack-tag\""),
+            ],
+        ),
+        (
+            Method::GET,
+            "/bucket/stream/incarnation/4503599627370497/pack/p%2B1",
+            Action::ReadSnapshot,
+            StatusCode::NOT_MODIFIED,
+            "",
+            vec![("if-none-match", "\"pack-tag\"")],
+            vec![
+                ("etag", "\"pack-tag\""),
+                ("cache-control", "public, max-age=31536000, immutable"),
+            ],
+        ),
+        (
+            Method::HEAD,
+            "/bucket/stream/incarnation/4503599627370497/pack/p-1",
+            Action::ReadSnapshot,
+            StatusCode::OK,
+            "",
+            vec![],
+            vec![("etag", "\"pack-tag\"")],
+        ),
+        (
+            Method::PUT,
+            "/bucket/stream/snapshot/packs",
+            Action::PublishSnapshot,
+            StatusCode::CONFLICT,
+            "pack 1\na\n",
+            vec![(
+                names::STREAM_SNAPSHOT_PACK_BATCH,
+                "00000000000000000000000000000001",
+            )],
+            vec![
+                (names::STREAM_SNAPSHOT_PACK_BATCH_STATE, "consumed"),
+                ("retry-after", "30"),
+            ],
+        ),
+        (
+            Method::PUT,
+            "/bucket/stream/snapshot/packs",
+            Action::PublishSnapshot,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "pack 1\na\n",
+            vec![(
+                names::STREAM_SNAPSHOT_PACK_BATCH,
+                "00000000000000000000000000000001",
+            )],
+            vec![
+                (names::URSULA_MAX_PENDING_PACKS, "4096"),
+                (names::URSULA_MAX_PENDING_PACK_BYTES, "68719476736"),
+            ],
+        ),
+        (
+            Method::HEAD,
+            "/bucket/stream",
+            Action::Head,
+            StatusCode::OK,
+            "",
+            vec![],
+            vec![
+                (names::URSULA_MAX_PACKED_SNAPSHOT_BYTES, "68719476736"),
+                (names::STREAM_SNAPSHOT_PACKS, "2"),
+            ],
+        ),
+    ] {
+        let expected_headers = request_headers.clone();
+        let outgoing_headers = response_headers.clone();
+        let expected_method = method.clone();
+        let upstream =
+            spawn_upstream(Router::new().fallback(any(move |request: Request<Body>| {
+                let expected_headers = expected_headers.clone();
+                let outgoing_headers = outgoing_headers.clone();
+                let expected_method = expected_method.clone();
+                async move {
+                    assert_eq!(request.method(), expected_method);
+                    assert_eq!(request.uri().path(), path);
+                    assert!(request.headers().get(AUTHORIZATION).is_none());
+                    for (name, value) in expected_headers {
+                        assert_eq!(request.headers().get(name).unwrap(), value);
+                    }
+                    let bytes = axum::body::to_bytes(request.into_body(), 4096)
+                        .await
+                        .unwrap();
+                    assert_eq!(bytes.as_ref(), body.as_bytes());
+                    let mut response = Response::builder()
+                        .status(status)
+                        .header(names::URSULA_MAX_REQUEST_BYTES, "33554432");
+                    for (name, value) in outgoing_headers {
+                        response = response.header(name, value);
+                    }
+                    response.body(Body::empty()).unwrap()
+                }
+            })))
+            .await;
+        let authorizer = Arc::new(RecordingAuthorizer::new(AuthorizationDecision::Allow));
+        let mut config = test_config(vec![upstream.url.clone()]);
+        set_body_limit(&mut config, 4096);
+        let gateway = Gateway::unprobed_with_access_control(
+            config,
+            AccessControl::new(
+                Arc::new(FixedPrincipalResolver::valid()),
+                authorizer.clone(),
+            ),
+        );
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(AUTHORIZATION, "Bearer valid-token");
+        for (name, value) in request_headers {
+            request = request.header(name, value);
+        }
+        let response = gateway
+            .handle(request.body(Body::from(body)).unwrap())
+            .await;
+        assert_eq!(response.status(), status, "{path}");
+        assert_eq!(
+            response
+                .headers()
+                .get(names::URSULA_MAX_REQUEST_BYTES)
+                .unwrap(),
+            "4096"
+        );
+        for (name, value) in response_headers {
+            assert_eq!(response.headers().get(name).unwrap(), value);
+        }
+        let requests = authorizer.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].resource, Resource {
+            bucket_id: "bucket".to_owned(),
+            stream_id: Some("stream".to_owned())
+        });
+        assert_eq!(requests[0].action, action);
+    }
 }
