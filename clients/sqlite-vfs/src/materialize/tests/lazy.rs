@@ -754,7 +754,10 @@ fn released_pack_refusals_reach_head_and_recover_only_at_a_qualifying_offset() {
 
 #[test]
 fn a_sparse_generation_is_hydrated_before_salvage_or_kept_incomplete_on_failure() {
-    for outage in [false, true] {
+    // `blips`: one lost answer and one `401` mid-hydration, which the build's own retry policy
+    // rides out (a fresh connection, then a token reread), so the salvage still ends plain.
+    // `outage`: every salvage request is lost until the open's deadline.
+    for (outage, blips) in [(false, false), (true, false), (false, true)] {
         let (mut server, image, offset) = source(65, 1);
         publish(&mut server, &image, offset, 1, None);
         let dir = TempDir::new("sparse-salvage");
@@ -803,31 +806,43 @@ fn a_sparse_generation_is_hydrated_before_salvage_or_kept_incomplete_on_failure(
             fate: Fate::Salvage(manifest),
         })
         .unwrap();
+        rebuilding.until(60_000);
+        let mut now = 0;
         let mut step = rebuilding.next();
         let mut salvage_requests = 0;
+        let mut flags = Vec::new();
         let mut published = false;
         let mut heads = 0;
         for _ in 0..1000 {
             step = match step {
-                BuildStep::Send { request, .. } => {
+                BuildStep::Send { request, attempt } => {
                     if request.method == Method::Head {
                         heads += 1;
                     }
                     if heads > 1 {
                         salvage_requests += 1;
-                        if outage {
+                        flags.push((attempt.fresh_connection, attempt.refresh_token));
+                        if outage || (blips && salvage_requests == 2) {
                             rebuilding.answered(
                                 crate::wire::Exchange::NoAnswer(crate::wire::NoAnswer::Lost {
                                     reason: "outage during salvage".into(),
                                 }),
-                                0,
+                                now,
                             )
+                        } else if blips && salvage_requests == 4 {
+                            rebuilding
+                                .answered(crate::wire::RawAnswer::new(401).received(&request), now)
                         } else {
-                            rebuilding.answered(server.handle(PATH, &request).received(&request), 0)
+                            rebuilding
+                                .answered(server.handle(PATH, &request).received(&request), now)
                         }
                     } else {
-                        rebuilding.answered(server.handle(PATH, &request).received(&request), 0)
+                        rebuilding.answered(server.handle(PATH, &request).received(&request), now)
                     }
+                }
+                BuildStep::Timer { at_ms, jitter_ms } => {
+                    now = now.max(at_ms + jitter_ms);
+                    rebuilding.next()
                 }
                 BuildStep::Download { chunk, bytes } => {
                     rebuilding.download(chunk, &bytes).unwrap();
@@ -850,6 +865,14 @@ fn a_sparse_generation_is_hydrated_before_salvage_or_kept_incomplete_on_failure(
             };
         }
         assert!(published && salvage_requests > 0);
+        if blips {
+            assert_eq!(
+                flags[2],
+                (true, false),
+                "a fresh connection after the lost answer"
+            );
+            assert_eq!(flags[4], (false, true), "the token reread after the 401");
+        }
         let salvages = crate::salvage::list(root.path()).unwrap();
         let [saved] = salvages.as_slice() else {
             panic!("one salvage");

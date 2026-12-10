@@ -36,6 +36,12 @@ pub(crate) struct Fill {
 pub(crate) enum Outcome {
     Continue,
     Install(Vec<u8>),
+    /// The exchange decided nothing (no answer, or a status that is not a success): the build's
+    /// retry policy decides what follows.
+    Again,
+    /// An answer under another token: the HEAD again, after the recheck backoff.
+    Recheck,
+    /// The stream no longer serves the base: the salvage stays as it is.
     Failed,
 }
 
@@ -101,10 +107,24 @@ impl Fill {
         }
     }
 
-    pub(crate) fn answered(&mut self, exchange: Exchange) -> Outcome {
+    /// After a [`Outcome::Recheck`]: the HEAD again, then the index and packs it names.
+    pub(crate) fn recheck(&mut self) {
+        self.head = true;
+        self.index = None;
+        self.index_bytes.clear();
+        self.pack = None;
+        self.download.at = 0;
+        self.download.total = None;
+    }
+
+    pub(crate) fn answered(&mut self, exchange: &Exchange) -> Outcome {
         let Exchange::Answered(answer) = exchange else {
-            return Outcome::Failed;
+            return Outcome::Again;
         };
+        // A 401, 404, 412, 429 or 5xx: the build's retry policy decides.
+        if !(200..300).contains(&answer.status) {
+            return Outcome::Again;
+        }
         if self.head {
             let Ok(Typed::Head {
                 identity,
@@ -143,7 +163,11 @@ impl Fill {
             return Outcome::Continue;
         }
         if let Some(pack) = &mut self.pack {
-            return match pack.feed(&answer) {
+            if matches!(&answer.typed, Ok(Typed::PackRead { incarnation, .. }) if *incarnation != self.token)
+            {
+                return Outcome::Recheck;
+            }
+            return match pack.feed(answer) {
                 Ok(Some(bytes)) => Outcome::Install(bytes),
                 Ok(None) => Outcome::Continue,
                 Err(_) => Outcome::Failed,
@@ -152,7 +176,10 @@ impl Fill {
         let Ok(Typed::SnapshotRead { read, range }) = &answer.typed else {
             return Outcome::Failed;
         };
-        if !matches!(answer.status, 200 | 206) || read.incarnation != self.token {
+        if read.incarnation != self.token {
+            return Outcome::Recheck;
+        }
+        if !matches!(answer.status, 200 | 206) {
             return Outcome::Failed;
         }
         let Some(chunk) = self

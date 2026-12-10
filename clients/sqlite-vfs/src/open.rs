@@ -668,6 +668,9 @@ pub(crate) struct Build {
     /// What becomes of the generation the publish supersedes.
     fate: Fate,
     salvage_fill: Option<crate::salvage::fill::Fill>,
+    /// The open's deadline, when an open drives the build: the salvage's retries stop short of
+    /// it and the build publishes what it holds.
+    deadline_ms: Option<u64>,
     /// The latest HEAD the build read: a fresh build that started over after a history change
     /// takes over with its token.
     head: Option<StreamHead>,
@@ -906,6 +909,7 @@ impl Build {
         let salvage_fill = crate::salvage::fill::prepare(&root, &mut fate);
         Self {
             salvage_fill,
+            deadline_ms: None,
             building,
             root,
             base: Position(header.first_position.0.saturating_sub(1)),
@@ -940,7 +944,7 @@ impl Build {
                 return match self.salvage_fill.as_ref().and_then(|fill| fill.request()) {
                     Some(request) => BuildStep::Send {
                         request,
-                        attempt: Attempt::default(),
+                        attempt: self.attempt,
                     },
                     None => BuildStep::Done,
                 };
@@ -977,10 +981,16 @@ impl Build {
             && self.fetch.done()
             && let Some(fill) = &mut self.salvage_fill
         {
-            match fill.answered(exchange) {
-                crate::salvage::fill::Outcome::Continue => {}
-                crate::salvage::fill::Outcome::Install(bytes) => return BuildStep::Salvage(bytes),
-                crate::salvage::fill::Outcome::Failed => self.salvage_fill = None,
+            use crate::salvage::fill::Outcome;
+            match fill.answered(&exchange) {
+                Outcome::Continue => self.salvage_succeeded(),
+                Outcome::Install(bytes) => {
+                    self.salvage_succeeded();
+                    return BuildStep::Salvage(bytes);
+                }
+                Outcome::Again => return self.salvage_failed(Some(&exchange), now_ms),
+                Outcome::Recheck => return self.salvage_failed(None, now_ms),
+                Outcome::Failed => self.salvage_fill = None,
             }
             return self.next();
         }
@@ -1183,6 +1193,65 @@ impl Build {
             // count apart, so reads and HEADs that disagree (two nodes) do not loop.
             Failure::Restart => self.recheck(now_ms),
             Failure::Closed => BuildStep::Fail(OpenError::StreamState(StreamState::Closed)),
+        }
+    }
+
+    /// An open drives the build, until `deadline_ms`.
+    pub(crate) fn until(&mut self, deadline_ms: u64) {
+        self.deadline_ms = Some(deadline_ms);
+    }
+
+    fn salvage_succeeded(&mut self) {
+        self.retry.succeeded();
+        self.attempt = Attempt::default();
+    }
+
+    /// A salvage request that decided nothing (`exchange`), or an answer under another token
+    /// (`None`). The build's own policy applies: its backoff, a fresh connection after no answer,
+    /// a token refresh after a `401`, and the HEAD again after a `404` or `412`, at most
+    /// [`MAX_BUILD_RECHECKS`] times. A wait that would reach the open's deadline, or a refusal,
+    /// ends the hydration, and the build publishes what it holds.
+    fn salvage_failed(&mut self, exchange: Option<&Exchange>, now_ms: u64) -> BuildStep {
+        let failure = match exchange {
+            Some(exchange) => self.retry.failed(exchange, now_ms),
+            None => Failure::Restart,
+        };
+        let wait = match failure {
+            Failure::Again {
+                at_ms,
+                jitter_ms,
+                attempt,
+            } => {
+                self.attempt = attempt;
+                Some((at_ms, jitter_ms))
+            }
+            Failure::Restart if self.rechecks >= MAX_BUILD_RECHECKS => None,
+            Failure::Restart => {
+                self.rechecks = self.rechecks.saturating_add(1);
+                if let Some(fill) = &mut self.salvage_fill {
+                    fill.recheck();
+                }
+                match self.recheck.backoff(None, Attempt::default(), now_ms) {
+                    Next::Wait {
+                        at_ms, jitter_ms, ..
+                    } => Some((at_ms, jitter_ms)),
+                    Next::Resend(_) | Next::Head(_) | Next::Reset(_) => Some((now_ms, 0)),
+                }
+            }
+            Failure::Closed => None,
+        };
+        match wait {
+            Some((at_ms, jitter_ms))
+                if self
+                    .deadline_ms
+                    .is_none_or(|deadline| at_ms.saturating_add(jitter_ms) < deadline) =>
+            {
+                BuildStep::Timer { at_ms, jitter_ms }
+            }
+            _ => {
+                self.salvage_fill = None;
+                self.next()
+            }
         }
     }
 
@@ -2074,11 +2143,12 @@ impl Opening {
     /// Carries out a build's next step.
     fn build_step(
         mut self: Box<Self>,
-        build: Box<Build>,
+        mut build: Box<Build>,
         step: BuildStep,
         cluster_id: ClusterId,
         head: StreamHead,
     ) -> OpenStep {
+        build.until(self.deadline_ms);
         match step {
             BuildStep::Send { request, attempt } => {
                 self.phase = Phase::Reading {
