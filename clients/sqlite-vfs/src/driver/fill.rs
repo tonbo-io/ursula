@@ -461,7 +461,8 @@ impl Fill {
     /// A HEAD named a history this fill could not show inheriting its own, the binding's or the
     /// one before the binding's (design: History). One HEAD names one previous token, so after
     /// two history events with a write between them it cannot tell an inheriting chain from a
-    /// loss: `rewound` comes only from the binding's own decision.
+    /// loss: a fill never resets an owner, whose `rewound` comes from its replicator's HEAD or
+    /// the donor of its sparse re-key.
     ///
     /// An owner's replicator decides with its HEAD ([`crate::replicator::Event::HistoryCheck`]),
     /// and the fill sends its HEAD again after the recheck backoff: a re-key leaves the binding's
