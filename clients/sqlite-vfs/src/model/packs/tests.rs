@@ -320,7 +320,7 @@ proptest! {
         for (n, seed) in steps.into_iter().enumerate() {
             let body = vec![seed; 1 + usize::from(seed)];
             let (_, ids) = batch(&mut server, n as u64 + 1, &[&body]);
-            if seed % 2 == 0 { expected.retain(|_, bytes| bytes.first().is_some_and(|b| b % 2 == 0)); }
+            if seed.is_multiple_of(2) { expected.retain(|_, bytes| bytes.first().is_some_and(|b| b.is_multiple_of(2))); }
             expected.insert(ids[0].clone(), body);
             let request = commit(&mut server, offset + 1, (offset > 0).then_some(offset), expected.keys().cloned().collect());
             prop_assert_eq!(server.handle(PATH, &request).status, 204);
@@ -329,4 +329,66 @@ proptest! {
             prop_assert_eq!(server.streams[PATH].snapshot.as_ref().unwrap().packs.len(), expected.len());
         }
     }
+}
+
+#[test]
+fn pack_lookup_range_and_incarnation_refusals_keep_their_order() {
+    let mut server = server(false);
+    let (_, ids) = batch(&mut server, 1, &[b"bytes"]);
+    let publish = commit(&mut server, 1, None, ids.clone());
+    assert_eq!(server.handle(PATH, &publish).status, 204);
+    let stale = server.token(PATH).unwrap();
+    server
+        .history_event(crate::model::HistoryEvent::NewHistory)
+        .unwrap();
+    let mut request = Request::new(
+        Method::Get,
+        Target::ImmutablePack(ImmutablePack {
+            incarnation: stale,
+            pack: ids[0].clone(),
+        }),
+    );
+    request.range = Some(ByteRange::From { first: 5 });
+    assert_eq!(server.handle(PATH, &request).status, 416);
+    request.range = None;
+    assert_eq!(server.handle(PATH, &request).status, 412);
+    request.target = Target::ImmutablePack(ImmutablePack {
+        incarnation: stale,
+        pack: PackId::new("missing").unwrap(),
+    });
+    assert_eq!(server.handle(PATH, &request).status, 404);
+}
+
+#[test]
+fn inline_pending_and_published_bytes_apply_the_shared_bound() {
+    let mut server = server(false);
+    let limit = ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES as usize;
+    let payload = vec![0x5a; limit];
+    let (_, ids) = batch(&mut server, 1, &[&payload]);
+    let extra = part(&mut server, b"x");
+    let request = Request {
+        pack_batch: Some(PackBatchKey::new(format!("{:032x}", 2)).unwrap()),
+        body: Arc::from(
+            PackBatchManifest::new(vec![vec![extra]])
+                .unwrap()
+                .render()
+                .into_bytes(),
+        ),
+        ..Request::new(Method::Put, Target::PackBatch)
+    };
+    let refused = server.handle(PATH, &request);
+    assert_eq!(refused.status, 413);
+    assert_eq!(
+        ursula_headers::PendingPacksLimit::parse(413, headers(&refused)).unwrap(),
+        Some(ursula_headers::PendingPacksLimit::Bytes(limit as u64))
+    );
+    let publish = commit(&mut server, 1, None, ids);
+    let refused = server.handle(PATH, &publish);
+    assert_eq!(refused.status, 413);
+    assert_eq!(
+        ursula_headers::SizeLimit::parse(413, headers(&refused)).unwrap(),
+        Some(ursula_headers::SizeLimit::PackedSnapshot(limit as u64))
+    );
+    assert!(server.streams[PATH].snapshot.is_none());
+    assert_eq!(server.streams[PATH].packs.pending.len(), 1);
 }
