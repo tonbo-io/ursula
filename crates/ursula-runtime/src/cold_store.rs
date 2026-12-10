@@ -2447,20 +2447,23 @@ mod tests {
                 raft_group_id: GC_GROUP
             })
         );
-        assert!(gc_check(GC_BUCKET, &super::new_snapshot_pack_path(&stream, 2, 7)).is_err());
+        assert!(matches!(
+            gc_check(GC_BUCKET, &super::new_snapshot_pack_path(&stream, 2, 7)),
+            Err(super::ColdGcRefusal::ForeignPath { .. })
+        ));
         for bad in [
             name.replace(".bin", ".part"),
             name.replacen('-', "", 1),
             name.replace(".bin", ".bin/other"),
         ] {
             assert!(!super::is_cold_pack_file_name(&bad));
-            assert!(
+            assert!(matches!(
                 gc_check(
                     GC_BUCKET,
                     &format!("{}{bad}", super::cold_pack_dir(GC_BUCKET, GC_GROUP.0))
-                )
-                .is_err()
-            );
+                ),
+                Err(super::ColdGcRefusal::ForeignPath { .. })
+            ));
         }
     }
 

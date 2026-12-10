@@ -889,10 +889,17 @@ mod tests {
     use super::part_staged_ms;
 
     #[test]
-    fn a_pack_is_named_by_its_object_and_a_part_by_its_time() {
-        assert_eq!(
-            pack_id_of("b/s/external/0000000000000000000000000000beef-0123456789abcdef.bin"),
-            "0000000000000000000000000000beef-0123456789abcdef"
+    fn a_pack_id_fits_the_protocol_and_a_part_carries_its_time() {
+        let stream = ursula_shard::BucketStreamId::new("b", "s");
+        let first = ursula_runtime::new_snapshot_pack_path(&stream, 1, 7);
+        let second = ursula_runtime::new_snapshot_pack_path(&stream, 1, 7);
+        let first_id = pack_id_of(&first);
+        ursula_headers::PackId::new(first_id.clone())
+            .expect("physical names yield protocol-sized ids");
+        assert_ne!(
+            first_id,
+            pack_id_of(&second),
+            "independent attempts have independent logical ids"
         );
         let id = format!("{:032x}-{:016x}.part", 1_700_000_000_123_456_789_u128, 7);
         assert_eq!(part_staged_ms(&id), Some(1_700_000_000_123));
