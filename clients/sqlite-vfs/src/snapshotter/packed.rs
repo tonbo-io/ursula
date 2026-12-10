@@ -39,6 +39,8 @@ use crate::codec::packed_snapshot::Segment;
 use crate::codec::packed_snapshot::segment_count;
 use crate::codec::page_map::PageMap;
 use crate::codec::snapshot::SnapshotFields;
+use crate::log;
+use crate::log::Level;
 use crate::wire::Answer;
 use crate::wire::Method;
 use crate::wire::Request;
@@ -582,18 +584,24 @@ pub(crate) fn publish_cached(
     if result.is_err() {
         discard_staged(remote);
     }
-    // The packs a published index names are visible; the server skips them anyway.
+    // The packs a published index names are visible; the server skips them anyway. A
+    // superseded attempt's own index was never published: none of its packs are.
     let visible = match &result {
-        Ok(published) => published
-            .index
-            .as_ref()
-            .map(|index| index.packs.packs().iter().cloned().collect())
-            .unwrap_or_default(),
-        Err(_failed) => BTreeSet::new(),
+        Ok(Published {
+            outcome: Outcome::Published { .. },
+            index: Some(index),
+            ..
+        }) => index.packs.packs().iter().cloned().collect(),
+        _ => BTreeSet::new(),
     };
     let released = minted.release(remote, &visible);
     let published = result?;
-    released?;
+    // The snapshot is published either way; ids the file still holds go with the next attempt.
+    if let Err(failure) = released {
+        log::emit(Level::Warn, "snapshot_packs_release_failed", &[(
+            "error", &failure,
+        )]);
+    }
     Ok(published)
 }
 

@@ -689,6 +689,8 @@ fn a_publish_behind_a_later_snapshot_is_superseded() {
         "a superseded publish confirms nothing"
     );
     assert_eq!(retention(&world), (0, Some(5)));
+    // Its own index was never published: the packs it minted go back.
+    assert_eq!(world.server.lock().unwrap().pending_packs(PATH), 0);
 }
 
 /// Records every request; refuses every packed commit (`403`) while `refuse_commits`, and gets

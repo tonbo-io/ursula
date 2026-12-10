@@ -791,3 +791,28 @@ fn a_release_names_one_to_the_pending_bound_of_pack_ids() {
     }
     assert_eq!(pending_ids(&machine), vec!["p1".to_owned()]);
 }
+
+/// The `Stream-Incarnation` precondition is checked at apply: a release
+/// proposed against another incarnation frees nothing.
+#[test]
+fn a_release_of_another_incarnation_frees_nothing() {
+    let mut machine = fresh_machine();
+    stage(
+        &mut machine,
+        &key(1),
+        vec![object_pack("p1", 7)],
+        LATE_PART_MS,
+        20,
+    );
+    let current = machine.stream_incarnation(&stream()).unwrap();
+    let response = machine.apply(StreamCommand::IfIncarnation {
+        incarnation: current.wrapping_add(1),
+        command: Box::new(StreamCommand::ReleasePendingPacks {
+            stream_id: stream(),
+            pack_ids: vec!["p1".to_owned()],
+            now_ms: 30,
+        }),
+    });
+    assert_eq!(code(&response), Some(StreamErrorCode::IncarnationMismatch));
+    assert_eq!(pending_ids(&machine), vec!["p1".to_owned()]);
+}

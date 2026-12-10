@@ -1,5 +1,5 @@
 //! The pack ids publish attempts minted that no published snapshot is known to name
-//! (docs/architecture/packed-snapshots.md, Releasing pending packs). They live in one file of a
+//! (docs/architecture/packed-snapshots.md, Pack release). They live in one file of a
 //! fixed name in the spool directory, one line per pack: `<incarnation> <pack id> <stream>`. A
 //! line names the stream and the incarnation it was minted under, and only lines of this stream
 //! and incarnation are ever released. Any other line is dropped unsent, since a stream's other
@@ -9,7 +9,7 @@
 //! release sends the lines' ids (`DELETE {stream}/snapshot/packs`) and rewrites the file only
 //! after the answer, keeping the ids that got none. A crash between the answer and the rewrite
 //! sends them again; the server skips ids that are no longer pending. A definite refusal (`412`
-//! after the incarnation moved, `404`, any other) drops them too, so no id is sent forever. The
+//! after the incarnation moved, `404`, any other but `401`) drops them too, so no id is sent forever. The
 //! server orders a release and a commit naming the same pack: either the commit applies first
 //! and the pack is visible, which the release skips, or the release does and the commit is
 //! refused.
@@ -71,6 +71,7 @@ impl<'a> Minted<'a> {
 
     /// Adds `id`, durably.
     pub(crate) fn record(&self, id: &PackId) -> Result<(), SnapshotFailure> {
+        let created = !self.path.exists();
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -79,7 +80,11 @@ impl<'a> Minted<'a> {
             .map_err(io("open", &self.path))?;
         file.write_all(self.line(id).as_bytes())
             .map_err(io("write", &self.path))?;
-        file.sync_data().map_err(io("sync", &self.path))
+        file.sync_data().map_err(io("sync", &self.path))?;
+        if created {
+            crate::replog::sync_dir(self.dir).map_err(io("sync", self.dir))?;
+        }
+        Ok(())
     }
 
     fn line(&self, id: &PackId) -> String {
@@ -140,7 +145,8 @@ impl<'a> Minted<'a> {
         file.write_all(body.as_bytes())
             .map_err(io("write", &next))?;
         file.sync_data().map_err(io("sync", &next))?;
-        std::fs::rename(&next, &self.path).map_err(io("rename", &self.path))
+        std::fs::rename(&next, &self.path).map_err(io("rename", &self.path))?;
+        crate::replog::sync_dir(self.dir).map_err(io("sync", self.dir))
     }
 
     /// Releases every recorded id of this stream and incarnation but those in `visible`, which a
@@ -192,6 +198,8 @@ fn send(remote: &Remote<'_>, ids: &[PackId]) -> bool {
             }
             true
         }
+        // Credentials that lapsed decide nothing: the ids go with the next attempt.
+        Some(WriteOutcome::Refused(_code)) if answer.status == 401 => false,
         Some(WriteOutcome::Refused(code)) => {
             log::emit(Level::Warn, "snapshot_packs_release_refused", &[
                 ("status", &answer.status),
