@@ -335,7 +335,8 @@ def _plan(
             or page_fetch_ms <= 0
         ):
             raise invalid(
-                f"page_fetch_ms must be a positive whole number of milliseconds, not {page_fetch_ms!r}"
+                "page_fetch_ms must be a positive whole number of milliseconds, "
+                f"not {page_fetch_ms!r}"
             )
         settings["page_fetch_ms"] = page_fetch_ms
     if flag("recreate", recreate):
