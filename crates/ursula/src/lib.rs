@@ -4692,7 +4692,7 @@ impl PublishTarget {
                     && err.stream_error_code() == Some(StreamErrorCode::SnapshotTooLarge) =>
             {
                 limits::size_refusal(ursula_headers::SizeLimit::PackedSnapshot(
-                    ursula_headers::MAX_PACKED_SNAPSHOT_BYTES,
+                    limits::packed_snapshot_bytes(state.runtime.has_cold_store()),
                 ))
             }
             Err(err) => runtime_error_after_body(state, err),

@@ -2041,18 +2041,21 @@ impl GroupEngine for RaftGroupEngine {
         _placement: ShardPlacement,
     ) -> ursula_runtime::GroupStagePacksFuture<'a> {
         Box::pin(async move {
-            let command = StreamCommand::from(request.clone());
-            if let Some(response) = self.forward_write_to_leader_if_follower(command).await? {
+            let stream_id = request.stream_id.clone();
+            let now_ms = request.now_ms;
+            let upload = request.upload.clone();
+            let command = StreamCommand::from(request);
+            if !self.leads()
+                && let Some(response) = self
+                    .forward_write_to_leader_if_follower(command.clone())
+                    .await?
+            {
                 return ursula_runtime::StagePacksResponse::try_from(response);
             }
-            self.ensure_stream_access(request.stream_id.clone(), request.now_ms, false)
-                .await?;
-            let response = match request.upload.clone() {
-                Some(upload) => {
-                    self.write_upload(StreamCommand::from(request), &upload)
-                        .await?
-                }
-                None => self.write(StreamCommand::from(request)).await?,
+            self.ensure_stream_access(stream_id, now_ms, false).await?;
+            let response = match upload {
+                Some(upload) => self.write_upload(command, &upload).await?,
+                None => self.write(command).await?,
             };
             ursula_runtime::StagePacksResponse::try_from(response)
         })

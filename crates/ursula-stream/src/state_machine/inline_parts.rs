@@ -87,9 +87,12 @@ impl StreamStateMachine {
                             })
                             .cloned()
                             .ok_or_else(|| {
-                                StreamResponse::error(
+                                StreamResponse::error_with_context(
                                     StreamErrorCode::SnapshotPartNotFound,
                                     "snapshot part is absent or expired",
+                                    vec![StreamErrorContext::SnapshotPart {
+                                        part_id: id.clone(),
+                                    }],
                                 )
                             })
                     })

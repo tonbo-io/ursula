@@ -190,6 +190,7 @@ fn stream_refusals() -> Vec<StreamRefusal> {
             seq: "seq".to_owned(),
         },
         StreamErrorContext::RetryAfterMs { .. } => StreamErrorContext::RetryAfterMs { ms: 300_001 },
+        StreamErrorContext::SnapshotPart { .. } => StreamErrorContext::SnapshotPart { part_id: "part-id".to_owned() },
         StreamErrorContext::StagedPartBytes => StreamErrorContext::StagedPartBytes,
         StreamErrorContext::PendingPackBytes => StreamErrorContext::PendingPackBytes,
     });

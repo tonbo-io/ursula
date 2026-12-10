@@ -104,7 +104,47 @@ async fn get(app: &Router, uri: &str, range: Option<&str>) -> Response {
 /// The contract of a packed snapshot from staged parts to pack reads.
 #[tokio::test]
 async fn a_packed_snapshot_publishes_from_a_batch_and_reads_its_packs() {
-    let app = cold_app();
+    packed_flow(cold_app(), None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_packs_survive_a_real_raft_restart() {
+    let root = crate::tests::TestWalRoot::new();
+    let registry = ursula_raft::RaftGroupHandleRegistry::default();
+    let wal = ursula_raft::RaftWal::start(
+        root.path(),
+        ursula_config::WalFsync::Never,
+        &ursula_shard::StaticShardMap::new(1, 1).unwrap(),
+    )
+    .unwrap();
+    let factory =
+        ursula_raft::PlacedRaftGroupEngineFactory::single_node(wal.clone(), registry.clone(), 1);
+    let runtime =
+        ShardRuntime::spawn_with_engine_factory(RuntimeConfig::new(1, 1), factory).unwrap();
+    runtime.warm_all_groups().await.unwrap();
+    wait_leader(&registry).await;
+    let app = router_with_http_state(HttpState::with_raft_cluster(
+        runtime.clone(),
+        registry.clone(),
+    ));
+    packed_flow(app, Some((&runtime, &registry))).await;
+    crate::tests::shutdown_test_wal(&runtime, &wal).await;
+}
+
+async fn wait_leader(registry: &ursula_raft::RaftGroupHandleRegistry) {
+    registry
+        .get(ursula_shard::RaftGroupId(0))
+        .unwrap()
+        .wait(Some(std::time::Duration::from_secs(5)))
+        .current_leader(1, "single voter leads")
+        .await
+        .unwrap();
+}
+
+async fn packed_flow(
+    app: Router,
+    recovery: Option<(&ShardRuntime, &ursula_raft::RaftGroupHandleRegistry)>,
+) {
     let created = send(
         &app,
         Request::put(STREAM)
@@ -118,13 +158,24 @@ async fn a_packed_snapshot_publishes_from_a_batch_and_reads_its_packs() {
     let head = StreamHead::parse(pairs(&head)).expect("head");
     assert_eq!(
         head.max_packed_snapshot_bytes(),
-        Some(MAX_PACKED_SNAPSHOT_BYTES)
+        Some(if recovery.is_some() {
+            ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES
+        } else {
+            MAX_PACKED_SNAPSHOT_BYTES
+        })
     );
     let token = head.incarnation();
 
     let first = stage(&app, b"hello ").await;
     let second = stage(&app, b"world").await;
     let third = stage(&app, b"xyz").await;
+    if let Some((runtime, registry)) = recovery {
+        runtime
+            .restart_group_engine(ursula_shard::RaftGroupId(0))
+            .await
+            .unwrap();
+        wait_leader(registry).await;
+    }
     let body = format!("pack 2\n{first}\n{second}\npack 1\n{third}\n");
     let staged = batch(&app, &body).await;
     assert_eq!(staged.status(), StatusCode::CREATED);
@@ -198,6 +249,22 @@ async fn a_packed_snapshot_publishes_from_a_batch_and_reads_its_packs() {
     assert_eq!(header(&immutable, names::STREAM_SNAPSHOT_OFFSET), None);
     assert_eq!(body_of(immutable).await, b"xyz");
 
+    for uri in [
+        &pack_uri,
+        &format!("{STREAM}/incarnation/{token}/pack/{}", kept.encoded()),
+    ] {
+        let full = get(&app, uri, None).await;
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(body_of(full).await, b"hello world");
+        let ranged = get(&app, uri, Some("bytes=0-4")).await;
+        assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body_of(ranged).await, b"hello");
+        assert_eq!(
+            get(&app, uri, Some("bytes=99-100")).await.status(),
+            StatusCode::RANGE_NOT_SATISFIABLE
+        );
+    }
+
     // A pack the latest snapshot does not list.
     let missing = get(&app, &format!("{STREAM}/snapshot/3/pack/nope"), None).await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
@@ -223,6 +290,56 @@ async fn a_packed_snapshot_publishes_from_a_batch_and_reads_its_packs() {
             retry_after_secs: None
         })
     );
+    // A supersede keeps one pack and releases the other in either storage mode.
+    assert_eq!(
+        send(
+            &app,
+            Request::post(STREAM)
+                .header(CONTENT_TYPE, OCTET)
+                .body(Body::from("d"))
+                .unwrap()
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    let next_index = PackTrailer::new(vec![kept.clone()]).unwrap().render();
+    let index_part = stage(&app, &next_index).await;
+    let mut next_digest = SnapshotDigest::new(OCTET);
+    next_digest.update(&next_index);
+    let next = send(
+        &app,
+        Request::put(format!("{STREAM}/snapshot/4"))
+            .header(CONTENT_TYPE, OCTET)
+            .header(names::STREAM_SNAPSHOT_PACKS, "1")
+            .header(names::STREAM_SNAPSHOT_BASE, "3")
+            .header(names::STREAM_SNAPSHOT_DIGEST, next_digest.finalize())
+            .body(Body::from(format!("index 1\n{index_part}\n")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(next.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        get(
+            &app,
+            &format!("{STREAM}/snapshot/4/pack/{}", kept.encoded()),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(
+            &app,
+            &format!("{STREAM}/incarnation/{token}/pack/{}", last.encoded()),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(batch(&app, &body).await.status(), StatusCode::CONFLICT);
     // Pack ids are the server's, never reused.
     assert!(ids.iter().all(|id| PackId::new(id.as_str()).is_ok()));
 }

@@ -283,6 +283,9 @@ pub enum StreamErrorContext {
     /// pack bytes, not their number.
     PendingPackBytes,
     StagedPartBytes,
+    SnapshotPart {
+        part_id: String,
+    },
 }
 
 /// What closed an epoch, the `by` of `epoch-closed`.
