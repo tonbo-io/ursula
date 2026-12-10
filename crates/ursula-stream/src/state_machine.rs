@@ -137,6 +137,9 @@ pub use self::packs::MAX_PENDING_PACKS;
 pub use self::packs::MAX_SNAPSHOT_PACKS;
 pub use self::packs::PACK_BATCH_FLOOR_MARGIN_MS;
 pub use self::packs::PENDING_PACK_TTL_MS;
+mod inline_parts;
+#[cfg(test)]
+mod inline_parts_tests;
 mod lifecycle;
 mod packs;
 mod persist;
@@ -250,6 +253,7 @@ struct StreamSlot {
     /// Pending packs, batch receipts and the consumed ring of packed
     /// snapshots.
     packs: crate::model::StreamPackState,
+    inline_parts: std::collections::BTreeMap<String, crate::model::InlineSnapshotPart>,
     producers: HashMap<String, ProducerState>,
     /// The highest epoch of any producer record the stream retired: its
     /// epoch floor (#581 section 2.3). `None` when it never retired one.
@@ -615,6 +619,21 @@ impl StreamStateMachine {
                 expected_incarnation,
                 None,
             ),
+            StreamCommand::StageInlineSnapshotPart {
+                stream_id,
+                part_id,
+                payload,
+                staged_at_ms,
+                now_ms,
+            } => self.stage_inline_snapshot_part(stream_id, part_id, payload, staged_at_ms, now_ms),
+            StreamCommand::RemoveInlineSnapshotParts {
+                stream_id,
+                part_ids,
+                now_ms,
+            } => self.remove_inline_snapshot_parts(stream_id, part_ids, now_ms),
+            StreamCommand::ExpireInlineSnapshotParts { stream_id, now_ms } => {
+                self.expire_inline_snapshot_parts(stream_id, now_ms)
+            }
             StreamCommand::StagePacks {
                 stream_id,
                 batch,

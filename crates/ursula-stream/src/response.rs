@@ -66,6 +66,13 @@ pub enum StreamResponse {
     PacksStaged {
         pack_ids: Vec<String>,
     },
+    InlineSnapshotPartStaged,
+    InlineSnapshotPartsRemoved {
+        removed: u64,
+    },
+    InlineSnapshotPartsExpired {
+        expired: u64,
+    },
     /// The pending packs a sweep released.
     PendingPacksExpired {
         released: u64,
@@ -224,6 +231,12 @@ pub enum StreamErrorCode {
     PackBatchConsumed,
     /// A stream's pending packs would exceed their bound.
     PendingPacksLimit,
+    /// A stream's replicated staged parts would exceed their count or byte bound.
+    StagedPartsLimit,
+    /// An immutable part id was repeated with different bytes.
+    SnapshotPartConflict,
+    /// A requested part is absent or past its original expiry.
+    SnapshotPartNotFound,
     /// A packed snapshot's index and packs would exceed their bound
     /// (`Ursula-Max-Packed-Snapshot-Bytes`).
     SnapshotTooLarge,
@@ -269,6 +282,7 @@ pub enum StreamErrorContext {
     /// A [`StreamErrorCode::PendingPacksLimit`] refusal for the pending
     /// pack bytes, not their number.
     PendingPackBytes,
+    StagedPartBytes,
 }
 
 /// What closed an epoch, the `by` of `epoch-closed`.

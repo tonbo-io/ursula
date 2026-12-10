@@ -486,6 +486,61 @@ pub struct PackedPublishRequest {
     pub digest: String,
 }
 
+/// Resolves a bounded exact selection after a linearizable admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadInlineSnapshotPartsRequest {
+    pub stream_id: BucketStreamId,
+    pub incarnation: u64,
+    /// None selects all ids for discard; an empty list reads only counts.
+    pub part_ids: Option<Vec<String>>,
+    pub now_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageInlineSnapshotPartRequest {
+    pub stream_id: BucketStreamId,
+    pub incarnation: u64,
+    pub part_id: String,
+    pub payload: Bytes,
+    pub staged_at_ms: u64,
+    pub now_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoveInlineSnapshotPartsRequest {
+    pub stream_id: BucketStreamId,
+    pub incarnation: u64,
+    pub part_ids: Vec<String>,
+    pub now_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageInlineSnapshotPartResponse {
+    pub placement: ShardPlacement,
+    pub group_commit_index: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveInlineSnapshotPartsResponse {
+    pub placement: ShardPlacement,
+    pub group_commit_index: u64,
+    pub removed: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpireInlineSnapshotPartsResponse {
+    pub placement: ShardPlacement,
+    pub group_commit_index: u64,
+    pub expired: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpirePendingPacksResponse {
+    pub placement: ShardPlacement,
+    pub group_commit_index: u64,
+    pub released: u64,
+}
+
 /// A pack batch (extensions Section 2.6): the packs the leader assembled
 /// from a batch's staged parts, proposed as `StagePacks`.
 #[derive(Debug, Clone, PartialEq, Eq)]

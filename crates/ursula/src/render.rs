@@ -227,6 +227,9 @@ pub(crate) fn stream_error_answer(code: StreamErrorCode) -> (StatusCode, ErrorCo
         StreamErrorCode::ImportConflict => (S::CONFLICT, ErrorCode::ImportConflict),
         StreamErrorCode::ImportInvalid => (S::BAD_REQUEST, ErrorCode::ImportInvalid),
         StreamErrorCode::PackBatchConsumed => (S::CONFLICT, ErrorCode::PackBatchConsumed),
+        StreamErrorCode::StagedPartsLimit => (S::TOO_MANY_REQUESTS, ErrorCode::StagedPartsLimit),
+        StreamErrorCode::SnapshotPartConflict => (S::CONFLICT, ErrorCode::InvalidPartsCommit),
+        StreamErrorCode::SnapshotPartNotFound => (S::BAD_REQUEST, ErrorCode::UnknownPart),
         StreamErrorCode::PendingPacksLimit => (S::PAYLOAD_TOO_LARGE, ErrorCode::PendingPacksLimit),
         StreamErrorCode::SnapshotTooLarge => (S::PAYLOAD_TOO_LARGE, ErrorCode::SnapshotTooLarge),
         // Only the history driver proposes the event: a server fault.

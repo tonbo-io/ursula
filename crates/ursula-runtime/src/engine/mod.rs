@@ -183,6 +183,40 @@ impl<T> GroupReadRoute<T> {
 }
 pub type GroupPublishSnapshotFuture<'a> =
     Pin<Box<dyn Future<Output = Result<PublishSnapshotResponse, GroupEngineError>> + Send + 'a>>;
+pub type GroupReadInlineSnapshotPartsFuture<'a> = Pin<
+    Box<
+        dyn Future<Output = Result<ursula_stream::InlineSnapshotParts, GroupEngineError>>
+            + Send
+            + 'a,
+    >,
+>;
+pub type GroupStageInlineSnapshotPartFuture<'a> = Pin<
+    Box<
+        dyn Future<
+                Output = Result<crate::request::StageInlineSnapshotPartResponse, GroupEngineError>,
+            > + Send
+            + 'a,
+    >,
+>;
+pub type GroupRemoveInlineSnapshotPartsFuture<'a> = Pin<
+    Box<
+        dyn Future<
+                Output = Result<
+                    crate::request::RemoveInlineSnapshotPartsResponse,
+                    GroupEngineError,
+                >,
+            > + Send
+            + 'a,
+    >,
+>;
+pub type GroupInlineSnapshotPartUsageFuture<'a> = Pin<
+    Box<
+        dyn Future<
+                Output = Result<Option<std::collections::BTreeMap<String, u64>>, GroupEngineError>,
+            > + Send
+            + 'a,
+    >,
+>;
 pub type GroupStagePacksFuture<'a> = Pin<
     Box<
         dyn Future<Output = Result<crate::request::StagePacksResponse, GroupEngineError>>
@@ -288,6 +322,10 @@ pub enum GroupWriteResponse {
     /// A `Sweep` entry of the leader's group sweep applied.
     Sweep(crate::request::SweepResponse),
     /// A pack batch's packs are pending (extensions Section 2.6).
+    StageInlineSnapshotPart(crate::request::StageInlineSnapshotPartResponse),
+    RemoveInlineSnapshotParts(crate::request::RemoveInlineSnapshotPartsResponse),
+    ExpireInlineSnapshotParts(crate::request::ExpireInlineSnapshotPartsResponse),
+    ExpirePendingPacks(crate::request::ExpirePendingPacksResponse),
     StagePacks(crate::request::StagePacksResponse),
 }
 
@@ -342,6 +380,10 @@ group_write_responses! {
     DeferColdGc(DeferColdGcResponse),
     OffloadColdRefs(crate::cold_refs::OffloadStreamColdRefsResponse),
     Sweep(crate::request::SweepResponse),
+    StageInlineSnapshotPart(crate::request::StageInlineSnapshotPartResponse),
+    RemoveInlineSnapshotParts(crate::request::RemoveInlineSnapshotPartsResponse),
+    ExpireInlineSnapshotParts(crate::request::ExpireInlineSnapshotPartsResponse),
+    ExpirePendingPacks(crate::request::ExpirePendingPacksResponse),
     StagePacks(crate::request::StagePacksResponse),
 }
 
@@ -503,8 +545,39 @@ pub trait GroupEngine: Send + 'static {
         Box::pin(async { Err(unsupported(EngineOperation::PublishSnapshot)) })
     }
 
+    fn read_inline_snapshot_parts<'a>(
+        &'a mut self,
+        _request: crate::request::ReadInlineSnapshotPartsRequest,
+        _placement: ShardPlacement,
+    ) -> GroupReadInlineSnapshotPartsFuture<'a> {
+        Box::pin(async { Err(unsupported(EngineOperation::ReadInlineSnapshotParts)) })
+    }
+
+    fn stage_inline_snapshot_part<'a>(
+        &'a mut self,
+        _request: crate::request::StageInlineSnapshotPartRequest,
+        _placement: ShardPlacement,
+    ) -> GroupStageInlineSnapshotPartFuture<'a> {
+        Box::pin(async { Err(unsupported(EngineOperation::StageInlineSnapshotPart)) })
+    }
+
+    fn remove_inline_snapshot_parts<'a>(
+        &'a mut self,
+        _request: crate::request::RemoveInlineSnapshotPartsRequest,
+        _placement: ShardPlacement,
+    ) -> GroupRemoveInlineSnapshotPartsFuture<'a> {
+        Box::pin(async { Err(unsupported(EngineOperation::RemoveInlineSnapshotParts)) })
+    }
+
     /// A pack batch's packs become pending (extensions Section 2.6): the
     /// replicated `StagePacks`, fenced by the packs' upload.
+    fn inline_snapshot_part_usage<'a>(
+        &'a mut self,
+        _placement: ShardPlacement,
+    ) -> GroupInlineSnapshotPartUsageFuture<'a> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn stage_packs<'a>(
         &'a mut self,
         _request: crate::request::StagePacksRequest,

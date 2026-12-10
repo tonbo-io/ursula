@@ -416,6 +416,15 @@ fn stream_to_proto(
         }),
         usage: Some(usage_to_proto(usage)),
         packs: (!entry.packs.is_empty()).then(|| pack_state_to_proto(entry.packs)),
+        inline_parts: entry
+            .inline_parts
+            .into_iter()
+            .map(|part| proto::InlineSnapshotPartV1 {
+                id: part.id,
+                payload: part.payload,
+                staged_at_ms: part.staged_at_ms,
+            })
+            .collect(),
     })
 }
 
@@ -459,6 +468,15 @@ fn stream_from_proto(
             history: inherited.history,
             offset: inherited.offset,
         }),
+        inline_parts: entry
+            .inline_parts
+            .into_iter()
+            .map(|part| ursula_stream::InlineSnapshotPart {
+                id: part.id,
+                payload: part.payload,
+                staged_at_ms: part.staged_at_ms,
+            })
+            .collect(),
         packs: entry
             .packs
             .map(pack_state_from_proto)

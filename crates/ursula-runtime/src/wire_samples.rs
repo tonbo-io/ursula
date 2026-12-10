@@ -77,6 +77,18 @@ use crate::TouchStreamAccessResponse;
 use crate::WriteHotBacklog;
 use crate::engine::every;
 
+fn inline_part() -> ursula_stream::InlineSnapshotPart {
+    let staged_at_ms = 1_700_000_000_021_u64;
+    ursula_stream::InlineSnapshotPart {
+        id: format!(
+            "{:032x}-0000000000000022.part",
+            u128::from(staged_at_ms).saturating_mul(1_000_000)
+        ),
+        payload: Bytes::from_static(&[0x80, 0xfe, 0x23]),
+        staged_at_ms,
+    }
+}
+
 const NOW_MS: u64 = 1_700_000_000_000;
 const HISTORY: u64 = 0x0fed_cba9_8765_4321;
 const PREVIOUS_HISTORY: u64 = 0x0123_4567_89ab_cdef;
@@ -242,6 +254,9 @@ pub fn stream_commands() -> Vec<StreamCommand> {
             now_ms: 1_700_000_000_005,
             expected_incarnation: Some(INCARNATION),
         },
+        StreamCommand::StageInlineSnapshotPart { .. } => StreamCommand::StageInlineSnapshotPart { stream_id: stream(), part_id: inline_part().id, payload: inline_part().payload, staged_at_ms: inline_part().staged_at_ms, now_ms: 1_700_000_000_024 },
+        StreamCommand::RemoveInlineSnapshotParts { .. } => StreamCommand::RemoveInlineSnapshotParts { stream_id: stream(), part_ids: vec![inline_part().id], now_ms: 1_700_000_000_025 },
+        StreamCommand::ExpireInlineSnapshotParts { .. } => StreamCommand::ExpireInlineSnapshotParts { stream_id: stream(), now_ms: 1_700_086_400_026 },
         StreamCommand::StagePacks { .. } => StreamCommand::StagePacks {
             stream_id: stream(),
             batch: BATCH.to_owned(),
@@ -496,6 +511,10 @@ pub fn group_write_responses() -> Vec<GroupWriteResponse> {
             retired: 5,
             group_commit_index: 57,
         }),
+        GroupWriteResponse::StageInlineSnapshotPart(_) => GroupWriteResponse::StageInlineSnapshotPart(crate::StageInlineSnapshotPartResponse { placement: placement(), group_commit_index: 60,  }),
+        GroupWriteResponse::RemoveInlineSnapshotParts(_) => GroupWriteResponse::RemoveInlineSnapshotParts(crate::RemoveInlineSnapshotPartsResponse { placement: placement(), group_commit_index: 61, removed: 2, }),
+        GroupWriteResponse::ExpireInlineSnapshotParts(_) => GroupWriteResponse::ExpireInlineSnapshotParts(crate::ExpireInlineSnapshotPartsResponse { placement: placement(), group_commit_index: 62, expired: 3, }),
+        GroupWriteResponse::ExpirePendingPacks(_) => GroupWriteResponse::ExpirePendingPacks(crate::ExpirePendingPacksResponse { placement: placement(), group_commit_index: 63, released: 4, }),
         GroupWriteResponse::StagePacks(_) => {
             GroupWriteResponse::StagePacks(crate::request::StagePacksResponse {
                 placement: placement(),
@@ -667,6 +686,7 @@ fn full_stream() -> StreamSnapshotEntry {
             .into(),
             batch_floor_ms: Some(1_700_000_065_000),
         },
+        inline_parts: vec![inline_part()],
         producer_states: vec![ProducerSnapshot {
             producer_id: "writer".to_owned(),
             epoch: 2,
@@ -852,6 +872,31 @@ fn vary_command_by(command: StreamCommand, mask: &mut Mask) -> StreamCommand {
             now_ms,
             expected_incarnation: mask.keep(expected_incarnation),
         },
+        StreamCommand::StageInlineSnapshotPart {
+            stream_id,
+            part_id,
+            payload,
+            staged_at_ms,
+            now_ms,
+        } => StreamCommand::StageInlineSnapshotPart {
+            stream_id,
+            part_id,
+            payload,
+            staged_at_ms,
+            now_ms,
+        },
+        StreamCommand::RemoveInlineSnapshotParts {
+            stream_id,
+            part_ids,
+            now_ms,
+        } => StreamCommand::RemoveInlineSnapshotParts {
+            stream_id,
+            part_ids,
+            now_ms,
+        },
+        StreamCommand::ExpireInlineSnapshotParts { stream_id, now_ms } => {
+            StreamCommand::ExpireInlineSnapshotParts { stream_id, now_ms }
+        }
         StreamCommand::StagePacks {
             stream_id,
             batch,
@@ -1231,6 +1276,18 @@ pub fn vary_response(response: GroupWriteResponse, mask: u64) -> GroupWriteRespo
             retired,
             group_commit_index,
         }),
+        GroupWriteResponse::StageInlineSnapshotPart(response) => {
+            GroupWriteResponse::StageInlineSnapshotPart(response)
+        }
+        GroupWriteResponse::RemoveInlineSnapshotParts(response) => {
+            GroupWriteResponse::RemoveInlineSnapshotParts(response)
+        }
+        GroupWriteResponse::ExpireInlineSnapshotParts(response) => {
+            GroupWriteResponse::ExpireInlineSnapshotParts(response)
+        }
+        GroupWriteResponse::ExpirePendingPacks(response) => {
+            GroupWriteResponse::ExpirePendingPacks(response)
+        }
         GroupWriteResponse::StagePacks(response) => GroupWriteResponse::StagePacks(response),
     }
 }
@@ -1335,6 +1392,7 @@ fn vary_stream_by(stream: StreamSnapshotEntry, mask: &mut Mask) -> StreamSnapsho
         retained_offset,
         visible_snapshot,
         packs,
+        inline_parts,
         producer_states,
         retired_epoch_watermark,
         history,
@@ -1380,6 +1438,7 @@ fn vary_stream_by(stream: StreamSnapshotEntry, mask: &mut Mask) -> StreamSnapsho
             batch_floor_ms: mask.keep(packs.batch_floor_ms),
             ..packs
         },
+        inline_parts,
         producer_states: producer_states
             .into_iter()
             .map(|producer| ProducerSnapshot {

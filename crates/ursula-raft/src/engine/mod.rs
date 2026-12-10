@@ -1973,6 +1973,68 @@ impl GroupEngine for RaftGroupEngine {
         })
     }
 
+    fn stage_inline_snapshot_part<'a>(
+        &'a mut self,
+        request: ursula_runtime::StageInlineSnapshotPartRequest,
+        _placement: ShardPlacement,
+    ) -> ursula_runtime::GroupStageInlineSnapshotPartFuture<'a> {
+        Box::pin(async move {
+            ursula_runtime::StageInlineSnapshotPartResponse::try_from(
+                self.write(StreamCommand::from(request)).await?,
+            )
+        })
+    }
+
+    fn remove_inline_snapshot_parts<'a>(
+        &'a mut self,
+        request: ursula_runtime::RemoveInlineSnapshotPartsRequest,
+        _placement: ShardPlacement,
+    ) -> ursula_runtime::GroupRemoveInlineSnapshotPartsFuture<'a> {
+        Box::pin(async move {
+            ursula_runtime::RemoveInlineSnapshotPartsResponse::try_from(
+                self.write(StreamCommand::from(request)).await?,
+            )
+        })
+    }
+
+    fn read_inline_snapshot_parts<'a>(
+        &'a mut self,
+        request: ursula_runtime::ReadInlineSnapshotPartsRequest,
+        _placement: ShardPlacement,
+    ) -> ursula_runtime::GroupReadInlineSnapshotPartsFuture<'a> {
+        Box::pin(async move {
+            self.history
+                .refuse_planned_read(&self.raft.metrics().borrow_watched())?;
+            self.require_linearizable_leader_read("read_inline_snapshot_parts", None)
+                .await?;
+            self.with_state_machine(move |state_machine| {
+                Box::pin(async move {
+                    state_machine
+                        .engine
+                        .read_inline_snapshot_parts_local(request)
+                })
+            })
+            .await?
+        })
+    }
+
+    fn inline_snapshot_part_usage<'a>(
+        &'a mut self,
+        _placement: ShardPlacement,
+    ) -> ursula_runtime::GroupInlineSnapshotPartUsageFuture<'a> {
+        Box::pin(async move {
+            if !self.leads() {
+                return Ok(None);
+            }
+            let counts = self
+                .with_state_machine(move |state_machine| {
+                    Box::pin(async move { state_machine.engine.inline_snapshot_part_usage_local() })
+                })
+                .await?;
+            Ok(self.leads().then_some(counts))
+        })
+    }
+
     fn stage_packs<'a>(
         &'a mut self,
         request: ursula_runtime::StagePacksRequest,
@@ -2140,6 +2202,32 @@ impl GroupEngine for RaftGroupEngine {
             // The sweep's report survives a failure of the `TidyStream`
             // step, so a capped sweep still runs again soon.
             let mut report = self.sweep(request, retire_through).await;
+            let expiry = self
+                .with_state_machine(move |state_machine| {
+                    Box::pin(async move {
+                        state_machine
+                            .engine
+                            .snapshot_staging_expiry_commands(request.now_ms, request.max_streams)
+                    })
+                })
+                .await;
+            let commands = match expiry {
+                Ok(commands) => commands,
+                Err(err) => {
+                    return TidyStreamsPass {
+                        report,
+                        error: Some(err),
+                    };
+                }
+            };
+            for command in commands {
+                if let Err(err) = self.write(command).await {
+                    return TidyStreamsPass {
+                        report,
+                        error: Some(err),
+                    };
+                }
+            }
             let candidates = match self
                 .with_state_machine(move |state_machine| {
                     Box::pin(async move {

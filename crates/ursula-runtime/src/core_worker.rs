@@ -1219,6 +1219,73 @@ impl CoreWorker {
         response
     }
 
+    pub(crate) async fn read_inline_snapshot_parts(
+        group: &mut Box<dyn GroupEngine>,
+        metrics: Arc<RuntimeMetricsInner>,
+        request: crate::request::ReadInlineSnapshotPartsRequest,
+        placement: ShardPlacement,
+    ) -> Result<ursula_stream::InlineSnapshotParts, RuntimeError> {
+        let started_at = Instant::now();
+        let response = group
+            .read_inline_snapshot_parts(request, placement)
+            .await
+            .map_err(|err| RuntimeError::group_engine(placement, err));
+        metrics.record_group_engine_exec(
+            placement.core_id,
+            placement.raft_group_id,
+            elapsed_ns(started_at),
+        );
+        response
+    }
+
+    pub(crate) async fn stage_inline_snapshot_part(
+        group: &mut Box<dyn GroupEngine>,
+        metrics: Arc<RuntimeMetricsInner>,
+        request: crate::request::StageInlineSnapshotPartRequest,
+        placement: ShardPlacement,
+    ) -> Result<crate::request::StageInlineSnapshotPartResponse, RuntimeError> {
+        let started_at = Instant::now();
+        let response = group
+            .stage_inline_snapshot_part(request, placement)
+            .await
+            .map_err(|err| RuntimeError::group_engine(placement, err));
+        metrics.record_group_engine_exec(
+            placement.core_id,
+            placement.raft_group_id,
+            elapsed_ns(started_at),
+        );
+        response
+    }
+
+    pub(crate) async fn remove_inline_snapshot_parts(
+        group: &mut Box<dyn GroupEngine>,
+        metrics: Arc<RuntimeMetricsInner>,
+        request: crate::request::RemoveInlineSnapshotPartsRequest,
+        placement: ShardPlacement,
+    ) -> Result<crate::request::RemoveInlineSnapshotPartsResponse, RuntimeError> {
+        let started_at = Instant::now();
+        let response = group
+            .remove_inline_snapshot_parts(request, placement)
+            .await
+            .map_err(|err| RuntimeError::group_engine(placement, err));
+        metrics.record_group_engine_exec(
+            placement.core_id,
+            placement.raft_group_id,
+            elapsed_ns(started_at),
+        );
+        response
+    }
+
+    pub(crate) async fn inline_snapshot_part_usage(
+        group: &mut Box<dyn GroupEngine>,
+        placement: ShardPlacement,
+    ) -> Result<Option<std::collections::BTreeMap<String, u64>>, RuntimeError> {
+        group
+            .inline_snapshot_part_usage(placement)
+            .await
+            .map_err(|err| RuntimeError::group_engine(placement, err))
+    }
+
     /// A pack batch: its packs become pending. Nothing reads them until a
     /// packed publish names them, so no read watcher wakes.
     pub(crate) async fn stage_packs(

@@ -566,8 +566,7 @@ fn oldest_part_ms(parts: &[ResolvedPart]) -> u64 {
 }
 
 fn part_staged_ms(id: &str) -> Option<u64> {
-    let nanos = u128::from_str_radix(id.get(..32)?, 16).ok()?;
-    u64::try_from(nanos.checked_div(1_000_000)?).ok()
+    ursula_stream::snapshot_part_staged_ms(id)
 }
 
 async fn delete_all(cold_store: &ColdStoreHandle, paths: &[String]) {
