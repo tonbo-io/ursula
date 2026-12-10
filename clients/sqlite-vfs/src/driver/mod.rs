@@ -480,7 +480,8 @@ impl BindingHandle {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The generation re-keyed to `incarnation`.
+    /// The generation re-keyed to `incarnation`. The caller holds the fill lock, so a fill disk
+    /// job sees the token change only between jobs.
     fn set_incarnation(&self, incarnation: Incarnation) {
         *self
             .incarnation

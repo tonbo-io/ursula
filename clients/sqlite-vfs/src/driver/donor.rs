@@ -500,10 +500,14 @@ impl Finish {
             .handle
             .as_ref()
             .map(|h| h.fill.lock().unwrap_or_else(PoisonError::into_inner));
-        if let Some(handle) = &self.target.handle
-            && let Some(kind) = handle.reset()
-        {
-            return Err(FetchError::Reset(kind));
+        if let Some(handle) = &self.target.handle {
+            // Retirement fences the binding's disk jobs under the fill lock, this one with them.
+            if handle.fills_retired() {
+                return Err(FetchError::Retired);
+            }
+            if let Some(kind) = handle.reset() {
+                return Err(FetchError::Reset(kind));
+            }
         }
         let mut local_map;
         let map = if let Some(cache) = &mut cache {
