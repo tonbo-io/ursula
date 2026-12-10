@@ -303,9 +303,7 @@ impl StreamStateMachine {
         }
         if pack_ids.is_empty()
             || pack_ids.len() > MAX_PENDING_PACKS
-            || pack_ids
-                .iter()
-                .any(|id| !ursula_headers::PackId::valid(id.as_bytes()))
+            || pack_ids.iter().any(|id| !is_pack_id(id))
         {
             return invalid(format!(
                 "a pack release names 1 to {MAX_PENDING_PACKS} pack ids"

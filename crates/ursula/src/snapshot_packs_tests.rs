@@ -15,6 +15,7 @@ use ursula_headers::MAX_PACKED_SNAPSHOT_BYTES;
 use ursula_headers::PackBatchConsumed;
 use ursula_headers::PackId;
 use ursula_headers::PackTrailer;
+use ursula_headers::PacksReleased;
 use ursula_headers::PacksStaged;
 use ursula_headers::PartId;
 use ursula_headers::PartStaged;
@@ -478,4 +479,109 @@ async fn inline_staged_pending_and_total_refusals_name_32_mib() {
         Ok(Some(ursula_headers::SizeLimit::PackedSnapshot(max)))
     );
     ended.wait_for(|count| *count >= 2).await.unwrap();
+}
+
+async fn release(app: &Router, token: Option<String>, body: &str) -> Response {
+    let mut request = Request::delete(format!("{STREAM}/snapshot/packs"));
+    if let Some(token) = token {
+        request = request.header(names::STREAM_INCARNATION, token);
+    }
+    send(app, request.body(Body::from(body.to_owned())).unwrap()).await
+}
+
+/// A pack release frees the pending packs it names under the stream's
+/// incarnation and answers only counts. A commit naming a released pack is
+/// refused and publishes nothing.
+#[tokio::test]
+async fn a_pack_release_frees_pending_packs_and_a_commit_naming_one_publishes_nothing() {
+    let state = cold_app();
+    let mut ended = state.snapshot_commits.ended();
+    let app = router_with_http_state(state);
+    let created = send(
+        &app,
+        Request::put(STREAM)
+            .header(CONTENT_TYPE, OCTET)
+            .body(Body::from("abc"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let head = send(&app, Request::head(STREAM).body(Body::empty()).unwrap()).await;
+    let token = StreamHead::parse(pairs(&head)).expect("head").incarnation();
+    let first = stage(&app, b"one").await;
+    let second = stage(&app, b"two").await;
+    let staged = batch(&app, &format!("pack 1\n{first}\npack 1\n{second}\n")).await;
+    assert_eq!(staged.status(), StatusCode::CREATED);
+    let ids = PacksStaged::parse(&body_of(staged).await).unwrap().0;
+    ended.wait_for(|count| *count >= 1).await.unwrap();
+    let [released, kept] = ids.as_slice() else {
+        panic!("two packs");
+    };
+
+    // Another incarnation's release changes nothing.
+    let other = Incarnation::try_from(token.get().wrapping_add(1).max(1)).unwrap();
+    let refused = release(&app, Some(other.to_string()), &format!("{released}\n")).await;
+    assert_eq!(refused.status(), StatusCode::PRECONDITION_FAILED);
+    for body in ["", "\n", "a/b\n"] {
+        let malformed = release(&app, Some(token.to_string()), body).await;
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST, "{body:?}");
+    }
+
+    let answer = release(
+        &app,
+        Some(token.to_string()),
+        &format!("{released}\nnever\n"),
+    )
+    .await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(
+        header(&answer, names::STREAM_INCARNATION),
+        Some(token.to_string().as_str())
+    );
+    assert_eq!(
+        PacksReleased::parse(&body_of(answer).await),
+        Ok(PacksReleased {
+            released: 1,
+            skipped: 1
+        })
+    );
+    let repeat = release(&app, Some(token.to_string()), &format!("{released}\n")).await;
+    assert_eq!(
+        PacksReleased::parse(&body_of(repeat).await),
+        Ok(PacksReleased {
+            released: 0,
+            skipped: 1
+        })
+    );
+
+    let mut index = b"page map".to_vec();
+    index.extend(PackTrailer::new(ids.clone()).unwrap().render());
+    let part = stage(&app, &index).await;
+    let mut digest = SnapshotDigest::new(OCTET);
+    digest.update(&index);
+    let commit = send(
+        &app,
+        Request::put(format!("{STREAM}/snapshot/3"))
+            .header(CONTENT_TYPE, OCTET)
+            .header(names::STREAM_SNAPSHOT_PACKS, "2")
+            .header(names::STREAM_SNAPSHOT_DIGEST, digest.finalize())
+            .body(Body::from(format!("index 1\n{part}\n")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(commit.status(), StatusCode::CONFLICT);
+    let head = send(&app, Request::head(STREAM).body(Body::empty()).unwrap()).await;
+    assert_eq!(
+        StreamHead::parse(pairs(&head)).expect("head").snapshot(),
+        None
+    );
+    // The pack the release did not name is still pending.
+    let rest = release(&app, None, &format!("{kept}\n")).await;
+    assert_eq!(
+        PacksReleased::parse(&body_of(rest).await),
+        Ok(PacksReleased {
+            released: 1,
+            skipped: 0
+        })
+    );
 }

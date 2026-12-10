@@ -211,9 +211,8 @@ pub type GroupRemoveInlineSnapshotPartsFuture<'a> = Pin<
 >;
 pub type GroupReleasePendingPacksFuture<'a> = Pin<
     Box<
-        dyn Future<
-                Output = Result<crate::request::ReleasePendingPacksResponse, GroupEngineError>,
-            > + Send
+        dyn Future<Output = Result<crate::request::ReleasePendingPacksResponse, GroupEngineError>>
+            + Send
             + 'a,
     >,
 >;

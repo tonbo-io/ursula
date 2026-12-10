@@ -22,6 +22,7 @@ use std::fmt;
 
 use crate::error::HeaderError;
 use crate::fields;
+use crate::limit::MAX_PENDING_PACKS;
 use crate::names;
 use crate::snapshot::MAX_SNAPSHOT_PARTS;
 use crate::snapshot::PartCount;
@@ -297,31 +298,110 @@ pub struct PacksStaged(pub Vec<PackId>);
 
 impl PacksStaged {
     pub fn parse(body: &[u8]) -> Result<Self, HeaderError> {
-        let Some(lines) = body.strip_suffix(b"\n") else {
-            return Err(HeaderError::ManifestUnterminated);
-        };
-        lines
-            .split(|byte| *byte == b'\n')
-            .enumerate()
-            .map(|(index, line)| {
-                std::str::from_utf8(line)
-                    .ok()
-                    .and_then(|id| PackId::new(id).ok())
-                    .ok_or(HeaderError::InvalidPacksStagedLine {
-                        line: index.saturating_add(1),
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map(Self)
+        pack_lines(body, |line| HeaderError::InvalidPacksStagedLine { line }).map(Self)
     }
 
     pub fn render(&self) -> String {
-        let mut body = String::new();
-        for pack in &self.0 {
-            body.push_str(pack.as_str());
-            body.push('\n');
+        render_pack_lines(&self.0)
+    }
+}
+
+/// Pack ids, each followed by one LF; `invalid` names the line (from 1)
+/// that is not one.
+fn pack_lines(
+    body: &[u8],
+    invalid: impl Fn(usize) -> HeaderError,
+) -> Result<Vec<PackId>, HeaderError> {
+    let Some(lines) = body.strip_suffix(b"\n") else {
+        return Err(HeaderError::ManifestUnterminated);
+    };
+    lines
+        .split(|byte| *byte == b'\n')
+        .enumerate()
+        .map(|(index, line)| {
+            std::str::from_utf8(line)
+                .ok()
+                .and_then(|id| PackId::new(id).ok())
+                .ok_or_else(|| invalid(index.saturating_add(1)))
+        })
+        .collect()
+}
+
+fn render_pack_lines(packs: &[PackId]) -> String {
+    let mut body = String::new();
+    for pack in packs {
+        body.push_str(pack.as_str());
+        body.push('\n');
+    }
+    body
+}
+
+/// The longest pack release body: [`MAX_PENDING_PACKS`] ids of
+/// [`PACK_ID_MAX_BYTES`], each with its LF.
+pub const MAX_PACK_RELEASE_BYTES: usize = (MAX_PENDING_PACKS as usize) * (PACK_ID_MAX_BYTES + 1);
+
+/// The body of a pack release (`DELETE {stream}/snapshot/packs`): 1 to
+/// [`MAX_PENDING_PACKS`] pack ids, each followed by one LF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackRelease(Vec<PackId>);
+
+impl PackRelease {
+    pub fn new(packs: Vec<PackId>) -> Result<Self, HeaderError> {
+        if packs.is_empty() || packs.len() as u64 > MAX_PENDING_PACKS {
+            return Err(HeaderError::InvalidPackReleaseCount);
         }
-        body
+        Ok(Self(packs))
+    }
+
+    pub fn packs(&self) -> &[PackId] {
+        &self.0
+    }
+
+    pub fn parse(body: &[u8]) -> Result<Self, HeaderError> {
+        Self::new(pack_lines(body, |line| {
+            HeaderError::InvalidPackReleaseLine { line }
+        })?)
+    }
+
+    pub fn render(&self) -> String {
+        render_pack_lines(&self.0)
+    }
+}
+
+/// The body of a pack release's `200`: how many of the named packs were
+/// pending and are released, and how many it skipped (visible, gone or
+/// never staged), as `released <n>` and `skipped <m>` lines. It names no
+/// pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacksReleased {
+    pub released: u64,
+    pub skipped: u64,
+}
+
+impl PacksReleased {
+    pub fn parse(body: &[u8]) -> Result<Self, HeaderError> {
+        let text = std::str::from_utf8(body).map_err(|_utf8| HeaderError::InvalidPacksReleased)?;
+        let count = |line: Option<&str>, prefix: &str| {
+            line.and_then(|line| line.strip_prefix(prefix))
+                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .filter(|n| n.len() == 1 || !n.starts_with('0'))
+                .and_then(|n| n.parse::<u64>().ok())
+                .ok_or(HeaderError::InvalidPacksReleased)
+        };
+        let mut lines = text
+            .strip_suffix('\n')
+            .ok_or(HeaderError::InvalidPacksReleased)?
+            .split('\n');
+        let released = count(lines.next(), "released ")?;
+        let skipped = count(lines.next(), "skipped ")?;
+        if lines.next().is_some() {
+            return Err(HeaderError::InvalidPacksReleased);
+        }
+        Ok(Self { released, skipped })
+    }
+
+    pub fn render(&self) -> String {
+        format!("released {}\nskipped {}\n", self.released, self.skipped)
     }
 }
 
@@ -668,8 +748,10 @@ mod tests {
     use super::PackBatchManifest;
     use super::PackCount;
     use super::PackId;
+    use super::PackRelease;
     use super::PackTrailer;
     use super::PackedCommit;
+    use super::PacksReleased;
     use super::PacksStaged;
     use crate::error::HeaderError;
     use crate::names;
@@ -1007,5 +1089,65 @@ mod tests {
             "\"4503599627370497-a%3Fb%22%25\""
         );
         ImmutablePack::parse("04503599627370497", "p1").unwrap_err();
+    }
+
+    #[test]
+    fn a_pack_release_names_one_to_the_pending_bound_of_packs() {
+        let release = PackRelease::parse(b"p1\np-2\n").unwrap();
+        assert_eq!(release.packs(), &[pack("p1"), pack("p-2")]);
+        assert_eq!(release.render(), "p1\np-2\n");
+        assert_eq!(
+            PackRelease::parse(b""),
+            Err(HeaderError::ManifestUnterminated)
+        );
+        assert_eq!(
+            PackRelease::parse(b"\n"),
+            Err(HeaderError::InvalidPackReleaseLine { line: 1 })
+        );
+        assert_eq!(
+            PackRelease::parse(b"p1\na/b\n"),
+            Err(HeaderError::InvalidPackReleaseLine { line: 2 })
+        );
+        assert_eq!(
+            PackRelease::parse(b"p1"),
+            Err(HeaderError::ManifestUnterminated)
+        );
+        let most = (0..crate::MAX_PENDING_PACKS)
+            .map(|n| format!("{n:064}\n"))
+            .collect::<String>();
+        assert_eq!(most.len(), super::MAX_PACK_RELEASE_BYTES);
+        assert!(PackRelease::parse(most.as_bytes()).is_ok());
+        assert_eq!(
+            PackRelease::parse(format!("{most}x\n").as_bytes()),
+            Err(HeaderError::InvalidPackReleaseCount)
+        );
+        assert_eq!(
+            PackRelease::new(Vec::new()),
+            Err(HeaderError::InvalidPackReleaseCount)
+        );
+    }
+
+    #[test]
+    fn a_pack_release_answers_counts_only() {
+        let answer = PacksReleased {
+            released: 3,
+            skipped: 0,
+        };
+        assert_eq!(answer.render(), "released 3\nskipped 0\n");
+        assert_eq!(PacksReleased::parse(answer.render().as_bytes()), Ok(answer));
+        for body in [
+            &b"released 03\nskipped 0\n"[..],
+            b"released 3\nskipped 0",
+            b"released 3\n",
+            b"skipped 0\nreleased 3\n",
+            b"released 3\nskipped 0\np1\n",
+            b"released -1\nskipped 0\n",
+        ] {
+            assert_eq!(
+                PacksReleased::parse(body),
+                Err(HeaderError::InvalidPacksReleased),
+                "{body:?}"
+            );
+        }
     }
 }
