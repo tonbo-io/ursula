@@ -190,14 +190,21 @@ fn inherits_needs_our_token_and_every_acknowledged_byte() {
 #[test]
 fn decide_head_rows() {
     let request = Request::new(Method::Head, crate::wire::Target::Stream);
-    let decide = |raw: &RawAnswer, previous: Option<Incarnation>| {
+    let decide = |raw: &RawAnswer, previous: Option<(Incarnation, u64)>| {
         let exchange = Exchange::Answered(Box::new(raw.parse(&request)));
         decide_head(&exchange, HeadCheck {
             cluster_id: &cluster(),
             incarnation: token(),
-            previous,
+            previous: previous.map(|(previous_incarnation, offset)| Inherited {
+                previous_incarnation,
+                offset: off(offset),
+            }),
             acked_offset: off(40),
         })
+    };
+    let from = |previous_incarnation, offset| Inherited {
+        previous_incarnation,
+        offset: off(offset),
     };
     let max = 32 << 20;
     assert_eq!(decide(&head(token(), 40, None), None), HeadDecision::Same {
@@ -207,7 +214,7 @@ fn decide_head_rows() {
         decide(&head(new_token(), 40, Some((token(), 40))), None),
         HeadDecision::ReKey {
             incarnation: new_token(),
-            from: token(),
+            from: from(token(), 40),
             max_request_bytes: max
         }
     );
@@ -234,13 +241,23 @@ fn decide_head_rows() {
     assert_eq!(
         decide(
             &head(other_token(), 40, Some((new_token(), 40))),
-            Some(new_token())
+            Some((new_token(), 40))
         ),
         HeadDecision::ReKey {
             incarnation: other_token(),
-            from: new_token(),
+            from: from(new_token(), 40),
             max_request_bytes: max
         }
+    );
+    // Only while every acknowledged byte lies within what the generation's history inherited from
+    // it: above that, the generation holds bytes of its own history that a later history of the
+    // token from before need not hold.
+    assert_eq!(
+        decide(
+            &head(other_token(), 60, Some((new_token(), 60))),
+            Some((new_token(), 39))
+        ),
+        HeadDecision::Rewound
     );
     let mut missing = RawAnswer::new(404);
     ServerIdentity::current(cluster()).render(missing.emit());
@@ -510,7 +527,10 @@ fn a_rekey_during_a_takeover_claims_above_every_epoch_seen() {
 fn a_takeover_at_open_rekeys_before_it_claims() {
     let mut state = local(vec![commit(LINEAGE, 1, 1)], 0);
     state.incarnation = new_token();
-    state.rekey_from = Some(token());
+    state.rekey_from = Some(Inherited {
+        previous_incarnation: token(),
+        offset: off(0),
+    });
     let kind = ClaimKind::Takeover {
         round: 1,
         rekeyed: false,
@@ -597,7 +617,10 @@ fn lose_and_resend(h: &mut Harness) -> Vec<Action> {
 fn rekeyed_takeover(pending: Vec<crate::replicator::Pending>) -> (Harness, u64) {
     let mut state = local(pending, 0);
     state.incarnation = t(8);
-    state.rekey_from = Some(token());
+    state.rekey_from = Some(Inherited {
+        previous_incarnation: token(),
+        offset: off(100),
+    });
     let kind = ClaimKind::Takeover {
         round: 1,
         rekeyed: false,
@@ -619,14 +642,28 @@ fn a_third_event_after_an_unknown_claim_outcome_re_keys_from_the_token_it_names(
     h.answer(&mismatch(t(8)));
     let actions = h.answer(&head(t(8), tail1, Some((token(), tail1))));
     assert_eq!(rekey_of(&actions), Some((t(8), 2)));
-    assert_eq!(h.replicator.ctx().unwrap().rekey_from, Some(token()));
+    assert_eq!(
+        h.replicator
+            .ctx()
+            .unwrap()
+            .rekey_from
+            .map(|i| i.previous_incarnation),
+        Some(token())
+    );
     let actions = lose_and_resend(&mut h);
     assert_eq!(claim_sent(&actions).map(|(e, _)| e), Some(2));
     let tail2 = tail1 + CLAIM;
     h.answer(&mismatch(t(9)));
     let actions = h.answer(&head(t(9), tail2, Some((t(8), tail2))));
     assert_eq!(rekey_of(&actions), Some((t(9), 2)), "{actions:?}");
-    assert_eq!(h.replicator.ctx().unwrap().rekey_from, Some(t(8)));
+    assert_eq!(
+        h.replicator
+            .ctx()
+            .unwrap()
+            .rekey_from
+            .map(|i| i.previous_incarnation),
+        Some(t(8))
+    );
     let closed = ClosedEpoch {
         epoch: epoch(1),
         seq: seq(1),
@@ -641,7 +678,14 @@ fn a_third_event_after_an_unknown_claim_outcome_re_keys_from_the_token_it_names(
         Some(closed),
     ));
     assert_eq!(claim_sent(&actions).map(|(e, _)| e), Some(3), "{actions:?}");
-    assert_eq!(h.replicator.ctx().unwrap().rekey_from, Some(t(8)));
+    assert_eq!(
+        h.replicator
+            .ctx()
+            .unwrap()
+            .rekey_from
+            .map(|i| i.previous_incarnation),
+        Some(t(8))
+    );
     let actions = lose_and_resend(&mut h);
     assert_eq!(claim_sent(&actions).map(|(e, _)| e), Some(3));
     h.answer(&mismatch(t(10)));
@@ -709,6 +753,40 @@ fn a_restore_of_the_token_before_a_rekey_never_re_keys_over_a_caught_up_commit()
     h.answer(&mismatch(t(9)));
     let actions = h.answer(&head(t(9), n + 10, Some((token(), n + 10))));
     assert_eq!(rekey_of(&actions), None, "{actions:?}");
+}
+
+/// A takeover re-keyed at open after a catch-up in place (design: Materialize) acknowledges bytes
+/// above the offset up to which the new history inherited the token before: bytes only the new
+/// history holds. Before its claim applies, a history naming the token before past that offset (a
+/// restore of an older backup of it) need not hold them, so it resets `rewound` rather than
+/// re-key the generation onto it. With every acknowledged byte within what was inherited, the
+/// same history re-keys.
+#[test]
+fn a_rekeyed_takeover_trusts_the_token_before_only_within_what_it_inherited() {
+    for (acked_offset, rekeys) in [(150, false), (100, true)] {
+        let mut state = local(Vec::new(), acked_offset);
+        state.incarnation = t(8);
+        state.rekey_from = Some(Inherited {
+            previous_incarnation: token(),
+            offset: off(100),
+        });
+        let kind = ClaimKind::Takeover {
+            round: 1,
+            rekeyed: false,
+        };
+        let (mut h, actions) = Harness::activate(kind, state);
+        assert!(rekey_of(&actions).is_some());
+        h.answer(&mismatch(t(9)));
+        let actions = h.answer(&head(t(9), 300, Some((token(), 300))));
+        let case = format!("acked offset {acked_offset}: {actions:?}");
+        if rekeys {
+            assert_eq!(rekey_of(&actions).map(|(to, _)| to), Some(t(9)), "{case}");
+            assert_eq!(reset_of(&actions), None, "{case}");
+        } else {
+            assert_eq!(rekey_of(&actions), None, "{case}");
+            assert_eq!(reset_of(&actions), Some(ResetKind::Rewound), "{case}");
+        }
+    }
 }
 
 /// A takeover with commits pending meets an inheriting history: it resets `rewound` before its

@@ -73,7 +73,7 @@ pub(crate) enum HeadOutcome {
     /// re-keys to it, and this request goes.
     ReKey {
         to: Incarnation,
-        from: Incarnation,
+        from: ursula_headers::Inherited,
     },
     /// The advertised limit is below the body in flight: the replicator re-cuts.
     Recut,

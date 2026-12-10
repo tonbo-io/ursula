@@ -785,7 +785,7 @@ impl Core {
             m,
             cluster_id,
             incarnation,
-            previous_incarnation,
+            previous,
             closed,
             attach,
         } = ready;
@@ -812,7 +812,7 @@ impl Core {
             provisional: false,
         };
         let handle = Arc::new(BindingHandle::new(bind, root));
-        handle.set_previous_incarnation(previous_incarnation);
+        handle.set_previous(previous);
         handle.record_commit(last);
         handle.set_replication(Replication {
             state: "none",
@@ -1227,11 +1227,13 @@ impl Core {
             self.bind(binding, now_ms, false);
         }
         // The fills test a HEAD against the token the replicator re-keyed from, as long as it
-        // does: set with the re-key, cleared once a claim under the new token applied.
+        // does: set once the re-key's log roll ran (a donor's after the donor), cleared once a
+        // claim under the new token applied. Each fill takes it only at or below the offset it
+        // carries, so an acknowledgement this execute wrote before the mirror never widens it.
         if let Some(b) = self.bindings.get(&binding)
             && let Some(handle) = b.handle()
         {
-            handle.set_previous_incarnation(b.replicator.ctx().and_then(|ctx| ctx.rekey_from));
+            handle.set_previous(b.replicator.ctx().and_then(|ctx| ctx.rekey_from));
         }
     }
 

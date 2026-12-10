@@ -266,13 +266,17 @@ impl Fill {
                         }
                         // Another token: the binding's own (it re-keyed since this fill began), or
                         // one whose history inherits the fill's, the binding's or the one before
-                        // the binding's ([`BindingHandle::previous_incarnation`]) from at or after
+                        // the binding's ([`BindingHandle::previous`], while the acknowledged offset
+                        // lies within what the binding's history inherited of it) from at or after
                         // the acknowledged offset, as the replicator decides a re-key. The bytes
                         // this fill reads (a snapshot at or below that offset) are the same under
                         // it, so the fill carries on under it. Any other history rewound.
                         let binding = self.handle.incarnation();
                         if head.incarnation() != self.token {
-                            let previous = self.handle.previous_incarnation();
+                            let previous = crate::replicator::answer::previous_token(
+                                self.handle.previous(),
+                                self.acknowledged,
+                            );
                             if head.incarnation() != binding
                                 && ![Some(self.token), Some(binding), previous]
                                     .into_iter()

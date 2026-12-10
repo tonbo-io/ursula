@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use ursula_headers::ClusterId;
 use ursula_headers::Incarnation;
+use ursula_headers::Inherited;
 use ursula_headers::StreamHead;
 
 use super::Failure;
@@ -65,9 +66,9 @@ pub(crate) struct ReaderReady {
     pub(crate) cluster_id: String,
     /// The stream's token, the same way.
     pub(crate) incarnation: Incarnation,
-    /// The token the open's HEAD inherited from, if nothing was written since that event: a HEAD
-    /// after a later history event with no write between names it again.
-    pub(crate) previous_incarnation: Option<Incarnation>,
+    /// What the open's HEAD inherited: a HEAD after a later history event with no write between
+    /// names that token again.
+    pub(crate) previous: Option<Inherited>,
     /// The HEAD the open read named the stream closed: a reader reads a closed stream.
     pub(crate) closed: bool,
     pub(crate) attach: Attach,
@@ -80,7 +81,7 @@ pub(crate) struct CatchUp {
     cluster_id: ClusterId,
     head: StreamHead,
     /// An owner catches up to a newer snapshot before its sparse re-key.
-    rekey_from: Option<Incarnation>,
+    rekey_from: Option<Inherited>,
 }
 
 /// A catch-up in place whose generation a disk job holds, applying one read's frames.
@@ -153,7 +154,7 @@ impl Opening {
         m: Box<Materialized>,
         cluster_id: ClusterId,
         head: StreamHead,
-        from: Incarnation,
+        from: Inherited,
     ) -> OpenStep {
         let end = head.snapshot().map_or(head.next_offset(), |s| s.offset);
         let fetch = Fetch::new(head.incarnation(), m.log.acknowledged_offset(), end, None);
@@ -192,10 +193,7 @@ impl Opening {
             if let Some(from) = catch_up.rekey_from {
                 // This catch-up started without pending commits and every applied read was
                 // acknowledged before BASE. Refresh the open-time summary for the takeover.
-                m.recovered.acked = m.log.acked();
-                m.recovered.acked_offset = m.log.acknowledged_offset();
-                m.recovered.log_bytes = m.log.log_bytes();
-                m.recovered.records.clear();
+                refresh(&mut m);
                 return self.takeover(
                     m,
                     catch_up.cluster_id,
@@ -274,8 +272,13 @@ impl Opening {
                         jitter_ms,
                     }
                 }
-                // A `412` or `404`: the HEAD decides again, by the reader rows.
+                // A `412` or `404`: the HEAD decides again, by the reader rows. A catch-up before a
+                // re-key decides on what it acknowledged so far, as a reopen after a crash would.
                 Failure::Restart => {
+                    let mut m = m;
+                    if catch_up.rekey_from.is_some() {
+                        refresh(&mut m);
+                    }
                     let Some(prepared) = &mut self.prepared else {
                         return OpenStep::Fail(OpenError::Panicked);
                     };
@@ -330,7 +333,7 @@ impl Opening {
         self: Box<Self>,
         m: Box<Materialized>,
         cluster_id: &str,
-        (incarnation, previous_incarnation): (Incarnation, Option<Incarnation>),
+        (incarnation, previous): (Incarnation, Option<Inherited>),
         closed: bool,
         attach: Attach,
     ) -> OpenStep {
@@ -345,22 +348,23 @@ impl Opening {
             m,
             cluster_id: cluster_id.to_owned(),
             incarnation,
-            previous_incarnation,
+            previous,
             closed,
             attach,
         }))
     }
 }
 
-/// The token `head` names, and the one its history inherited from while nothing was written
-/// since that event, for a reader bound from it. The reader caught up to `head`'s next offset, so
-/// with a write since, it holds bytes only the current history has, above the inherited offset: a
-/// later history of the token from before (a restore) may differ there.
-pub(super) fn tokens(head: &StreamHead) -> (Incarnation, Option<Incarnation>) {
-    (
-        head.incarnation(),
-        head.inherited()
-            .filter(|i| head.next_offset() <= i.offset)
-            .map(|i| i.previous_incarnation),
-    )
+/// The open-time summary of `m` refreshed from its log, after a catch-up that started without
+/// pending commits and acknowledged every read it applied.
+fn refresh(m: &mut Materialized) {
+    m.recovered.acked = m.log.acked();
+    m.recovered.acked_offset = m.log.acknowledged_offset();
+    m.recovered.log_bytes = m.log.log_bytes();
+    m.recovered.records.clear();
+}
+
+/// The token `head` names and what its history inherited, for a reader bound from it.
+pub(super) fn tokens(head: &StreamHead) -> (Incarnation, Option<Inherited>) {
+    (head.incarnation(), head.inherited())
 }

@@ -50,6 +50,7 @@ use ursula_headers::ClusterId;
 use ursula_headers::Delivery;
 use ursula_headers::Epoch;
 use ursula_headers::Incarnation;
+use ursula_headers::Inherited;
 use ursula_headers::Offset;
 use ursula_headers::ProducerAnswer;
 use ursula_headers::Receipt;
@@ -160,10 +161,11 @@ pub(crate) enum HeadDecision {
         max_request_bytes: u64,
     },
     /// Another token, and the history it names inherits every byte this generation acknowledged
-    /// ([`inherits`]): re-key to `incarnation` (design: History).
+    /// ([`inherits`]): re-key to `incarnation` (design: History). `from` is the token it inherits
+    /// and the offset up to which it does ([`rekeyed_from`]).
     ReKey {
         incarnation: Incarnation,
-        from: Incarnation,
+        from: Inherited,
         max_request_bytes: u64,
     },
     /// Another token whose history does not inherit what this generation acknowledged: a reset
@@ -182,12 +184,40 @@ pub(crate) enum HeadDecision {
 pub(crate) struct HeadCheck<'a> {
     pub(crate) cluster_id: &'a ClusterId,
     pub(crate) incarnation: Incarnation,
-    /// The token this generation re-keyed from, until a claim of it applies under the new one. Two
-    /// history events with no write between them name the token from before both
+    /// The token this generation re-keyed from, and the offset up to which the history it
+    /// re-keyed into inherited it, until a claim of it applies under the new one. Two history
+    /// events with no write between them name the token from before both
     /// (extensions: Snapshot Metadata on HEAD and Stream Incarnation), so a re-key whose claim has
-    /// not landed still inherits from it.
-    pub(crate) previous: Option<Incarnation>,
+    /// not landed still inherits from it. Only while the acknowledged offset is at or below that
+    /// offset ([`previous_token`]): above it the generation holds bytes of the newer history only,
+    /// which a later history of the token from before (a restore of it) need not hold.
+    pub(crate) previous: Option<Inherited>,
     pub(crate) acked_offset: Offset,
+}
+
+/// The token before a generation's own that a HEAD may still name as inherited from: `previous`
+/// while `acked_offset` lies at or below the offset up to which the generation's history inherited
+/// it ([`HeadCheck::previous`]).
+pub(crate) fn previous_token(
+    previous: Option<Inherited>,
+    acked_offset: Offset,
+) -> Option<Incarnation> {
+    previous
+        .filter(|p| acked_offset <= p.offset)
+        .map(|p| p.previous_incarnation)
+}
+
+/// What a re-key from `from` to the history `head` names inherited: `from` and the offset up to
+/// which that history inherited it. A HEAD that does not name `from` (only a test knob re-keys
+/// on one) inherited nothing of it.
+pub(crate) fn rekeyed_from(head: &StreamHead, from: Incarnation) -> Inherited {
+    Inherited {
+        previous_incarnation: from,
+        offset: head
+            .inherited()
+            .filter(|i| i.previous_incarnation == from)
+            .map_or(Offset::ZERO, |i| i.offset),
+    }
 }
 
 /// Whether the history `head` names inherits a generation of token `ours` that acknowledged
@@ -378,14 +408,17 @@ pub(crate) fn decide_head(exchange: &Exchange, check: HeadCheck<'_>) -> HeadDeci
                 Some(head) if head.incarnation() == check.incarnation => HeadDecision::Same {
                     max_request_bytes: head.max_request_bytes(),
                 },
-                Some(head) => match [Some(check.incarnation), check.previous]
-                    .into_iter()
-                    .flatten()
-                    .find(|ours| inherits(head, *ours, check.acked_offset))
+                Some(head) => match [
+                    Some(check.incarnation),
+                    previous_token(check.previous, check.acked_offset),
+                ]
+                .into_iter()
+                .flatten()
+                .find(|ours| inherits(head, *ours, check.acked_offset))
                 {
                     Some(from) => HeadDecision::ReKey {
                         incarnation: head.incarnation(),
-                        from,
+                        from: rekeyed_from(head, from),
                         max_request_bytes: head.max_request_bytes(),
                     },
                     None => HeadDecision::Rewound,
