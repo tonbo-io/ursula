@@ -541,7 +541,13 @@ fn background_fill_matches_the_full_image_and_obeys_its_byte_budget() {
             let next = match io {
                 Io::Http(io) => {
                     heads += usize::from(io.request.method == Method::Head);
-                    indexes += usize::from(matches!(io.request.target, Target::Snapshot { .. }));
+                    indexes += usize::from(
+                        matches!(io.request.target, Target::Snapshot { .. })
+                            && matches!(
+                                io.request.range,
+                                Some(ursula_headers::ByteRange::Bounded { first: 0, .. })
+                            ),
+                    );
                     if matches!(io.request.target, Target::Pack { .. }) {
                         bytes += io.request.answer_bytes;
                     }
