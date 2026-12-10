@@ -729,7 +729,7 @@ const MAX_BUILD_RESTARTS: u32 = 8;
 
 /// The HEADs a build sends after a `412` or `404` on a read before it gives up (`unavailable`):
 /// each after the open's backoff, two per restart at most.
-const MAX_BUILD_RECHECKS: u32 = 2 * MAX_BUILD_RESTARTS;
+pub(crate) const MAX_BUILD_RECHECKS: u32 = 2 * MAX_BUILD_RESTARTS;
 
 /// The most of a snapshot body one ranged read asks for.
 const MAX_SNAPSHOT_CHUNK: u64 = 32 << 20;
@@ -841,7 +841,7 @@ impl Download {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Chunk {
     pub(crate) at: u64,
-    complete: bool,
+    pub(crate) complete: bool,
 }
 
 /// What a build reads next.

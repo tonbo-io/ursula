@@ -130,7 +130,7 @@ def open(  # noqa: A001 - the package's entry point, as Node's `open`
       each expiry and at once after a 401 (:class:`TokenProvider`). The token is one per process,
       whichever provider minted it: an open with another provider names the one the next call
       runs.
-    - ``dir``: the cache root, created when missing. By default ``<user cache>/sqlite-ursula/0.8``.
+    - ``dir``: the cache root, created when missing. By default ``<user cache>/sqlite-ursula/0.12``.
     - ``read_only``: claims nothing, so it never fences the owner, and writes fail with
       ``SQLITE_READONLY``. In a process that owns the stream it is a read-only connection on the
       owner's binding. Otherwise the extension builds or catches up a reader cache of its own.

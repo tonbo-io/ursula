@@ -807,7 +807,7 @@ fn forget(open: OpenId) -> Option<String> {
     reg.opens.remove(&name).map(|entry| entry.url)
 }
 
-/// The default cache root (design: Layout): `<user cache>/sqlite-ursula/0.8`.
+/// The default cache root (design: Layout): `<user cache>/sqlite-ursula/0.12`.
 fn default_dir() -> PathBuf {
     let home = || std::env::var_os("HOME").map(PathBuf::from);
     let cache = std::env::var_os("XDG_CACHE_HOME")
@@ -821,7 +821,7 @@ fn default_dir() -> PathBuf {
             }
         })
         .unwrap_or_else(std::env::temp_dir);
-    cache.join("sqlite-ursula").join("0.8")
+    cache.join("sqlite-ursula").join("0.12")
 }
 
 /// A binding of a fresh generation under `dir`, for tests of the file methods. It is in no
@@ -1086,6 +1086,7 @@ mod tests {
         // The open in progress under the second root.
         reg.opens.insert(key.clone(), OpenEntry {
             open: OpenId(7),
+            page_fetch_ms: crate::lazy::DEFAULT_PAGE_FETCH_MS,
             url: b.url.clone(),
             dir: there.clone(),
             waiting: 0,
@@ -1122,10 +1123,10 @@ mod tests {
         assert_eq!(activation_of(&named), Activation([7; 16]));
     }
 
-    // The cache root ends in `sqlite-ursula/0.8`, so 0.7's caches are never read.
+    // The cache root ends in `sqlite-ursula/0.12`, so 0.11's manifests and earlier caches are never read.
     #[test]
     fn the_default_dir_is_versioned() {
-        assert!(default_dir().ends_with(std::path::Path::new("sqlite-ursula").join("0.8")));
+        assert!(default_dir().ends_with(std::path::Path::new("sqlite-ursula").join("0.12")));
     }
 
     // A main-db write is a checkpoint's, or a closing connection's checkpoint, and nothing else.

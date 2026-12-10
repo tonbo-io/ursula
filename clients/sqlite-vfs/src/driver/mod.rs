@@ -161,6 +161,7 @@ pub(crate) enum SyncError {
 #[derive(Debug)]
 pub(crate) struct BindingHandle {
     pub(crate) fill: Mutex<crate::lazy::Cache>,
+    fill_retired: AtomicBool,
     pub(crate) page_fetch_ms: AtomicU64,
     pub(crate) generation: Generation,
     /// The cache root the open bound under, as its spec named it.
@@ -373,6 +374,7 @@ impl BindingHandle {
         let fill = Mutex::new(crate::lazy::Cache::load(&bind.generation));
         Self {
             fill,
+            fill_retired: AtomicBool::new(false),
             page_fetch_ms: AtomicU64::new(crate::lazy::DEFAULT_PAGE_FETCH_MS),
             generation: bind.generation,
             dir: bind.dir,
@@ -516,6 +518,16 @@ impl BindingHandle {
     pub(crate) fn reset(&self) -> Option<ResetKind> {
         let n = usize::from(self.reset.load(Ordering::Acquire));
         RESETS.get(n.checked_sub(1)?).copied()
+    }
+
+    /// Fence old disk jobs before releasing a root to a new handle/lock for this generation.
+    pub(crate) fn retire_fills(&self) {
+        let _fill = self.fill.lock().unwrap_or_else(PoisonError::into_inner);
+        self.fill_retired.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn fills_retired(&self) -> bool {
+        self.fill_retired.load(Ordering::Acquire)
     }
 
     /// Records a reset: true for the first one, which stays.

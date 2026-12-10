@@ -114,17 +114,30 @@ impl Fill {
                 return Outcome::Failed;
             };
             if answer.status != 200
-                || head.incarnation() != self.token
                 || crate::open::table::check_identity(identity.as_ref(), Some(&self.cluster_id))
                     .is_err()
             {
                 return Outcome::Failed;
             }
-            if let Some(snapshot) = head.snapshot().filter(|s| {
-                crate::lazy::qualifies(self.map.base.offset, s.offset, self.acknowledged)
-            }) {
-                self.download.snapshot = snapshot;
-            }
+            let inherited = head.incarnation() == self.token
+                || head.inherited().is_some_and(|h| {
+                    h.previous_incarnation == self.token && h.offset >= self.acknowledged
+                });
+            let Some(snapshot) = head.snapshot().filter(|s| {
+                *s == self.map.base
+                    || (inherited
+                        && crate::lazy::qualifies(
+                            self.map.base.offset,
+                            s.offset,
+                            self.acknowledged,
+                        ))
+            }) else {
+                return Outcome::Failed;
+            };
+            // A history rewrite may retain the exact index and its packs under a new token.
+            // Its digest, not just an offset in a different history, proves the old base bytes.
+            self.token = head.incarnation();
+            self.download.snapshot = snapshot;
             self.download.chunk = head.max_request_bytes().max(1);
             self.head = false;
             return Outcome::Continue;

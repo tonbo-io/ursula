@@ -663,7 +663,7 @@ The extension owns its files. `open(url, { dir })` and `ursula_open(url, dir, ..
 directory and return the db path.
 
 ```text
-<dir>/                                    default <user cache>/sqlite-ursula/0.8
+<dir>/                                    default <user cache>/sqlite-ursula/0.12
   <label>-<hash32>/                       BLAKE3 of the canonical stream path, first 32 hex digits
     lock                                  flock, held with the binding
     gen-<id32>/                           the current generation
@@ -1238,7 +1238,7 @@ must not be a link.
 
 An owner open that locks a stream's root records the root's cache directory there before it claims
 anything, as `dir-<key>`: one JSON line with the directory's real path, such as
-`{"v":1,"dir":"/home/app/.cache/sqlite-ursula/0.8"}`, where `<key>` is the first 32 hex digits of
+`{"v":1,"dir":"/home/app/.cache/sqlite-ursula/0.12"}`, where `<key>` is the first 32 hex digits of
 the BLAKE3 of that path. Every owner open that locks a root records, a fresh lock as much as one
 beside a reset binding or after an abandoned build, so every root an owner open locks while the
 host directory exists lives in a recorded directory, wherever the application put it. A record is
@@ -1344,8 +1344,8 @@ every root and every process's descriptors. One pass reads:
 ```json
 {"v":1,"dir":"/var/lib/sqlite-ursula/host","complete":true,"clean":false,"incomplete":null,
  "unacknowledged_bytes":14336,
- "dirs":[{"dir":"/home/app/.cache/sqlite-ursula/0.8","from":"record","present":true,"error":null}],
- "roots":[{"id":"notes-1f3a…","root":"/home/app/.cache/sqlite-ursula/0.8/notes-1f3a…",
+ "dirs":[{"dir":"/home/app/.cache/sqlite-ursula/0.12","from":"record","present":true,"error":null}],
+ "roots":[{"id":"notes-1f3a…","root":"/home/app/.cache/sqlite-ursula/0.12/notes-1f3a…",
            "stream":"/acme/notes","cluster":"c1","state":"pending","held":true,
            "unacknowledged_bytes":14336,"commits":3,"salvaged":0,"error":null}],
  "unread_locks":[],"unrecognized":[],"error":null}
@@ -1497,7 +1497,7 @@ is one more reason a host runs `prune` as root.
 
 ```json
 {"v":1,"dir":"/var/lib/sqlite-ursula/host","pruned":true,"incomplete":null,
- "removed":[{"name":"dir-5e0c…","dir":"/home/app/.cache/sqlite-ursula/0.8"}],
+ "removed":[{"name":"dir-5e0c…","dir":"/home/app/.cache/sqlite-ursula/0.12"}],
  "tmp_removed":[],"error":null}
 ```
 
@@ -1622,10 +1622,10 @@ commits it came to send if that owner wrote.
 
 ```json
 {"v":1,"origin":"https://db.example.com","uid":1000,"dir":"/var/lib/sqlite-ursula/host","roots":[
- {"id":"notes-1f3a…","root":"/home/app/.cache/sqlite-ursula/0.8/notes-1f3a…","stream":"/acme/notes",
+ {"id":"notes-1f3a…","root":"/home/app/.cache/sqlite-ursula/0.12/notes-1f3a…","stream":"/acme/notes",
   "cluster":"c1","uid":1000,"outcome":"drained","kind":null,"later":null,"before_bytes":14336,
   "unacknowledged_bytes":0,"commits":0,"salvaged":0,"error":null},
- {"id":"todo-9c0e…","root":"/home/app/.cache/sqlite-ursula/0.8/todo-9c0e…","stream":"/acme/todo",
+ {"id":"todo-9c0e…","root":"/home/app/.cache/sqlite-ursula/0.12/todo-9c0e…","stream":"/acme/todo",
   "cluster":"c1","uid":1000,"outcome":"pending","kind":"fenced","later":"no","before_bytes":2048,
   "unacknowledged_bytes":2048,"commits":1,"salvaged":0,"error":"fenced: ..."}],
  "error":null}
@@ -1772,7 +1772,7 @@ export function open(url: string | URL, options?: OpenOptions): Promise<UrsulaDa
 export function importSqlite(url: string | URL, file: string, options?: ImportOptions): Imported;
 
 export interface OpenOptions extends Omit<DatabaseSyncOptions, "open" | "readOnly"> {
-  dir?: string;             // cache root, default <user cache>/sqlite-ursula/0.8
+  dir?: string;             // cache root, default <user cache>/sqlite-ursula/0.12
   token?: string | TokenProvider; // one per process: the last open's applies (Tokens)
   signal?: AbortSignal;     // bounds the open, 30 s without one
   maxPendingBytes?: number; // default 64 MiB of compressed frames

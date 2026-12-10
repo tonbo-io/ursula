@@ -52,7 +52,7 @@ export type { BearerToken, TokenProvider } from "./token.ts";
 /** {@link open}'s options: where the cache is, how to reach the stream, and node:sqlite's own settings. */
 export interface OpenOptions extends Omit<DatabaseSyncOptions, "open" | "readOnly"> {
 	/**
-	 * The cache root, created when missing. By default (`undefined`) `<user cache>/sqlite-ursula/0.8`,
+	 * The cache root, created when missing. By default (`undefined`) `<user cache>/sqlite-ursula/0.12`,
 	 * also when the stream is open in this process under another root.
 	 */
 	readonly dir?: string | undefined;
