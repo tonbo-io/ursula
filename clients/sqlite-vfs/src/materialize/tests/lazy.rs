@@ -216,8 +216,9 @@ fn fill(
     fill_traced(server, handle, segment, future).0
 }
 
-/// Drives one fill against the model, its clock moving to each wait's time: its result, and the
-/// requests it sent. Every wait is later than the clock, so no HEAD goes at round-trip speed.
+/// Drives one fill against the model: its result, and the requests it sent. At each wait the clock
+/// moves to the end of its range (the driver picks a time in it), which is later than the clock,
+/// so no HEAD goes again at round-trip speed.
 fn fill_traced(
     server: &mut ModelServer,
     handle: &Arc<BindingHandle>,
@@ -248,9 +249,10 @@ fn fill_traced(
             }
             Step::Disk(job) => fill.disk_done(job.run(), now),
             Step::Done(result) => return (result, sent),
-            Step::Wait { at_ms, .. } => {
-                assert!(at_ms > now, "a recheck waits for the backoff");
-                now = at_ms;
+            Step::Wait { at_ms, jitter_ms } => {
+                let wake = at_ms.saturating_add(jitter_ms);
+                assert!(wake > now, "a recheck waits for the backoff");
+                now = wake;
                 fill.next()
             }
         }
@@ -515,9 +517,10 @@ fn release_under(server: &mut ModelServer, image: &[u8], offset: Offset) {
 }
 
 // A `stale` read that left the binding alive would be revived by the next open, with the same base
-// and acknowledged offset, and fail every absent read again.
+// and acknowledged offset, and fail every absent read again. The reset is what makes the open build
+// anew; a fresh build from the newer snapshot then serves the read.
 #[test]
-fn a_stale_reader_resets_and_its_reopen_serves_the_read() {
+fn a_stale_reader_resets_and_a_fresh_build_serves_the_read() {
     use crate::driver::BindingId;
     use crate::driver::Io;
     use crate::driver::core::Core;
@@ -565,7 +568,7 @@ fn a_stale_reader_resets_and_its_reopen_serves_the_read() {
     assert_eq!(result, Err(FetchError::Stale));
     assert_eq!(handle.reset(), Some(ResetKind::Stale));
 
-    // The reopen builds a new generation from the newer snapshot, and serves the read.
+    // A new generation built from the newer snapshot serves the read.
     let dir = TempDir::new("stale-reopen");
     let (root, lazy) = build(&mut server, &dir);
     let reopened = self::handle(root, lazy, token);
