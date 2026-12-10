@@ -1729,9 +1729,18 @@ impl Core {
     ) -> Vec<Io> {
         let key = (binding, segment);
         if !self.fills.contains_key(&key) && self.segment_disk_pending(binding, segment) {
-            let _sent = waiter.send(Err(crate::lazy::FetchError::Unavailable(
-                "a previous page fill disk job is still finishing".into(),
-            )));
+            // A disk job of an earlier attempt is still out: the demand waits for it, under its
+            // own deadline, with no request of its own. Its result answers the demand, a failure
+            // through the ordinary retry from an index.
+            match super::fill::Fill::new(handle, url, segment, now_ms) {
+                Ok(mut fill) => {
+                    fill.waiters.push(waiter);
+                    self.fills.insert(key, fill);
+                }
+                Err(e) => {
+                    let _sent = waiter.send(Err(e));
+                }
+            }
             return Vec::new();
         }
         if let Some(fill) = self.fills.get_mut(&key) {

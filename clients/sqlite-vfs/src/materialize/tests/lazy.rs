@@ -1524,7 +1524,7 @@ fn a_timed_out_demand_disk_job_cannot_write_after_its_binding_retires() {
         None,
         "no live Fill remains to time out again"
     );
-    // A new request must not be mistaken for the old job's Fill when that result comes back.
+    // A new request waits for the old job's result, sending nothing of its own.
     let (send, recv) = std::sync::mpsc::channel();
     assert!(
         core.fetch_page(
@@ -1537,11 +1537,10 @@ fn a_timed_out_demand_disk_job_cannot_write_after_its_binding_retires() {
         )
         .is_empty()
     );
-    assert!(matches!(
-        recv.recv().unwrap(),
-        Err(FetchError::Unavailable(_))
-    ));
+    assert!(recv.try_recv().is_err(), "it waits for the job");
+    assert_eq!(core.next_deadline(), Some(60_001), "under its own deadline");
     assert!(core.retire_untaken(binding, 30_002).is_empty());
+    assert_eq!(recv.recv().unwrap(), Err(FetchError::Retired));
     assert!(handle.fills_retired());
     assert!(
         !handle.holds_root(),
