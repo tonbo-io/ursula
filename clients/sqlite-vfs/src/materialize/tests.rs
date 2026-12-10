@@ -699,3 +699,5 @@ fn stray_sqlite_files_are_deleted() {
         assert!(!path.exists(), "{}", path.display());
     }
 }
+
+pub(crate) mod lazy;

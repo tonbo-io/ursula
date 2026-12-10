@@ -50,6 +50,7 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::PoisonError;
 use std::sync::Weak;
 
 use ursula_headers::Epoch;
@@ -145,6 +146,9 @@ enum LocalFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Owner {
     Open(OpenId),
+    Fill(BindingId, u32),
+    /// Retained through cancellation until the worker returns; retirement waits for it.
+    FillDisk(BindingId, u32),
     Replicator(BindingId, RequestId),
     /// A rebuild's read.
     Rebuild(BindingId),
@@ -170,7 +174,10 @@ impl OpenSlot {
         if self.failing.is_some() {
             return None;
         }
-        min(self.wake_at, Some(self.opening.deadline_ms()))
+        min(
+            min(self.wake_at, self.opening.cutoff()),
+            Some(self.opening.deadline_ms()),
+        )
     }
 }
 
@@ -343,8 +350,8 @@ impl Binding {
         } = &self.stage
         {
             at[0] = min(at[0], Some(*deadline_ms));
-            if let Local::Rebuilding { wake_at, .. } = local {
-                at[1] = min(at[1], *wake_at);
+            if let Local::Rebuilding { build, wake_at } = local {
+                at[1] = min(min(at[1], *wake_at), build.cutoff());
             }
         }
         at.into_iter().flatten().min()
@@ -401,9 +408,40 @@ fn min(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
+/// Per-binding pacing, retained across segments and retries. No accumulated idle credit.
+#[derive(Debug)]
+struct Background {
+    handle: Arc<BindingHandle>,
+    url: Arc<str>,
+    rate: u64,
+    next_byte_at: u64,
+    retry_at: u64,
+    retry: crate::replicator::backoff::Policy,
+    /// Pages only become present within a binding; never scan the filled prefix again.
+    cursor: u32,
+    exhausted: bool,
+    /// Bootstrap one index download, then allow the ordinary two pack reads.
+    slots: usize,
+}
+
+impl Background {
+    fn reserve(&mut self, bytes: u64, now_ms: u64) -> u64 {
+        let duration = u128::from(bytes)
+            .saturating_mul(1000)
+            .div_ceil(u128::from(self.rate.max(1)));
+        self.next_byte_at = self
+            .next_byte_at
+            .max(now_ms)
+            .saturating_add(u64::try_from(duration).unwrap_or(u64::MAX));
+        self.next_byte_at
+    }
+}
+
 /// The deterministic core of the driver.
 #[derive(Debug)]
 pub(crate) struct Core {
+    background: BTreeMap<BindingId, Background>,
+    fills: BTreeMap<(BindingId, u32), super::fill::Fill>,
     rng: Rng,
     next_id: u64,
     opens: BTreeMap<OpenId, OpenSlot>,
@@ -429,6 +467,8 @@ pub(crate) struct Core {
 impl Core {
     pub(crate) fn new(seed: [u8; 32]) -> Self {
         Self {
+            background: BTreeMap::new(),
+            fills: BTreeMap::new(),
             rng: Rng::new(seed),
             next_id: 1,
             opens: BTreeMap::new(),
@@ -497,10 +537,46 @@ impl Core {
             })
         });
         let readers = self.readers.values().map(|r| r.unconnected.deadline());
+        // Scheduling reads no page-map bits and never takes xWrite's fill lock. The cursor is
+        // advanced only by tick_background's bounded scan.
+        let background = self.background.iter().filter_map(|(id, bg)| {
+            if bg.handle.fills_retired() || bg.handle.reset().is_some() || self.demand_pending(*id)
+            {
+                return None;
+            }
+            let active = self.active_fills(*id);
+            (active < bg.slots && (!bg.exhausted || active == 0)).then_some(Some(bg.retry_at))
+        });
         opens
+            .chain(background)
             .chain(bindings)
             .chain(deferred)
             .chain(readers)
+            .chain(self.fills.iter().map(|(key, f)| {
+                if self
+                    .ios
+                    .values()
+                    .any(|owner| *owner == Owner::FillDisk(key.0, key.1))
+                {
+                    return (!f.background).then_some(f.deadline);
+                }
+                if f.parked && self.demand_pending(key.0) {
+                    return None;
+                }
+                if f.background
+                    && self
+                        .ios
+                        .values()
+                        .any(|owner| *owner == Owner::Fill(key.0, key.1))
+                {
+                    return None;
+                }
+                Some(if f.parked && !self.demand_pending_for(&f.handle) {
+                    0
+                } else {
+                    f.wake_at.map_or(f.deadline, |at| at.min(f.deadline))
+                })
+            }))
             .flatten()
             .min()
     }
@@ -533,6 +609,7 @@ impl Core {
         });
         self.settle(after, now_ms);
         let mut ios = Vec::new();
+        self.tick_fills(now_ms, &mut ios);
         self.start_deferred(now_ms, &mut ios);
         ios
     }
@@ -634,10 +711,11 @@ impl Core {
     fn open_step(&mut self, open: OpenId, step: OpenStep, now_ms: u64, ios: &mut Vec<Io>) {
         match step {
             OpenStep::Send {
-                opening,
+                mut opening,
                 request,
                 attempt,
             } => {
+                opening.sending(now_ms);
                 let url: Arc<str> = Arc::from(opening.url());
                 self.send(Owner::Open(open), &url, request, attempt, ios);
                 self.opens.insert(open, OpenSlot {
@@ -729,13 +807,28 @@ impl Core {
         self.opened(open, Ok(Bound { binding, handle }));
     }
 
+    /// Registers `handle` as reader `binding`, as [`Core::bind_reader`] does after an open.
+    #[cfg(test)]
+    pub(crate) fn adopt_reader(&mut self, binding: BindingId, handle: Arc<BindingHandle>) {
+        self.readers.insert(binding, Reader {
+            handle,
+            unconnected: Unconnected::default(),
+        });
+    }
+
     /// A reader binding whose last connection closed, or that nobody connected to, retires now:
     /// it has nothing to drain. False when a connection or an open took it back meanwhile.
     fn retire_reader(&mut self, binding: BindingId) -> bool {
         let retired = self
             .readers
             .get(&binding)
-            .is_some_and(|r| r.handle.try_retire());
+            .is_some_and(|r| r.handle.life() == Life::Retired || r.handle.try_retire());
+        if retired {
+            if let Some(reader) = self.readers.get(&binding) {
+                reader.handle.retire_fills();
+            }
+            self.cancel_fills(binding);
+        }
         if retired && let Some(reader) = self.readers.remove(&binding) {
             reader.handle.release_root();
             self.events.push(DriverEvent::Retired { binding });
@@ -1008,7 +1101,7 @@ impl Core {
                         salvage,
                         now_ms,
                         ios,
-                        |root, name, first, fate| NewBuild {
+                        |root, name, first, fate, deadline_ms| NewBuild {
                             root,
                             name,
                             lineage,
@@ -1018,6 +1111,7 @@ impl Core {
                             claim: Some((epoch, activation)),
                             end: to,
                             fate,
+                            deadline_ms: Some(deadline_ms),
                         },
                     );
                 }
@@ -1081,13 +1175,19 @@ impl Core {
         salvage: Option<Incarnation>,
         now_ms: u64,
         ios: &mut Vec<Io>,
-        job: impl FnOnce(Arc<Root>, CanonicalPath, Position, Fate) -> NewBuild,
+        job: impl FnOnce(Arc<Root>, CanonicalPath, Position, Fate, u64) -> NewBuild,
     ) {
         let Some(b) = self.bindings.get_mut(&binding) else {
             return;
         };
         let name = b.name.clone();
-        let Stage::Opening { root, local, .. } = &mut b.stage else {
+        let Stage::Opening {
+            root,
+            local,
+            deadline_ms,
+            ..
+        } = &mut b.stage
+        else {
             return self.reset(binding, ResetKind::Internal, now_ms);
         };
         if !matches!(local, Local::Ready(_)) {
@@ -1106,7 +1206,7 @@ impl Core {
         };
         // Its files stay; only this handle on them closes.
         drop(old);
-        let job = job(Arc::clone(root), name, first, fate);
+        let job = job(Arc::clone(root), name, first, fate, *deadline_ms);
         if let Some(from) = discard_from {
             b.unacked.retain(|(position, _)| *position < from);
         }
@@ -1116,8 +1216,9 @@ impl Core {
     fn build_step(
         &mut self,
         binding: BindingId,
-        build: Box<Build>,
+        mut build: Box<Build>,
         step: BuildStep,
+        now_ms: u64,
         ios: &mut Vec<Io>,
     ) {
         let Some(b) = self.bindings.get_mut(&binding) else {
@@ -1128,6 +1229,7 @@ impl Core {
         };
         match step {
             BuildStep::Send { request, attempt } => {
+                build.sending(now_ms);
                 *local = Local::Rebuilding {
                     build,
                     wake_at: None,
@@ -1154,6 +1256,10 @@ impl Core {
             BuildStep::Restart => {
                 *local = Local::Busy;
                 self.disk(Owner::Disk(binding), DiskJob::Restart(build), ios);
+            }
+            BuildStep::Salvage(bytes) => {
+                *local = Local::Busy;
+                self.disk(Owner::Disk(binding), DiskJob::Salvage { build, bytes }, ios);
             }
             BuildStep::Apply(frames) => {
                 *local = Local::Busy;
@@ -1412,7 +1518,58 @@ impl Core {
         self.opened(open, Ok(Bound { binding, handle }));
     }
 
+    fn cancel_fills(&mut self, binding: BindingId) {
+        self.background.remove(&binding);
+        let keys: Vec<_> = self
+            .fills
+            .keys()
+            .filter(|(id, _)| *id == binding)
+            .copied()
+            .collect();
+        for key in keys {
+            if let Some(fill) = self.fills.remove(&key) {
+                for waiter in fill.waiters {
+                    let _sent = waiter.send(Err(crate::lazy::FetchError::Retired));
+                }
+            }
+        }
+        self.ios
+            .retain(|_, owner| !matches!(owner, Owner::Fill(id, _) if *id == binding));
+    }
+
+    /// A timed-out demand leaves its dispatched disk job as a tombstone. It still occupies a
+    /// slot after the Fill and its waiters are gone.
+    fn active_fills(&self, binding: BindingId) -> usize {
+        self.fills
+            .keys()
+            .filter(|(id, _)| *id == binding)
+            .count()
+            .saturating_add(
+                self.ios
+                    .values()
+                    .filter(|owner| {
+                        matches!(owner, Owner::FillDisk(id, segment)
+                if *id == binding && !self.fills.contains_key(&(*id, *segment)))
+                    })
+                    .count(),
+            )
+    }
+
+    fn segment_disk_pending(&self, binding: BindingId, segment: u32) -> bool {
+        self.ios
+            .values()
+            .any(|owner| *owner == Owner::FillDisk(binding, segment))
+    }
+
     fn retire_now(&mut self, binding: BindingId, now_ms: u64) {
+        if let Some(handle) = self.bindings.get(&binding).and_then(Binding::handle) {
+            handle.retire_fills();
+            handle.snapshots.snapper.stop();
+        }
+        // Fenced: a fill disk job still out runs under the fill lock `retire_fills` took and
+        // refuses, so the root goes now and an open of the stream in this process can take it.
+        // Its result finds no binding and is dropped.
+        self.cancel_fills(binding);
         let Some(mut b) = self.bindings.remove(&binding) else {
             return;
         };
@@ -1439,11 +1596,377 @@ impl Core {
         self.events.push(DriverEvent::Retired { binding });
     }
 
+    fn demand_pending_for(&self, handle: &Arc<BindingHandle>) -> bool {
+        self.fills
+            .values()
+            .any(|f| Arc::ptr_eq(&f.handle, handle) && !f.waiters.is_empty())
+    }
+
+    fn demand_pending(&self, binding: BindingId) -> bool {
+        self.fills
+            .iter()
+            .any(|((id, _), f)| *id == binding && !f.waiters.is_empty())
+    }
+
+    pub(crate) fn start_fill(
+        &mut self,
+        binding: BindingId,
+        handle: Arc<BindingHandle>,
+        url: Arc<str>,
+        rate: u64,
+        now_ms: u64,
+    ) -> Vec<Io> {
+        self.background.entry(binding).or_insert(Background {
+            handle,
+            url,
+            rate: rate.max(1),
+            next_byte_at: now_ms,
+            retry_at: now_ms,
+            retry: crate::replicator::backoff::Policy::default(),
+            cursor: 0,
+            exhausted: false,
+            slots: 1,
+        });
+        let mut ios = Vec::new();
+        self.tick_background(now_ms, &mut ios);
+        ios
+    }
+
+    fn background_failed(&mut self, binding: BindingId, segment: u32, now_ms: u64) {
+        if let Some(bg) = self.background.get_mut(&binding) {
+            bg.cursor = bg.cursor.min(segment);
+            bg.exhausted = false;
+            if let crate::replicator::backoff::Next::Wait {
+                at_ms, jitter_ms, ..
+            } = bg.retry.backoff(None, Attempt::default(), now_ms)
+            {
+                bg.retry_at = at_ms.saturating_add(self.rng.up_to(jitter_ms));
+            }
+        }
+    }
+
+    fn tick_background(&mut self, now_ms: u64, ios: &mut Vec<Io>) {
+        let bindings: Vec<_> = self.background.keys().copied().collect();
+        for binding in bindings {
+            let Some(bg) = self.background.get(&binding) else {
+                continue;
+            };
+            if bg.handle.reset().is_some()
+                || bg.handle.fills_retired()
+                || bg.handle.life() == Life::Retired
+            {
+                self.background.remove(&binding);
+                continue;
+            }
+            // Most loops stop here, before acquiring the page-map lock.
+            if bg.retry_at > now_ms || self.demand_pending(binding) {
+                continue;
+            }
+            let active = self.active_fills(binding);
+            if active >= bg.slots {
+                continue;
+            }
+            if bg.exhausted {
+                if active == 0 {
+                    self.background.remove(&binding);
+                }
+                continue;
+            }
+            let handle = Arc::clone(&bg.handle);
+            let url = Arc::clone(&bg.url);
+            let mut cursor = bg.cursor;
+            let mut segments = Vec::new();
+            let count;
+            {
+                let cache = handle.fill.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(map) = cache.map.as_ref().filter(|_| cache.invalid.is_none()) else {
+                    self.background.remove(&binding);
+                    continue;
+                };
+                count = map.fetch_limit.div_ceil(64);
+                // At most 256 segments (16K page bits) under xWrite's lock per wake. The next
+                // wake resumes at cursor even if this slice contained no absent segment.
+                let stop = cursor.saturating_add(256).min(count);
+                while cursor < stop && segments.len() < bg.slots.saturating_sub(active) {
+                    let segment = cursor;
+                    cursor = cursor.saturating_add(1);
+                    if self.fills.contains_key(&(binding, segment))
+                        || self.segment_disk_pending(binding, segment)
+                    {
+                        continue;
+                    }
+                    let first = segment.saturating_mul(64).saturating_add(1);
+                    if (first..=first.saturating_add(63).min(map.fetch_limit))
+                        .any(|p| !map.is_present(p))
+                    {
+                        segments.push(segment);
+                    }
+                }
+            }
+            if let Some(bg) = self.background.get_mut(&binding) {
+                bg.cursor = cursor;
+                bg.exhausted = cursor >= count;
+            }
+            for segment in segments {
+                match super::fill::Fill::new(Arc::clone(&handle), Arc::clone(&url), segment, now_ms)
+                {
+                    Ok(mut fill) => {
+                        fill.background = true;
+                        let step = fill.next();
+                        self.fill_step((binding, segment), fill, step, now_ms, ios);
+                    }
+                    Err(error) => {
+                        if error != crate::lazy::FetchError::Retired {
+                            handle
+                                .fill
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .failed(error);
+                            self.background_failed(binding, segment, now_ms);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn fetch_page(
+        &mut self,
+        binding: BindingId,
+        handle: Arc<BindingHandle>,
+        url: Arc<str>,
+        segment: u32,
+        waiter: std::sync::mpsc::Sender<Result<(), crate::lazy::FetchError>>,
+        now_ms: u64,
+    ) -> Vec<Io> {
+        let key = (binding, segment);
+        if !self.fills.contains_key(&key) && self.segment_disk_pending(binding, segment) {
+            // A disk job of an earlier attempt is still out: the demand waits for it, under its
+            // own deadline, with no request of its own. Its result answers the demand, a failure
+            // through the ordinary retry from an index.
+            match super::fill::Fill::new(handle, url, segment, now_ms) {
+                Ok(mut fill) => {
+                    fill.waiters.push(waiter);
+                    self.fills.insert(key, fill);
+                }
+                Err(e) => {
+                    let _sent = waiter.send(Err(e));
+                }
+            }
+            return Vec::new();
+        }
+        if let Some(fill) = self.fills.get_mut(&key) {
+            fill.waiters.push(waiter);
+            fill.background = false;
+            fill.deadline = now_ms.saturating_add(
+                fill.handle
+                    .page_fetch_ms
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
+            if fill.parked || fill.wake_at.is_some() {
+                fill.wake_at = Some(now_ms);
+            }
+            return Vec::new();
+        }
+        let mut fill = match super::fill::Fill::new(handle, url, segment, now_ms) {
+            Ok(fill) => fill,
+            Err(e) => {
+                let _sent = waiter.send(Err(e));
+                return Vec::new();
+            }
+        };
+        fill.waiters.push(waiter);
+        let step = fill.next();
+        let mut ios = Vec::new();
+        self.fill_step(key, fill, step, now_ms, &mut ios);
+        ios
+    }
+
+    fn fill_step(
+        &mut self,
+        key: (BindingId, u32),
+        mut fill: super::fill::Fill,
+        step: super::fill::Step,
+        now_ms: u64,
+        ios: &mut Vec<Io>,
+    ) {
+        use super::fill::Step;
+        fill.wake_at = None;
+        fill.parked = false;
+        match step {
+            Step::Done(result) => {
+                // The read path counts a demand failure once, including a caller-side timeout.
+                // Only autonomous failures belong to the background driver.
+                if fill.background && fill.waiters.is_empty() {
+                    if let Err(error) = &result {
+                        if *error != crate::lazy::FetchError::Retired {
+                            fill.handle
+                                .fill
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .failed(error.clone());
+                        }
+                    } else if let Some(bg) = self.background.get_mut(&key.0) {
+                        bg.retry = crate::replicator::backoff::Policy::default();
+                        bg.retry_at = now_ms;
+                    }
+                }
+                // A demand takeover that fails still leaves this segment for the background
+                // cursor; retry it later without counting the demand error in this layer.
+                if matches!(&result, Err(error) if *error != crate::lazy::FetchError::Retired) {
+                    self.background_failed(key.0, key.1, now_ms);
+                }
+                // A `stale` reader resets too: reviving it would fail every absent read again.
+                if let Some(kind) = result
+                    .as_ref()
+                    .err()
+                    .and_then(crate::lazy::FetchError::resets)
+                {
+                    self.reset_binding(key.0, kind, fill.deadline);
+                }
+                for waiter in fill.waiters {
+                    let _sent = waiter.send(result.clone());
+                }
+                return;
+            }
+            Step::Wait { at_ms, jitter_ms } => {
+                fill.wake_at = Some(
+                    at_ms
+                        .saturating_add(self.rng.up_to(jitter_ms))
+                        .min(fill.deadline),
+                )
+            }
+            Step::Send(request, attempt) => {
+                if matches!(request.target, crate::wire::Target::Pack { .. })
+                    && let Some(bg) = self.background.get_mut(&key.0)
+                {
+                    bg.slots = 2;
+                }
+                if fill.background && self.demand_pending(key.0) {
+                    fill.parked = true;
+                    self.fills.insert(key, fill);
+                    return;
+                }
+                if fill.background
+                    && matches!(request.target, crate::wire::Target::Pack { .. })
+                    && fill.reserved.is_none()
+                    && let Some(bg) = self.background.get_mut(&key.0)
+                {
+                    fill.wake_at = Some(bg.reserve(request.answer_bytes, now_ms));
+                    // Rate waiting is not network unavailability.
+                    fill.deadline = fill.wake_at.unwrap_or(now_ms).saturating_add(
+                        fill.handle
+                            .page_fetch_ms
+                            .load(std::sync::atomic::Ordering::Acquire),
+                    );
+                    fill.reserved = fill.wake_at;
+                    self.fills.insert(key, fill);
+                    return;
+                }
+                if fill.background
+                    && let Some(at) = fill.reserved
+                    && now_ms < at
+                {
+                    fill.wake_at = Some(at);
+                    self.fills.insert(key, fill);
+                    return;
+                }
+                fill.reserved = None;
+                let id = IoId(self.id());
+                self.ios.insert(id, Owner::Fill(key.0, key.1));
+                ios.push(Io::Http(HttpIo {
+                    id,
+                    url: Arc::clone(&fill.url),
+                    request: *request,
+                    attempt,
+                }));
+            }
+            Step::Disk(job) => {
+                let id = IoId(self.id());
+                self.ios.insert(id, Owner::FillDisk(key.0, key.1));
+                ios.push(Io::Disk(DiskIo {
+                    id,
+                    job: DiskJob::Fill(job),
+                }));
+            }
+        }
+        self.fills.insert(key, fill);
+    }
+
+    fn tick_fills(&mut self, now_ms: u64, ios: &mut Vec<Io>) {
+        let keys: Vec<_> = self
+            .fills
+            .iter()
+            .filter_map(|(key, f)| {
+                if self
+                    .ios
+                    .values()
+                    .any(|owner| *owner == Owner::FillDisk(key.0, key.1))
+                {
+                    return (!f.background && now_ms >= f.deadline).then_some(*key);
+                }
+                if f.parked
+                    && self.demand_pending(key.0)
+                    && !f.handle.fills_retired()
+                    && f.handle.reset().is_none()
+                {
+                    return None;
+                }
+                ((now_ms >= f.deadline
+                    && (!f.background
+                        || !self
+                            .ios
+                            .values()
+                            .any(|owner| *owner == Owner::Fill(key.0, key.1))))
+                    || f.handle.reset().is_some()
+                    || f.handle.fills_retired()
+                    || (f.parked && !self.demand_pending(key.0))
+                    || f.wake_at.is_some_and(|at| now_ms >= at))
+                .then_some(*key)
+            })
+            .collect();
+        for key in keys {
+            if let Some(mut fill) = self.fills.remove(&key) {
+                if fill.parked {
+                    fill.deadline = now_ms.saturating_add(
+                        fill.handle
+                            .page_fetch_ms
+                            .load(std::sync::atomic::Ordering::Acquire),
+                    );
+                }
+                let step = if fill.handle.fills_retired() {
+                    super::fill::Step::Done(Err(crate::lazy::FetchError::Retired))
+                } else if let Some(kind) = fill.handle.reset() {
+                    super::fill::Step::Done(Err(crate::lazy::FetchError::Reset(kind)))
+                } else if now_ms >= fill.deadline {
+                    super::fill::Step::Done(Err(crate::lazy::FetchError::Unavailable(
+                        "page fetch deadline exceeded".into(),
+                    )))
+                } else {
+                    fill.next()
+                };
+                // Late HTTP answers belong to this attempt, never to a later retry of the segment.
+                if matches!(step, super::fill::Step::Done(_)) {
+                    self.ios
+                        .retain(|_, owner| *owner != Owner::Fill(key.0, key.1));
+                }
+                self.fill_step(key, fill, step, now_ms, ios);
+            }
+        }
+    }
+
     /// What came of request `io`.
     pub(crate) fn completed(&mut self, io: IoId, exchange: Exchange, now_ms: u64) -> Vec<Io> {
         let mut ios = Vec::new();
         match self.ios.remove(&io) {
-            None | Some(Owner::Disk(_)) => {}
+            Some(Owner::Fill(binding, segment)) => {
+                if let Some(mut fill) = self.fills.remove(&(binding, segment)) {
+                    let step = fill.answered(exchange, now_ms);
+                    self.fill_step((binding, segment), fill, step, now_ms, &mut ios);
+                }
+            }
+            None | Some(Owner::Disk(_) | Owner::FillDisk(..)) => {}
             Some(Owner::Open(open)) => {
                 if let Some(slot) = self.opens.remove(&open) {
                     let lineage = self.lineage();
@@ -1471,7 +1994,7 @@ impl Core {
                         return;
                     };
                     let step = build.answered(exchange, now_ms);
-                    core.build_step(binding, build, step, &mut ios);
+                    core.build_step(binding, build, step, now_ms, &mut ios);
                 });
             }
         }
@@ -1482,7 +2005,23 @@ impl Core {
     pub(crate) fn disk_done(&mut self, io: IoId, done: DiskDone, now_ms: u64) -> Vec<Io> {
         let mut ios = Vec::new();
         match self.ios.remove(&io) {
-            None | Some(Owner::Replicator(..) | Owner::Rebuild(_)) => {}
+            Some(Owner::FillDisk(binding, segment)) => {
+                let result = match done {
+                    DiskDone::Filled(result) => result,
+                    _ => Err(crate::lazy::FetchError::Unavailable(
+                        "fill disk worker failed".into(),
+                    )),
+                };
+                if let Some(mut fill) = self.fills.remove(&(binding, segment)) {
+                    let step = fill.disk_done(result, now_ms);
+                    self.fill_step((binding, segment), fill, step, now_ms, &mut ios);
+                } else if result.is_err() {
+                    // A tombstone failed: the background filler passed over the segment while
+                    // the job was out, so it comes back to it.
+                    self.background_failed(binding, segment, now_ms);
+                }
+            }
+            None | Some(Owner::Replicator(..) | Owner::Rebuild(_) | Owner::Fill(..)) => {}
             Some(Owner::Open(open)) => {
                 if let Some(slot) = self.opens.remove(&open) {
                     if let Some(e) = slot.failing {
@@ -1545,7 +2084,7 @@ impl Core {
                 result: Ok(()),
             } => {
                 let step = build.next();
-                self.build_step(binding, build, step, ios);
+                self.build_step(binding, build, step, now_ms, ios);
             }
             DiskDone::Published(Ok(Published { m, attach, .. })) => {
                 b.attach = attach;
@@ -1593,7 +2132,7 @@ impl Core {
             | DiskDone::Chunk { result: Err(e), .. }
             | DiskDone::Published(Err(e))
             | DiskDone::Prepared(Err(e)) => self.fail_open(binding, e),
-            DiskDone::Prepared(Ok(_)) | DiskDone::Panicked => {
+            DiskDone::Prepared(Ok(_)) | DiskDone::Panicked | DiskDone::Filled(_) => {
                 self.reset(binding, ResetKind::Internal, now_ms);
             }
         }
@@ -1603,6 +2142,8 @@ impl Core {
     pub(crate) fn tick(&mut self, now_ms: u64) -> Vec<Io> {
         let mut ios = Vec::new();
         self.start_deferred(now_ms, &mut ios);
+        self.tick_fills(now_ms, &mut ios);
+        self.tick_background(now_ms, &mut ios);
         let opens: Vec<OpenId> = self.opens.keys().copied().collect();
         for open in opens {
             let Some(slot) = self.opens.remove(&open) else {
@@ -1620,6 +2161,15 @@ impl Core {
                 } else {
                     self.opened(open, Err(e));
                 }
+            } else if slot.opening.cutoff().is_some_and(|at| now_ms >= at) {
+                // The salvage request still out, if any, is never answered to the open.
+                self.ios.retain(|_, owner| *owner != Owner::Open(open));
+                let step = guard::contain(
+                    "driver_open",
+                    || OpenStep::Fail(OpenError::Panicked),
+                    || slot.opening.end_hydration(),
+                );
+                self.open_step(open, step, now_ms, &mut ios);
             } else if slot.wake_at.is_some_and(|at| now_ms >= at) {
                 let step = guard::contain(
                     "driver_open",
@@ -1656,6 +2206,9 @@ impl Core {
     /// failed starts again at once ([`crate::snapshotter::Snapshots::token_changed`]). Timers
     /// that are not a `401`'s stay as they were.
     pub(crate) fn token_changed(&mut self, now_ms: u64) -> Vec<Io> {
+        for fill in self.fills.values_mut() {
+            fill.token_changed();
+        }
         for slot in self.opens.values_mut() {
             let waiting = slot.wake_at.is_some();
             if slot.opening.token_changed(waiting) {
@@ -1728,12 +2281,21 @@ impl Core {
                 };
                 return self.fail_open(binding, OpenError::Unavailable(condition));
             }
-            if let Local::Rebuilding { wake_at, .. } = local
+            if let Local::Rebuilding { build, .. } = local
+                && build.cutoff().is_some_and(|at| now_ms >= at)
+                && let Local::Rebuilding { mut build, .. } = std::mem::replace(local, Local::Idle)
+            {
+                // The salvage request still out, if any, is never answered to the rebuild.
+                self.ios
+                    .retain(|_, owner| *owner != Owner::Rebuild(binding));
+                let step = build.end_hydration();
+                self.build_step(binding, build, step, now_ms, ios);
+            } else if let Local::Rebuilding { wake_at, .. } = local
                 && wake_at.is_some_and(|at| now_ms >= at)
                 && let Local::Rebuilding { build, .. } = std::mem::replace(local, Local::Idle)
             {
                 let step = build.next();
-                self.build_step(binding, build, step, ios);
+                self.build_step(binding, build, step, now_ms, ios);
             }
         }
         let Some(b) = self.bindings.get_mut(&binding) else {
@@ -1974,3 +2536,6 @@ impl Core {
         Vec::new()
     }
 }
+
+#[cfg(test)]
+mod tests;

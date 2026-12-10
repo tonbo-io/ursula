@@ -5,20 +5,23 @@
 //! ```text
 //! <root>/salvage/<YYYYMMDDTHHMMSSZ>-<reason>[-<k>]/
 //!   manifest.json     what the generation was: path, cluster, tokens, acknowledged position
-//!   db                a plain SQLite database: SQLite's magic in bytes 0..16 (a replaced db as found)
+//!   db                plain when complete and fully present; sparse keeps its generation marker
 //!   log/              the generation's log, kept
 //! ```
 //!
 //! A salvage is made by one rename of the generation directory, so it needs no free space. Its db
-//! already holds every commit of its valid log (the open materialized it), so restoring SQLite's
-//! magic in place of the page-1 marker makes it a database any SQLite opens. A db file found
-//! replaced is left as it was found.
+//! already holds every commit of its valid log (the open materialized it). Before publishing the
+//! replacement, a build tries to fetch its absent pages. Only a fully present db gets SQLite's
+//! magic back; an incomplete salvage records `plain: false` and `absent_pages` and keeps the
+//! generation marker. A db file found replaced is left as it was found.
 //!
 //! The manifest goes into the generation directory before the publish that supersedes it, with
 //! `state: "moving"`, and says `complete` once the magic is back. A crash at any step is finished
 //! at the next open: a superseded generation with a manifest is moved here, a salvage still
 //! `moving` is completed, and a manifest in a generation nothing supersedes (the publish never
 //! happened) is deleted ([`crate::generation::Root::finish_leftovers`]).
+
+pub(crate) mod fill;
 
 use std::fs::File;
 use std::fs::{self};
@@ -85,7 +88,7 @@ pub(crate) enum State {
     /// Written into the generation before its publish; the move or the magic may not have
     /// happened yet.
     Moving,
-    /// Moved and plain.
+    /// Moved and completed; `plain` says whether the db is self-contained.
     Complete,
 }
 
@@ -127,6 +130,8 @@ pub(crate) struct Manifest {
     pub(crate) acknowledged: Option<Acknowledged>,
     /// Whether the db opens as a plain SQLite database once the salvage completes.
     pub(crate) plain: bool,
+    /// Pages still dependent on unavailable snapshot packs. u32::MAX means the map is unreadable.
+    pub(crate) absent_pages: u32,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -208,6 +213,7 @@ impl Manifest {
                 number(self.acknowledged.map(|a| a.unacknowledged)),
             ),
             ("plain", self.plain.to_string()),
+            ("absent_pages", self.absent_pages.to_string()),
         ])
     }
 
@@ -285,6 +291,8 @@ impl Manifest {
             stream_incarnation: token("stream_incarnation")?,
             acknowledged,
             plain,
+            absent_pages: u32::try_from(number("absent_pages")?.ok_or(field("absent_pages"))?)
+                .map_err(|_overflow| field("absent_pages"))?,
         })
     }
 
@@ -419,7 +427,10 @@ pub(crate) fn move_into(root: &Path, from: &Path, m: &Manifest) -> Result<PathBu
 /// Completes the salvage in `dir`: SQLite's magic in place of the generation's marker (a db
 /// file found replaced stays as it was), the db fsynced, then the manifest says `complete`.
 pub(crate) fn complete(dir: &Path, mut m: Manifest) -> Result<(), SalvageError> {
-    if let (Reason::HistoryChanged | Reason::Recreated, Some(lineage)) = (m.reason, m.lineage) {
+    if m.plain
+        && m.absent_pages == 0
+        && let (Reason::HistoryChanged | Reason::Recreated, Some(lineage)) = (m.reason, m.lineage)
+    {
         let path = dir.join("db");
         let db = File::options()
             .read(true)

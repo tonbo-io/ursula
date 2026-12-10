@@ -52,7 +52,7 @@ export type { BearerToken, TokenProvider } from "./token.ts";
 /** {@link open}'s options: where the cache is, how to reach the stream, and node:sqlite's own settings. */
 export interface OpenOptions extends Omit<DatabaseSyncOptions, "open" | "readOnly"> {
 	/**
-	 * The cache root, created when missing. By default (`undefined`) `<user cache>/sqlite-ursula/0.8`,
+	 * The cache root, created when missing. By default (`undefined`) `<user cache>/sqlite-ursula/0.12`,
 	 * also when the stream is open in this process under another root.
 	 */
 	readonly dir?: string | undefined;
@@ -69,6 +69,12 @@ export interface OpenOptions extends Omit<DatabaseSyncOptions, "open" | "readOnl
 	readonly signal?: AbortSignal | undefined;
 	/** How many bytes of compressed commits may wait for the stream before writes fail with `backlog_full`. By default 64 MiB. */
 	readonly maxPendingBytes?: number | undefined;
+	/** Deadline for fetching an absent page during a statement, 30 s by default. */
+	readonly pageFetchMs?: number | undefined;
+	/** Fetch missing segments in the background (default), or only when read. */
+	readonly fill?: "background" | "lazy" | undefined;
+	/** Background download limit in bytes per second, 32 MiB/s by default. */
+	readonly fillBytesPerSecond?: number | undefined;
 	/**
 	 * When the stream is missing and the local cache holds data: create the stream again, moving the
 	 * cache aside into the cache root's `salvage/` (reason `recreated`), instead of failing with
@@ -154,7 +160,7 @@ const byAbort = new WeakSet<object>();
  * fails `unauthorized` with that failure as its cause, and action `retry` unless it failed for good.
  */
 export async function open(url: string | URL, options: OpenOptions = {}): Promise<UrsulaDatabase> {
-	const { dir, token, signal, maxPendingBytes, recreate, readOnly, timeout, ...rest } = options;
+	const { dir, token, signal, maxPendingBytes, pageFetchMs, fill, fillBytesPerSecond, recreate, readOnly, timeout, ...rest } = options;
 	const stream = String(url);
 	const settings: Record<string, unknown> = { timeout_ms: EXTENSION_OPEN_MS };
 	if (token !== undefined && typeof token !== "string" && typeof token !== "function") {
@@ -165,6 +171,20 @@ export async function open(url: string | URL, options: OpenOptions = {}): Promis
 			throw new UrsulaSetupError(`invalid_argument: maxPendingBytes must be a whole number of bytes, not ${maxPendingBytes}`, "invalid_argument");
 		}
 		settings.max_pending_bytes = maxPendingBytes;
+	}
+	if (fill !== undefined) {
+		if (fill !== "background" && fill !== "lazy") throw new UrsulaSetupError("invalid_argument: fill must be background or lazy", "invalid_argument");
+		settings.fill = fill;
+	}
+	if (fillBytesPerSecond !== undefined) {
+		if (!Number.isSafeInteger(fillBytesPerSecond) || fillBytesPerSecond <= 0) throw new UrsulaSetupError("invalid_argument: fillBytesPerSecond must be a positive whole number of bytes", "invalid_argument");
+		settings.fill_bytes_per_second = fillBytesPerSecond;
+	}
+	if (pageFetchMs !== undefined) {
+		if (!Number.isSafeInteger(pageFetchMs) || pageFetchMs <= 0) {
+			throw new UrsulaSetupError(`invalid_argument: pageFetchMs must be a positive whole number of milliseconds, not ${pageFetchMs}`, "invalid_argument");
+		}
+		settings.page_fetch_ms = pageFetchMs;
 	}
 	if (recreate !== undefined) {
 		if (typeof recreate !== "boolean") {

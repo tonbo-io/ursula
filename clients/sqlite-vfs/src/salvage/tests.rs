@@ -33,6 +33,7 @@ fn manifest(reason: Reason) -> Manifest {
             unacknowledged: 2,
         }),
         plain: true,
+        absent_pages: 0,
     }
 }
 
@@ -46,7 +47,7 @@ fn the_manifest_renders_as_its_golden_json() {
             r#""cluster_id":"cluster-a","lineage":"abababababababababababababababab","#,
             r#""incarnation":"4503599627370497","stream_incarnation":"4503599627370498","#,
             r#""acknowledged_position":7,"acknowledged_offset":1234,"unacknowledged":2,"#,
-            r#""plain":true}"#
+            r#""plain":true,"absent_pages":0}"#
         )
     );
     let replaced = Manifest {
@@ -65,7 +66,7 @@ fn the_manifest_renders_as_its_golden_json() {
             r#""time":"2026-10-16T12:34:56Z","path":"/v1/stream/b/db","#,
             r#""cluster_id":null,"lineage":null,"incarnation":null,"stream_incarnation":null,"#,
             r#""acknowledged_position":null,"acknowledged_offset":null,"unacknowledged":null,"#,
-            r#""plain":false}"#
+            r#""plain":false,"absent_pages":0}"#
         )
     );
 }
@@ -163,4 +164,40 @@ fn a_replaced_db_is_left_as_it_was_found() {
     let moved = move_into(tmp.path(), &dir, &m).unwrap();
     complete(&moved, m).unwrap();
     assert_eq!(std::fs::read(moved.join("db")).unwrap(), before);
+}
+
+// A sparse salvage must remain visibly non-SQLite, including completion repeated after a crash.
+// The negative control restores the magic and must fail the same safety oracle.
+#[test]
+fn sparse_salvage_completion_keeps_the_marker_and_the_negative_control_breaks_it() {
+    for restore_magic in [false, true] {
+        let tmp = TempDir::new("salvage-sparse");
+        let mut m = manifest(Reason::HistoryChanged);
+        m.plain = false;
+        m.absent_pages = 65;
+        let dir = generation(tmp.path(), m.lineage.unwrap());
+        write_manifest(&dir, &m).unwrap();
+        let moved = move_into(tmp.path(), &dir, &m).unwrap();
+        super::finish(tmp.path()).unwrap();
+        complete(&moved, m.clone()).unwrap();
+        if restore_magic {
+            use std::os::unix::fs::FileExt;
+            std::fs::File::options()
+                .write(true)
+                .open(moved.join("db"))
+                .unwrap()
+                .write_all_at(&SQLITE_MAGIC, 0)
+                .unwrap();
+        }
+        let bytes = std::fs::read(moved.join("db")).unwrap();
+        let safe = marker::is_marked(&bytes[..marker::LEN], m.lineage.unwrap());
+        assert_eq!(
+            safe, !restore_magic,
+            "sparse salvage must refuse plain SQLite opens"
+        );
+        let saved = super::read_manifest(&moved).unwrap().unwrap();
+        assert!(!saved.plain);
+        assert_eq!(saved.absent_pages, 65);
+        assert_eq!(saved.state, State::Complete);
+    }
 }

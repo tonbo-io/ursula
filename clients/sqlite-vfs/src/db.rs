@@ -313,6 +313,9 @@ impl Registry {
 
 /// An open in progress, and who asked for it.
 struct OpenEntry {
+    background_fill: bool,
+    fill_bytes_per_second: u64,
+    page_fetch_ms: u64,
     open: OpenId,
     /// The URL it was asked with.
     url: String,
@@ -429,6 +432,13 @@ pub(crate) fn failure_state_at(full: &str) -> Option<FailureState> {
     Some(FailureState {
         reset: b.reset_kind(),
         refused,
+        read_refused: b
+            .handle
+            .fill
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .error
+            .clone(),
         retired: matches!(b.handle.life(), Life::Retired | Life::GivenUp),
     })
 }
@@ -510,6 +520,9 @@ pub(crate) fn open(
                     };
                     let open = driver().open(spec)?;
                     reg.opens.insert(key.clone(), OpenEntry {
+                        page_fetch_ms: options.page_fetch_ms,
+                        background_fill: options.background_fill,
+                        fill_bytes_per_second: options.fill_bytes_per_second,
                         open,
                         url: url.to_owned(),
                         dir: requested.clone(),
@@ -683,15 +696,31 @@ fn take(name: &OpenKey, open: OpenId, timeout_ms: u64) -> Result<Option<Opened>,
         let ours = reg.opens.get(name).is_some_and(|entry| entry.open == open);
         return Ok(ours.then_some(Opened::Pending(open)));
     };
-    let url = reg
-        .opens
-        .remove(name)
-        .map(|entry| entry.url)
-        .unwrap_or_default();
+    let entry = reg.opens.remove(name);
+    let page_fetch_ms = entry
+        .as_ref()
+        .map_or(crate::lazy::DEFAULT_PAGE_FETCH_MS, |entry| {
+            entry.page_fetch_ms
+        });
+    let background_fill = entry.as_ref().is_none_or(|e| e.background_fill);
+    let fill_rate = entry.as_ref().map_or(32 << 20, |e| e.fill_bytes_per_second);
+    let url = entry.map(|entry| entry.url).unwrap_or_default();
     let bound = match outcome {
         Ok(bound) => bound,
         Err(e) => return Err(Error::Open(e)),
     };
+    bound
+        .handle
+        .page_fetch_ms
+        .store(page_fetch_ms, std::sync::atomic::Ordering::Release);
+    if background_fill {
+        driver().start_fill(
+            bound.binding,
+            Arc::clone(&bound.handle),
+            Arc::from(url.as_str()),
+            fill_rate,
+        )?;
+    }
     reg.registering.insert(name.clone());
     drop(reg);
     let _registering = Registering(name);
@@ -778,7 +807,7 @@ fn forget(open: OpenId) -> Option<String> {
     reg.opens.remove(&name).map(|entry| entry.url)
 }
 
-/// The default cache root (design: Layout): `<user cache>/sqlite-ursula/0.8`.
+/// The default cache root (design: Layout): `<user cache>/sqlite-ursula/0.12`.
 fn default_dir() -> PathBuf {
     let home = || std::env::var_os("HOME").map(PathBuf::from);
     let cache = std::env::var_os("XDG_CACHE_HOME")
@@ -792,7 +821,7 @@ fn default_dir() -> PathBuf {
             }
         })
         .unwrap_or_else(std::env::temp_dir);
-    cache.join("sqlite-ursula").join("0.8")
+    cache.join("sqlite-ursula").join("0.12")
 }
 
 /// A binding of a fresh generation under `dir`, for tests of the file methods. It is in no
@@ -1057,6 +1086,9 @@ mod tests {
         // The open in progress under the second root.
         reg.opens.insert(key.clone(), OpenEntry {
             open: OpenId(7),
+            background_fill: true,
+            fill_bytes_per_second: OpenOptions::default().fill_bytes_per_second,
+            page_fetch_ms: crate::lazy::DEFAULT_PAGE_FETCH_MS,
             url: b.url.clone(),
             dir: there.clone(),
             waiting: 0,
@@ -1093,10 +1125,10 @@ mod tests {
         assert_eq!(activation_of(&named), Activation([7; 16]));
     }
 
-    // The cache root ends in `sqlite-ursula/0.8`, so 0.7's caches are never read.
+    // The cache root ends in `sqlite-ursula/0.12`, so 0.11's manifests and earlier caches are never read.
     #[test]
     fn the_default_dir_is_versioned() {
-        assert!(default_dir().ends_with(std::path::Path::new("sqlite-ursula").join("0.8")));
+        assert!(default_dir().ends_with(std::path::Path::new("sqlite-ursula").join("0.12")));
     }
 
     // A main-db write is a checkpoint's, or a closing connection's checkpoint, and nothing else.
