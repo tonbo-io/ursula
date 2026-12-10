@@ -34,6 +34,7 @@ use ursula_proto::admin::BackupColdCheck;
 use ursula_proto::admin::BackupInfo;
 use ursula_stream::BACKUP_FORMAT_VERSION;
 use ursula_stream::BackupSnapshotError;
+use ursula_stream::RESTORED_OLDER_BACKUP_FORMAT;
 use ursula_stream::StreamSnapshotError;
 use ursula_stream::StreamStateMachine;
 
@@ -75,8 +76,9 @@ pub enum BackupError {
     EncodeManifest(#[source] serde_json::Error),
     /// E9: a manifest of a backup format this ursulactl does not restore.
     #[error(
-        "backup manifest format_version {found}; this ursulactl restores backup formats 5 and \
-         {BACKUP_FORMAT_VERSION} and writes {BACKUP_FORMAT_VERSION}"
+        "backup manifest format_version {found}; this ursulactl restores backup formats \
+         {RESTORED_OLDER_BACKUP_FORMAT} and {BACKUP_FORMAT_VERSION} and writes \
+         {BACKUP_FORMAT_VERSION}"
     )]
     UnsupportedManifest { found: u32 },
     /// E9: a target cluster of another backup format, checked before the

@@ -47,6 +47,7 @@ pub use command::COMMAND_LOG_OVERHEAD_BYTES;
 pub use command::StreamCommand;
 pub use format::BACKUP_FORMAT_VERSION;
 pub use format::FORMAT_EPOCH;
+pub use format::RESTORED_OLDER_BACKUP_FORMAT;
 pub use format::backup_format_refusal;
 pub use format::format_epoch_refusal;
 pub use format::restores_backup_format;

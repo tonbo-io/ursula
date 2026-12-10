@@ -240,7 +240,7 @@ const _: () = assert!(BACKUP_FORMAT_VERSION <= FORMAT_EPOCH);
 
 /// The backup format a restore also reads besides [`BACKUP_FORMAT_VERSION`]:
 /// format 5, which 0.9 to 0.11 write (`snapshot_v5`).
-pub(crate) const RESTORED_OLDER_BACKUP_FORMAT: u32 = 5;
+pub const RESTORED_OLDER_BACKUP_FORMAT: u32 = 5;
 
 /// Whether this binary restores a backup of backup format `found`: its own,
 /// or format 5, whose group objects decode with what format 8 added empty.

@@ -167,7 +167,7 @@ mod tests {
     /// value in every field rather than a consistent group, so the state
     /// machine's restore checks are not its subject here.
     #[test]
-    fn a_backup_format_5_group_object_restores_with_what_format_8_added_empty() {
+    fn a_backup_format_5_group_object_decodes_with_what_format_8_added_empty() {
         let bytes = group_object();
         // The format-5 types hold every field of the document, in order.
         let v5: StreamSnapshotV5 = msgpack::decode(&bytes).expect("format 5 decodes");
