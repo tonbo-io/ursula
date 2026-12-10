@@ -334,6 +334,66 @@ fn the_spool_lives_in_the_given_directory_and_a_leftover_is_replaced() {
     assert_eq!(world.image(published.index.as_ref().unwrap()), source);
 }
 
+/// Hides the stream's snapshot from every HEAD until this attempt's commit: the attempt then
+/// meets an earlier attempt's publish only as the commit's `409`.
+struct HiddenSnapshot<'a> {
+    world: &'a World,
+    committed: Mutex<bool>,
+}
+
+impl Transport for HiddenSnapshot<'_> {
+    fn send(&self, request: &Request, attempt: Attempt) -> Exchange {
+        if matches!(request.target, Target::Snapshot { .. }) && request.method == Method::Put {
+            *self.committed.lock().unwrap() = true;
+        }
+        if request.method == Method::Head && !*self.committed.lock().unwrap() {
+            let mut raw = self.world.server.lock().unwrap().handle(PATH, request);
+            raw.headers
+                .retain(|(name, _)| !name.starts_with("stream-snapshot"));
+            return raw.received(request);
+        }
+        self.world.transport.send(request, attempt)
+    }
+}
+
+/// An earlier attempt of the same boundary whose commit applied late makes this attempt's commit
+/// answer `409` at the same W with another digest, its pack ids being minted. The earlier
+/// index names this boundary, so the boundary is published and snapshots go on.
+#[test]
+fn a_409_at_the_same_w_from_an_earlier_attempt_is_published() {
+    let world = World::new(64 << 10);
+    let source: Vec<u8> = (0..130 * PAGE).map(|i| (i / PAGE) as u8).collect();
+    let earlier = world.publish(fields(1, 1), &source, None);
+    let hidden = HiddenSnapshot {
+        world: &world,
+        committed: Mutex::new(false),
+    };
+    let mut confirmed = Vec::new();
+    let again = publish(
+        &world.remote(&hidden),
+        world.dir.path(),
+        fields(1, 1),
+        130,
+        None,
+        u64::MAX,
+        |first, count| Ok(source[first as usize * PAGE..(first + count) as usize * PAGE].to_vec()),
+        || Ok(()),
+        |snapshot| {
+            confirmed.push(snapshot);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(
+        *hidden.committed.lock().unwrap(),
+        "the attempt never reached its commit"
+    );
+    assert!(matches!(again.outcome, super::Outcome::Published { .. }));
+    assert_eq!(again.snapshot, earlier.snapshot);
+    assert_eq!(confirmed, vec![earlier.snapshot]);
+    assert_eq!(world.image(again.index.as_ref().unwrap()), source);
+}
+
 struct LostBatch<'a> {
     inner: &'a dyn Transport,
     requests: Mutex<Vec<Request>>,

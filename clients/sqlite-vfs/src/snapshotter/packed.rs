@@ -921,11 +921,28 @@ fn publish_inner(
                 offset: latest.offset,
             }
         }
+        // An earlier attempt of this boundary, whose commit applied late, published at the same
+        // W. Its pack ids were minted, so its digest differs: its index names this boundary,
+        // which is then published, as at the start of a publish.
         Ok(Typed::Snapshot(ursula_headers::SnapshotPublishAnswer::Conflict { latest }))
             if latest.offset == fields.offset =>
         {
-            return Err(SnapshotFailure::Conflict {
-                offset: fields.offset,
+            let latest = *latest;
+            let earlier = read_index(remote, latest, limits.request)?;
+            if earlier.fields != fields || earlier.pages != pages {
+                return Err(SnapshotFailure::Conflict {
+                    offset: fields.offset,
+                });
+            }
+            confirmed(latest)?;
+            known.retain(|id, _size| earlier.packs.packs().contains(id));
+            return Ok(Published {
+                outcome: Outcome::Published {
+                    offset: fields.offset,
+                },
+                snapshot: latest,
+                index: Some(earlier),
+                bytes: 0,
             });
         }
         _ => return Err(refusal("packed commit", &answer, stored)),
