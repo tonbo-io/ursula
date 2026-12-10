@@ -326,6 +326,10 @@ pub(crate) enum Event {
 
 /// What the replicator asks the driver to do, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the common Send action keeps its bounded wire Request inline rather than adding an allocation to every append"
+)]
 pub(crate) enum Action {
     Send {
         id: RequestId,

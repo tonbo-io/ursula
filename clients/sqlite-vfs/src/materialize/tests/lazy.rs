@@ -208,6 +208,10 @@ fn handle(root: Arc<Root>, published: Published, token: Incarnation) -> Arc<Bind
     ))
 }
 
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "the deterministic test driver panics on an unexpected state, and returns the production fill result"
+)]
 fn fill(
     server: &mut ModelServer,
     handle: &Arc<BindingHandle>,

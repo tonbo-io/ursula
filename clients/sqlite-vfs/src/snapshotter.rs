@@ -375,7 +375,7 @@ fn due(b: &Binding) -> (u32, bool) {
                                     .get(j)
                                     .copied()
                                     .map(u64::from)
-                                    .unwrap_or(64 * PAGE as u64),
+                                    .unwrap_or(64_u64.saturating_mul(PAGE as u64)),
                             )
                         })
                 })

@@ -352,7 +352,7 @@ impl Drop for TempDir {
 
 /// The checked copy of the source file, page 1 marked WAL.
 pub(crate) struct Staged {
-    dir: TempDir,
+    _dir: TempDir,
     image: PathBuf,
     pages: u32,
 }

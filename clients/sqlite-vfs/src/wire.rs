@@ -135,19 +135,13 @@ pub(crate) enum Target {
     },
     /// Every part staged under the stream's current token, discarded (`DELETE`).
     StagedParts,
-    #[cfg_attr(
-        not(any(test, feature = "model")),
-        expect(dead_code, reason = "packed client consumer arrives in PRs 10 and 12")
-    )]
+    /// Commits staged parts into pending packs.
     PackBatch,
     Pack {
         offset: Offset,
         pack: Box<PackId>,
     },
-    #[cfg_attr(
-        not(any(test, feature = "model")),
-        expect(dead_code, reason = "packed client consumer arrives in PRs 10 and 12")
-    )]
+    /// Reads an immutable pack to learn its physical size.
     ImmutablePack(Box<ImmutablePack>),
     /// The retention boundary (`PUT`), monotonic (extensions: Publish Snapshot).
     Retention {
