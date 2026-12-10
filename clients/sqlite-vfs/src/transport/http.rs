@@ -102,6 +102,13 @@ impl Transport for HttpTransport {
             Method::Post => limits
                 .apply(with_headers(prepared(agent.post(&url), resend), request))
                 .send(&request.body[..]),
+            // A pack release names its packs in the body; a discard of staged parts has none.
+            Method::Delete if !request.body.is_empty() => limits
+                .apply(with_headers(
+                    prepared(agent.delete(&url).force_send_body(), resend),
+                    request,
+                ))
+                .send(&request.body[..]),
             Method::Delete => limits
                 .apply(with_headers(prepared(agent.delete(&url), resend), request))
                 .call(),
