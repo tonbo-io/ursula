@@ -239,8 +239,8 @@ pub const BACKUP_FORMAT_VERSION: u32 = 8;
 const _: () = assert!(BACKUP_FORMAT_VERSION <= FORMAT_EPOCH);
 
 /// The backup format a restore also reads besides [`BACKUP_FORMAT_VERSION`]:
-/// format 5, which 0.9 to 0.11 write.
-const RESTORED_OLDER_BACKUP_FORMAT: u32 = 5;
+/// format 5, which 0.9 to 0.11 write (`snapshot_v5`).
+pub(crate) const RESTORED_OLDER_BACKUP_FORMAT: u32 = 5;
 
 /// Whether this binary restores a backup of backup format `found`: its own,
 /// or format 5, whose group objects decode with what format 8 added empty.
@@ -264,13 +264,13 @@ pub fn format_epoch_refusal(subject: &str, found: &str) -> String {
     )
 }
 
-/// The text of every refusal of a backup of another backup format:
-/// `{subject} {found}` and the backup formats this binary restores and
-/// writes.
+/// The text of every refusal of a snapshot document of another backup
+/// format: `{subject} {found}`, the backup format this binary reads and
+/// writes, and the one more a restore reads.
 pub fn backup_format_refusal(subject: &str, found: &str) -> String {
     format!(
-        "{subject} {found}; this binary restores backup formats {RESTORED_OLDER_BACKUP_FORMAT} \
-         and {BACKUP_FORMAT_VERSION}, writes {BACKUP_FORMAT_VERSION}, and does not convert \
-         other formats"
+        "{subject} {found}; this binary reads and writes backup format {BACKUP_FORMAT_VERSION}, \
+         a restore also reads backup format {RESTORED_OLDER_BACKUP_FORMAT}, and nothing \
+         converts other formats"
     )
 }

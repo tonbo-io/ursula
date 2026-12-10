@@ -1,4 +1,4 @@
-//! Backup format 5 ([`ursula_runtime::BACKUP_FORMAT_VERSION`]) through
+//! Backup format 8 ([`ursula_runtime::BACKUP_FORMAT_VERSION`]) through
 //! `ursulactl`: [`a_backup_round_trips_through_ursulactl`] writes streams of
 //! every kind a backup holds on a cluster of this release and takes them
 //! through `ursulactl backup-create`, `backup-verify` and `restore`.

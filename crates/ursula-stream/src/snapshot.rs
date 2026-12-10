@@ -87,7 +87,7 @@ pub enum BackupSnapshotError {
 pub fn decode_backup_snapshot(bytes: &[u8]) -> Result<StreamSnapshot, BackupSnapshotError> {
     let BackupFormatProbe(found) =
         crate::msgpack::decode(bytes).map_err(BackupSnapshotError::Undecodable)?;
-    if found == Some(crate::snapshot_v5::BACKUP_FORMAT_5) {
+    if found == Some(crate::format::RESTORED_OLDER_BACKUP_FORMAT) {
         return crate::snapshot_v5::decode(bytes).map_err(BackupSnapshotError::Undecodable);
     }
     StreamSnapshot::check_format(found)?;

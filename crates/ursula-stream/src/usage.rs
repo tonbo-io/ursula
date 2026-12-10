@@ -165,7 +165,7 @@ pub struct BucketRetired {
 
 /// What a group snapshot holds of the ledger beside its
 /// [`StreamSnapshot`](crate::StreamSnapshot). A backup holds none of it
-/// (backup format 5), so a restore from a backup starts per-version usage
+/// (backup formats 5 and 8), so a restore from a backup starts per-version usage
 /// at zero.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UsageSnapshot {

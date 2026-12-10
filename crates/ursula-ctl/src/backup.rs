@@ -82,8 +82,8 @@ pub enum BackupError {
     /// E9: a target cluster of another backup format, checked before the
     /// first export or import.
     #[error(
-        "target cluster speaks backup format {found}; this ursulactl reads and writes backup \
-         format {BACKUP_FORMAT_VERSION} only"
+        "target cluster speaks backup format {found}; this ursulactl backs up and restores \
+         into clusters of backup format {BACKUP_FORMAT_VERSION} only"
     )]
     UnsupportedCluster { found: u32 },
     #[error("manifest lists {listed} group objects but declares {declared} raft groups")]

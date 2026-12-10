@@ -27,9 +27,6 @@ use crate::model::StreamVisibleSnapshot;
 use crate::snapshot::StreamSnapshot;
 use crate::snapshot::StreamSnapshotEntry;
 
-/// The backup format this module reads.
-pub(crate) const BACKUP_FORMAT_5: u32 = 5;
-
 /// A group object of backup format 5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StreamSnapshotV5 {
@@ -139,7 +136,15 @@ impl From<StreamVisibleSnapshotV5> for StreamVisibleSnapshot {
 mod tests {
     use std::collections::BTreeMap;
 
+    use bytes::Bytes;
+    use ursula_shard::BucketStreamId;
+
+    use super::StreamSnapshotEntryV5;
     use super::StreamSnapshotV5;
+    use super::StreamVisibleSnapshotV5;
+    use crate::StreamCommand;
+    use crate::StreamResponse;
+    use crate::StreamSnapshot;
     use crate::StreamStateMachine;
     use crate::decode_backup_snapshot;
     use crate::msgpack;
@@ -156,10 +161,11 @@ mod tests {
             .clone()
     }
 
-    /// A 0.11 group object (backup format 5) restores on this release: every
-    /// field it holds reaches the restored snapshot, which is of this backup
-    /// format with what format 8 added empty, and the group's state machine
-    /// restores from it. This is how a cluster's data moves from 0.11.
+    /// A 0.11 group object (backup format 5) decodes on this release: every
+    /// field it holds reaches the decoded snapshot, which is of this backup
+    /// format with what format 8 added empty. The fixture is a wire sample, a
+    /// value in every field rather than a consistent group, so the state
+    /// machine's restore checks are not its subject here.
     #[test]
     fn a_backup_format_5_group_object_restores_with_what_format_8_added_empty() {
         let bytes = group_object();
@@ -200,6 +206,83 @@ mod tests {
                 other => panic!("the visible snapshot changed: {other:?}"),
             }
         }
-        StreamStateMachine::restore(restored).expect("the group restores");
+    }
+
+    /// `snapshot` as Ursula 0.11 wrote it, in backup format 5: without what
+    /// format 8 added, which must be empty.
+    fn as_format_5(snapshot: &StreamSnapshot) -> StreamSnapshotV5 {
+        StreamSnapshotV5 {
+            format_version: 5,
+            buckets: snapshot.buckets.clone(),
+            erased_buckets: snapshot.erased_buckets.clone(),
+            streams: snapshot
+                .streams
+                .iter()
+                .map(|s| {
+                    assert!(s.packs.is_empty() && s.inline_parts.is_empty());
+                    StreamSnapshotEntryV5 {
+                        metadata: s.metadata.clone(),
+                        hot_start_offset: s.hot_start_offset,
+                        payload: s.payload.clone(),
+                        hot_segments: s.hot_segments.clone(),
+                        cold_index_generation: s.cold_index_generation,
+                        cold_chunks: s.cold_chunks.clone(),
+                        external_segments: s.external_segments.clone(),
+                        retained_offset: s.retained_offset,
+                        visible_snapshot: s.visible_snapshot.as_ref().map(|v| {
+                            assert!(v.packs.is_empty());
+                            StreamVisibleSnapshotV5 {
+                                offset: v.offset,
+                                content_type: v.content_type.clone(),
+                                payload: v.payload.clone(),
+                                digest: v.digest.clone(),
+                                object: v.object.clone(),
+                            }
+                        }),
+                        producer_states: s.producer_states.clone(),
+                        retired_epoch_watermark: s.retired_epoch_watermark,
+                        history: s.history,
+                        inherited: s.inherited,
+                    }
+                })
+                .collect(),
+            pending_cold_gc: snapshot.pending_cold_gc.clone(),
+            next_cold_gc_seq: snapshot.next_cold_gc_seq,
+            bucket_usage: snapshot.bucket_usage.clone(),
+            last_created_at_ms: snapshot.last_created_at_ms,
+            history: snapshot.history,
+        }
+    }
+
+    /// A consistent group as 0.11 would back it up (a bucket and a stream
+    /// with data, no packs and no staged parts), written in backup format 5,
+    /// restores on this release into the same state: the restored group's
+    /// snapshot equals the one it was taken from.
+    #[test]
+    fn a_consistent_format_5_group_restores_into_the_same_state() {
+        let mut machine = StreamStateMachine::with_genesis(std::num::NonZeroU64::MIN);
+        machine.apply(StreamCommand::CreateBucket {
+            bucket_id: "tenant".to_owned(),
+        });
+        assert!(matches!(
+            machine.apply(StreamCommand::CreateStream {
+                stream_id: BucketStreamId::new("tenant", "orders"),
+                content_type: "application/json".to_owned(),
+                initial_payload: Bytes::from_static(b"{\"id\":1}"),
+                close_after: false,
+                stream_seq: None,
+                stream_ttl_seconds: None,
+                stream_expires_at_ms: None,
+                now_ms: 1,
+            }),
+            StreamResponse::Created { .. }
+        ));
+        let snapshot = machine.snapshot();
+        let bytes = msgpack::encode(&as_format_5(&snapshot)).expect("format 5 encodes");
+
+        let restored = decode_backup_snapshot(&bytes).expect("backup format 5 restores");
+        assert_eq!(restored, snapshot);
+        let machine = StreamStateMachine::restore(restored).expect("the group restores");
+        assert_eq!(machine.snapshot(), snapshot);
     }
 }
