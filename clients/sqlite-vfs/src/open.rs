@@ -346,6 +346,8 @@ pub(crate) enum OpenError {
     /// The snapshot the stream names is not one this extension can install.
     #[error("stream_state: the stream's latest snapshot: {0}")]
     Snapshot(#[source] SnapshotError),
+    #[error("packed snapshot: {0}")]
+    Packed(String),
     /// The read of the stream met the claim of an import (`codec::frame::IMPORT_ACTIVATION`),
     /// ending at `end`: the stream's latest snapshot, if any, did not start the read past it.
     #[error(
@@ -648,6 +650,9 @@ pub(crate) struct Build {
     /// The position before the log's first: the snapshot's place in the new log.
     base: Position,
     stage: BuildStage,
+    packed: Option<(crate::codec::packed_snapshot::Index, SnapshotRef)>,
+    pack: Option<crate::lazy::PackDownload>,
+    page_map: Option<crate::codec::page_map::PageMap>,
     fetch: Fetch,
     retry: Retry,
     /// The next attempt's flags, after a failure.
@@ -734,26 +739,26 @@ const MIN_SNAPSHOT_CHUNK: u64 = 4 << 10;
 
 /// The latest snapshot's body as a build downloads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Download {
+pub(crate) struct Download {
     /// The snapshot the HEAD named: every answer must name it.
-    snapshot: SnapshotRef,
+    pub(crate) snapshot: SnapshotRef,
     /// Where the next chunk starts: the bytes before it are in `snapshot.body`.
-    at: u64,
+    pub(crate) at: u64,
     /// The body's length, once an answer named it.
-    total: Option<u64>,
+    pub(crate) total: Option<u64>,
     /// How much one read asks for.
-    chunk: u64,
+    pub(crate) chunk: u64,
     /// The largest body the stream may hold, which the HEAD named.
-    whole: u64,
+    pub(crate) whole: u64,
     /// The last read got no definite answer.
-    retried: bool,
+    pub(crate) retried: bool,
 }
 
 impl Download {
     /// The next ranged read of the snapshot, under `incarnation`. A read after one that got no
     /// definite answer waits for an answer body as large as the whole snapshot may be: a
     /// layer that strips `Range` (and so timed the read out) answers the whole body.
-    fn request(&self, incarnation: Incarnation) -> Request {
+    pub(crate) fn request(&self, incarnation: Incarnation) -> Request {
         let split = self.total.is_some() && !self.retried;
         let size = if split {
             MAX_SNAPSHOT_CHUNK
@@ -785,7 +790,7 @@ impl Download {
 
     /// Where an answer of `len` body bytes, `range` of a `206` or the whole body of a `200`, puts
     /// the download: the chunk to write, or `None` when it does not continue the download.
-    fn continued(
+    pub(crate) fn continued(
         &mut self,
         read: &SnapshotRead,
         range: Option<ByteSpan>,
@@ -820,7 +825,7 @@ impl Download {
 /// Where a downloaded chunk goes in `snapshot.body`, and whether it completes the body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Chunk {
-    at: u64,
+    pub(crate) at: u64,
     complete: bool,
 }
 
@@ -831,6 +836,8 @@ enum BuildStage {
     Head,
     /// The latest snapshot's body, read in chunks.
     Snapshot(Download),
+    /// Segment containing page 1 of a packed snapshot.
+    Pack,
     /// The frames after the snapshot (or from the start), up to the end.
     Tail,
     /// A `410` met the tail: after the backoff, start over ([`Build::restart`]).
@@ -867,6 +874,10 @@ pub(crate) enum BuildStep {
     Fail(OpenError),
 }
 
+fn packed_error(message: String) -> OpenError {
+    OpenError::Packed(message)
+}
+
 impl Build {
     pub(crate) fn new(
         building: Building,
@@ -882,6 +893,9 @@ impl Build {
             fetch: Fetch::new(header.incarnation, Offset::ZERO, end, None),
             header,
             stage: BuildStage::Head,
+            packed: None,
+            pack: None,
+            page_map: None,
             retry: Retry::default(),
             attempt: Attempt::default(),
             restarts: 0,
@@ -899,6 +913,10 @@ impl Build {
         let request = match self.stage {
             BuildStage::Head => head_request(),
             BuildStage::Snapshot(download) => download.request(self.fetch.incarnation),
+            BuildStage::Pack => match &self.pack {
+                Some(pack) => pack.request(),
+                None => return BuildStep::Fail(OpenError::Panicked),
+            },
             BuildStage::Tail if self.fetch.done() => return BuildStep::Done,
             BuildStage::Tail => self.fetch.request(),
             BuildStage::Restarting => return BuildStep::Restart,
@@ -1039,6 +1057,42 @@ impl Build {
                 self.stage = BuildStage::Snapshot(download);
                 self.failed(&exchange, now_ms)
             }
+            (BuildStage::Pack, Some(answer)) => {
+                match &answer.typed {
+                    Ok(Typed::ReadRefused {
+                        incarnation: Some(token),
+                    }) if *token != self.fetch.incarnation => return self.history_changed(*token),
+                    Ok(Typed::IncarnationMismatch(mismatch)) => {
+                        if let Some(token) = mismatch.current {
+                            return self.history_changed(token);
+                        }
+                    }
+                    Ok(Typed::ReadRefused { .. }) if answer.status == 404 => {
+                        return self.download_broke();
+                    }
+                    _ => {}
+                }
+                let fed = self
+                    .pack
+                    .as_mut()
+                    .ok_or_else(|| "missing pack download".to_owned())
+                    .and_then(|pack| pack.feed(answer));
+                match fed {
+                    Ok(Some(bytes)) => BuildStep::Download {
+                        chunk: Chunk {
+                            at: 0,
+                            complete: true,
+                        },
+                        bytes,
+                    },
+                    Ok(None) => {
+                        self.succeeded();
+                        self.next()
+                    }
+                    Err(_) => self.failed(&exchange, now_ms),
+                }
+            }
+            (BuildStage::Pack, None) => self.failed(&exchange, now_ms),
             (BuildStage::Head, None) => self.failed(&exchange, now_ms),
             (BuildStage::Tail, _) => self.tail_answered(&exchange, now_ms),
             // No request is out.
@@ -1125,6 +1179,18 @@ impl Build {
     /// Disk job: writes a downloaded chunk of the snapshot body into `snapshot.body`, and once it
     /// completes the body, installs it ([`Build::install`]).
     pub(crate) fn download(&mut self, chunk: Chunk, bytes: &[u8]) -> Result<(), OpenError> {
+        if matches!(self.stage, BuildStage::Pack) {
+            let pack = self.pack.take().ok_or(OpenError::Panicked)?;
+            let image = crate::lazy::decode_segment(&pack.segment, bytes).map_err(packed_error)?;
+            let map = self.page_map.as_mut().ok_or(OpenError::Panicked)?;
+            crate::lazy::install(map, &self.building.db, 0, &image)
+                .map_err(|e| packed_error(e.to_string()))?;
+            map.write_atomic(&crate::lazy::map_path(&self.building.db_path()))
+                .map_err(|e| packed_error(e.to_string()))?;
+            let (index, snapshot) = self.packed.take().ok_or(OpenError::Panicked)?;
+            self.installed_snapshot(snapshot, index.fields.epoch)?;
+            return Ok(());
+        }
         let writing = Instant::now();
         self.building
             .write_snapshot_body(chunk.at, bytes)
@@ -1147,6 +1213,46 @@ impl Build {
         };
         let file = self.building.snapshot_body().map_err(local)?;
         let mut body = BufReader::new(file);
+        let mut magic = [0; 4];
+        std::io::Read::read_exact(&mut body, &mut magic)
+            .map_err(|e| packed_error(e.to_string()))?;
+        body.seek(SeekFrom::Start(0))
+            .map_err(|e| packed_error(e.to_string()))?;
+        if magic == *b"USS4" {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut body, &mut bytes)
+                .map_err(|e| packed_error(e.to_string()))?;
+            let index = crate::lazy::check_index(&bytes, snapshot).map_err(packed_error)?;
+            self.building
+                .db
+                .set_len(u64::from(index.pages).saturating_mul(crate::codec::PAGE as u64))
+                .map_err(|e| packed_error(e.to_string()))?;
+            let map = crate::lazy::new_map(
+                &index,
+                snapshot,
+                self.fetch.incarnation,
+                self.header.lineage,
+                self.base,
+            );
+            self.page_map = Some(map);
+            if index.pages == 0 {
+                return Err(packed_error("packed SQLite snapshot has no page 1".into()));
+            }
+            self.pack = Some(
+                crate::lazy::PackDownload::new(
+                    &index,
+                    snapshot,
+                    self.fetch.incarnation,
+                    0,
+                    self.head.map_or(4096, |h| h.max_request_bytes()),
+                )
+                .map_err(packed_error)?,
+            );
+            self.packed = Some((index, snapshot));
+            self.stage = BuildStage::Pack;
+            self.building.remove_snapshot_body().map_err(local)?;
+            return Ok(());
+        }
         let (header, at) = check_file(CONTENT_TYPE, &mut body, snapshot.offset, &snapshot.digest)
             .map_err(OpenError::Snapshot)?;
         self.timing.checked = Some(Instant::now());
@@ -1168,6 +1274,10 @@ impl Build {
         self.building.remove_snapshot_body().map_err(local)?;
         stamp_page_one(&self.building.db, &db_path, self.header.lineage)
             .map_err(|e| local(LocalError::from(e)))?;
+        self.installed_snapshot(snapshot, header.fields.epoch)
+    }
+
+    fn installed_snapshot(&mut self, snapshot: SnapshotRef, epoch: Epoch) -> Result<(), OpenError> {
         self.building
             .log
             .append(&RecordBody::Ack {
@@ -1176,7 +1286,7 @@ impl Build {
                 log_bytes: 0,
             })
             .map_err(local)?;
-        let highest = Some(header.fields.epoch);
+        let highest = Some(epoch);
         self.fetch = Fetch::new(
             self.fetch.incarnation,
             snapshot.offset,
@@ -1260,8 +1370,29 @@ impl Build {
     /// Disk job: logs, acknowledges, fsyncs and applies one read's frames.
     pub(crate) fn apply(&mut self, frames: &[ForeignFrame]) -> Result<(), OpenError> {
         let db_path = self.building.db_path();
+        let mut position = self.building.log.next_position();
         materialize::catch_up_files(&mut self.building.log, &self.building.db, &db_path, frames)
-            .map_err(local)
+            .map_err(local)?;
+        if let Some(map) = &mut self.page_map {
+            for frame in frames {
+                if let Frame::Commit { compressed, .. } = &frame.frame {
+                    let mut reader = crate::codec::frame::RecordReader::new(compressed)
+                        .map_err(|e| packed_error(e.to_string()))?;
+                    let pages = reader.header().db_pages_after;
+                    let mut written = Vec::new();
+                    let mut image = [0; crate::codec::PAGE];
+                    while let Some(page) = reader
+                        .next_page(&mut image)
+                        .map_err(|e| packed_error(e.to_string()))?
+                    {
+                        written.push(page);
+                    }
+                    map.record(pages, written, position);
+                    position.0 = position.0.saturating_add(1);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Disk job: publishes the complete generation by one rename (the one it supersedes is
@@ -1280,6 +1411,14 @@ impl Build {
         let publishing = Some(Instant::now());
         // A download the HEAD again replaced by no snapshot leaves its body: never published.
         self.building.remove_snapshot_body().map_err(local)?;
+        if let Some(map) = &self.page_map {
+            self.building
+                .db
+                .sync_all()
+                .map_err(|e| packed_error(e.to_string()))?;
+            map.write_atomic(&crate::lazy::map_path(&self.building.db_path()))
+                .map_err(|e| packed_error(e.to_string()))?;
+        }
         let generation = self.building.publish(self.fate).map_err(local)?;
         let mut m = materialize::materialize(&generation).map_err(local)?;
         materialize::trim_published(&mut m).map_err(local)?;

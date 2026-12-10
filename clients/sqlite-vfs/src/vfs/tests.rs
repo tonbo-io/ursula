@@ -533,6 +533,35 @@ fn fetch_maps_nothing_over_page_one() {
     assert_eq!(FETCHES.get(), 0);
     assert_eq!(fetch(m, 4096), (ffi::SQLITE_OK, false));
     assert_eq!(FETCHES.get(), 1);
+    let snapshot = ursula_headers::SnapshotRef {
+        offset: ursula_headers::Offset::ZERO,
+        digest: ursula_headers::SnapshotDigest::from_bytes([1; 32]),
+    };
+    b.handle.fill.lock().unwrap().map = Some(crate::codec::page_map::PageMap {
+        lineage: b.handle.generation.lineage,
+        base: snapshot,
+        reference: None,
+        pages: 2,
+        fetch_limit: 2,
+        present: vec![1],
+        last_written: vec![crate::ids::Position(0)],
+    });
+    assert_eq!(
+        fetch(m, 4096),
+        (ffi::SQLITE_OK, true),
+        "no page maps while another page is absent"
+    );
+    assert_eq!(FETCHES.get(), 1);
+    b.handle
+        .fill
+        .lock()
+        .unwrap()
+        .map
+        .as_mut()
+        .unwrap()
+        .set_present(2);
+    assert_eq!(fetch(m, 4096), (ffi::SQLITE_OK, false));
+    assert_eq!(FETCHES.get(), 2);
     let mut plain = File {
         base: ffi::sqlite3_file {
             pMethods: &raw const METHODS,
@@ -549,7 +578,7 @@ fn fetch_maps_nothing_over_page_one() {
         (ffi::SQLITE_OK, false),
         "an unbound file maps as \"unix\" maps it"
     );
-    assert_eq!(FETCHES.get(), 2);
+    assert_eq!(FETCHES.get(), 3);
     // SAFETY: the `Box` `file_of` made, which nothing freed.
     drop(unsafe { Box::from_raw(main.ext) });
 }

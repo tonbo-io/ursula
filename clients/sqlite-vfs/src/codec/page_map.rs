@@ -59,6 +59,71 @@ fn bitmap_len(pages: u32) -> usize {
 }
 
 impl PageMap {
+    pub fn is_present(&self, page: u32) -> bool {
+        page > 0
+            && self
+                .present
+                .get((page.saturating_sub(1) / 8) as usize)
+                .is_some_and(|b| b & (1 << (page.saturating_sub(1) % 8)) != 0)
+    }
+
+    pub fn set_present(&mut self, page: u32) {
+        if page > 0
+            && page <= self.pages
+            && let Some(b) = self.present.get_mut((page.saturating_sub(1) / 8) as usize)
+        {
+            *b |= 1 << (page.saturating_sub(1) % 8);
+        }
+    }
+
+    /// Changes applied by one log record, including zero-filled regrowth.
+    pub fn record(
+        &mut self,
+        pages: u32,
+        written: impl IntoIterator<Item = u32>,
+        position: Position,
+    ) {
+        let previous = self.pages;
+        self.present.resize(bitmap_len(pages), 0);
+        self.last_written
+            .resize(segment_count(pages) as usize, position);
+        self.pages = pages;
+        self.fetch_limit = self.fetch_limit.min(pages);
+        if pages != previous {
+            let first = previous.min(pages) / 64;
+            for segment in first..segment_count(pages) {
+                if let Some(p) = self.last_written.get_mut(segment as usize) {
+                    *p = position;
+                }
+            }
+            for page in previous.saturating_add(1)..=pages {
+                self.set_present(page);
+            }
+            if pages > 0
+                && let Some(p) = self
+                    .last_written
+                    .get_mut((pages.saturating_sub(1) / 64) as usize)
+            {
+                *p = position;
+            }
+        }
+        for page in written {
+            self.set_present(page);
+            if page > 0
+                && let Some(p) = self
+                    .last_written
+                    .get_mut((page.saturating_sub(1) / 64) as usize)
+            {
+                *p = position;
+            }
+        }
+        if pages % 8 != 0
+            && let Some(b) = self.present.last_mut()
+        {
+            *b &= (1_u8 << (pages % 8)).saturating_sub(1);
+        }
+    }
+
     fn validate(&self) -> Result<(), PageMapError> {
         if self.fetch_limit > self.pages
             || self.present.len() != bitmap_len(self.pages)

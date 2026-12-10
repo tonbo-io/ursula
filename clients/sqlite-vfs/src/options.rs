@@ -40,6 +40,8 @@ pub(crate) enum OwnerMode {
 /// What `options_json` asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OpenOptions {
+    /// Deadline of an on-demand page fetch, independent of the open deadline.
+    pub(crate) page_fetch_ms: u64,
     pub(crate) max_pending_bytes: u64,
     /// The platform activation id, 32 hex digits; a random one per open otherwise.
     pub(crate) activation: Option<Activation>,
@@ -57,6 +59,7 @@ pub(crate) struct OpenOptions {
 impl Default for OpenOptions {
     fn default() -> Self {
         OpenOptions {
+            page_fetch_ms: crate::lazy::DEFAULT_PAGE_FETCH_MS,
             max_pending_bytes: DEFAULT_MAX_PENDING_BYTES,
             activation: None,
             token: None,
@@ -117,6 +120,13 @@ impl TryFrom<&str> for OpenOptions {
                     }
                     options.activation = Some(parsed);
                 }
+                ("page_fetch_ms", Value::Number(n)) => {
+                    options.page_fetch_ms =
+                        whole(n).filter(|&ms| ms > 0).ok_or(OptionsError::Type {
+                            name: "page_fetch_ms",
+                            expected: "a positive whole number of milliseconds",
+                        })?;
+                }
                 ("timeout_ms", Value::Number(n)) => {
                     options.timeout_ms =
                         Some(whole(n).filter(|&ms| ms > 0).ok_or(OptionsError::Type {
@@ -129,12 +139,16 @@ impl TryFrom<&str> for OpenOptions {
                 ("read_only", Value::Bool(value)) => read_only = value,
                 ("recreate", Value::Bool(value)) => recreate = value,
                 (
-                    name @ ("max_pending_bytes" | "timeout_ms" | "activation" | "token" | "agent"),
+                    name @ ("max_pending_bytes" | "timeout_ms" | "page_fetch_ms" | "activation"
+                    | "token" | "agent"),
                     _,
                 ) => {
                     return Err(OptionsError::Type {
                         name: known(name),
-                        expected: if matches!(name, "max_pending_bytes" | "timeout_ms") {
+                        expected: if matches!(
+                            name,
+                            "max_pending_bytes" | "timeout_ms" | "page_fetch_ms"
+                        ) {
                             "a number"
                         } else {
                             "a string"
@@ -164,6 +178,7 @@ impl TryFrom<&str> for OpenOptions {
 fn known(name: &str) -> &'static str {
     [
         "max_pending_bytes",
+        "page_fetch_ms",
         "timeout_ms",
         "activation",
         "token",

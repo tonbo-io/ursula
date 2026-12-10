@@ -1061,6 +1061,11 @@ impl Log {
         self.state.acked
     }
 
+    /// Latest ACK's offset. Call sync before using it as a durable fetch bound.
+    pub(crate) fn acknowledged_offset(&self) -> Offset {
+        self.state.acked_offset
+    }
+
     /// The frame bytes logged since the latest snapshot, as the latest ACK carries them.
     pub(crate) fn log_bytes(&self) -> u64 {
         self.state.log_bytes

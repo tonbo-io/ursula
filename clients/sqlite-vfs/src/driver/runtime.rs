@@ -72,6 +72,13 @@ pub(crate) type Transports = Arc<dyn Fn(&str) -> Arc<dyn Transport> + Send + Syn
 pub(crate) struct DriverGone;
 
 enum Command {
+    FetchPage {
+        binding: BindingId,
+        handle: Arc<super::BindingHandle>,
+        url: Arc<str>,
+        segment: u32,
+        waiter: mpsc::Sender<Result<(), crate::lazy::FetchError>>,
+    },
     Open {
         open: OpenId,
         spec: OpenSpec,
@@ -480,6 +487,29 @@ impl Driver {
         self.command(Command::Snapshotted { binding, log_bytes })
     }
 
+    /// A main-db read waits on its segment; the driver deduplicates concurrent callers.
+    pub(crate) fn fetch_page(
+        &self,
+        binding: BindingId,
+        handle: Arc<super::BindingHandle>,
+        url: Arc<str>,
+        segment: u32,
+        timeout: Duration,
+    ) -> Result<(), crate::lazy::FetchError> {
+        let (waiter, result) = mpsc::channel();
+        self.command(Command::FetchPage {
+            binding,
+            handle,
+            url,
+            segment,
+            waiter,
+        })
+        .map_err(|e| crate::lazy::FetchError::Unavailable(e.to_string()))?;
+        result
+            .recv_timeout(timeout)
+            .map_err(|e| crate::lazy::FetchError::Unavailable(e.to_string()))?
+    }
+
     /// The transport of the stream at `url`: the snapshot thread's publishes go out on it.
     pub(crate) fn transport(&self, url: &str) -> Arc<dyn Transport> {
         (self.transports)(url)
@@ -758,6 +788,13 @@ fn watch_file(core: &Core) -> bool {
 
 fn handle(core: &mut Core, command: Command, now_ms: u64) -> Vec<Io> {
     match command {
+        Command::FetchPage {
+            binding,
+            handle,
+            url,
+            segment,
+            waiter,
+        } => core.fetch_page(binding, handle, url, segment, waiter, now_ms),
         Command::Open { open, spec } => core.open(open, spec, now_ms),
         Command::Logged { binding, rec } => core.logged(binding, rec, now_ms),
         Command::Sync {

@@ -51,6 +51,7 @@ pub(crate) struct NewBuild {
 
 #[derive(Debug)]
 pub(crate) enum DiskJob {
+    Fill(super::fill::Job),
     /// An open's local steps ([`prepare`]), in `root` when a reset binding of the process still
     /// holds the stream's root.
     Prepare {
@@ -91,6 +92,7 @@ pub(crate) enum DiskJob {
 
 #[derive(Debug)]
 pub(crate) enum DiskDone {
+    Filled(Result<(), crate::lazy::FetchError>),
     Prepared(Result<Prepared, OpenError>),
     Built(Result<Box<Build>, OpenError>),
     Chunk {
@@ -118,6 +120,7 @@ pub(crate) fn caught_up(m: &Materialized) -> (Position, u64) {
 impl DiskJob {
     pub(crate) fn run(self) -> DiskDone {
         match self {
+            Self::Fill(job) => DiskDone::Filled(job.run()),
             Self::Prepare { spec, root } => DiskDone::Prepared(prepare(&spec, root)),
             Self::NewBuild(job) => DiskDone::Built(new_build(job).map(Box::new)),
             Self::Download {

@@ -710,17 +710,63 @@ fn lost_page(written: &BTreeMap<i64, u32>, buf: &[u8], off: i64) -> Option<i64> 
         })
 }
 
+/// Never wait for the driver while holding the fill or commit lock.
+fn fetch_pages(b: &Arc<Binding>, off: u64, len: u64) -> Result<(), crate::lazy::FetchError> {
+    let started = Instant::now();
+    let timeout = Duration::from_millis(b.handle.page_fetch_ms.load(Ordering::Acquire));
+    let segments = b
+        .handle
+        .fill
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .segments(off, len);
+    let result = segments.and_then(|segments| {
+        for segment in segments {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(crate::lazy::FetchError::Unavailable(
+                    "page fetch deadline exceeded".into(),
+                ));
+            }
+            driver().fetch_page(
+                b.id,
+                Arc::clone(&b.handle),
+                Arc::from(b.url.as_str()),
+                segment,
+                remaining,
+            )?;
+        }
+        Ok(())
+    });
+    if let Err(error) = &result {
+        b.handle
+            .fill
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .failed(error.clone());
+    }
+    result
+}
+
 unsafe fn x_read(
     file: *mut ffi::sqlite3_file,
     buf: *mut c_void,
     amt: c_int,
     off: ffi::sqlite3_int64,
 ) -> c_int {
-    let rc = fwd!(file, xRead, buf, amt, off);
     // SAFETY: the module contract.
     let Some(ext) = (unsafe { ext(file) }) else {
-        return rc;
+        return fwd!(file, xRead, buf, amt, off);
     };
+    if ext.is_main() {
+        let (Ok(at), Ok(len)) = (u64::try_from(off), u64::try_from(amt)) else {
+            return ffi::SQLITE_IOERR_READ;
+        };
+        if fetch_pages(&ext.binding, at, len).is_err() {
+            return ffi::SQLITE_IOERR_READ;
+        }
+    }
+    let rc = fwd!(file, xRead, buf, amt, off);
     if rc != OK && rc != ffi::SQLITE_IOERR_SHORT_READ {
         return rc;
     }
@@ -818,10 +864,29 @@ unsafe fn x_write(
                 return ffi::SQLITE_IOERR_WRITE;
             }
         };
+        let mut cache = b
+            .handle
+            .fill
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if b.reset_kind().is_some() {
+            return ffi::SQLITE_IOERR_WRITE;
+        }
         let rc = match &marked {
             Some(bytes) => fwd!(file, xWrite, bytes.as_ptr().cast::<c_void>(), amt, off),
             None => fwd!(file, xWrite, buf, amt, off),
         };
+        if rc == OK
+            && let Some(map) = &mut cache.map
+        {
+            let first = (at / PAGE as u64).saturating_add(1);
+            let last =
+                (at.saturating_add(len as u64).saturating_sub(1) / PAGE as u64).saturating_add(1);
+            for page in first..=last.min(u64::from(map.pages)) {
+                map.set_present(page as u32);
+            }
+        }
+        drop(cache);
         if let Some((_, first @ false)) = &mut c.checkpoint {
             *first = true;
             abort_at(Step::CheckpointPage);
@@ -1495,8 +1560,17 @@ unsafe fn x_fetch(
     pp: *mut *mut c_void,
 ) -> c_int {
     // SAFETY: the module contract.
-    let main = unsafe { ext(file) }.is_some_and(Ext::is_main);
-    if main && off < marker::LEN as i64 {
+    let main = unsafe { ext(file) }.filter(|ext| ext.is_main());
+    let sparse = main.is_some_and(|ext| {
+        let cache = ext
+            .binding
+            .handle
+            .fill
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.invalid.is_some() || cache.absent_pages() > 0
+    });
+    if main.is_some() && (off < marker::LEN as i64 || sparse) {
         if !pp.is_null() {
             // SAFETY: SQLite passes `pp` writable for the mapping.
             unsafe { *pp = null_mut() };

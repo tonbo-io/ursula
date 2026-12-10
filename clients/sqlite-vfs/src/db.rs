@@ -313,6 +313,7 @@ impl Registry {
 
 /// An open in progress, and who asked for it.
 struct OpenEntry {
+    page_fetch_ms: u64,
     open: OpenId,
     /// The URL it was asked with.
     url: String,
@@ -429,6 +430,13 @@ pub(crate) fn failure_state_at(full: &str) -> Option<FailureState> {
     Some(FailureState {
         reset: b.reset_kind(),
         refused,
+        read_refused: b
+            .handle
+            .fill
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .error
+            .clone(),
         retired: matches!(b.handle.life(), Life::Retired | Life::GivenUp),
     })
 }
@@ -510,6 +518,7 @@ pub(crate) fn open(
                     };
                     let open = driver().open(spec)?;
                     reg.opens.insert(key.clone(), OpenEntry {
+                        page_fetch_ms: options.page_fetch_ms,
                         open,
                         url: url.to_owned(),
                         dir: requested.clone(),
@@ -683,15 +692,21 @@ fn take(name: &OpenKey, open: OpenId, timeout_ms: u64) -> Result<Option<Opened>,
         let ours = reg.opens.get(name).is_some_and(|entry| entry.open == open);
         return Ok(ours.then_some(Opened::Pending(open)));
     };
-    let url = reg
-        .opens
-        .remove(name)
-        .map(|entry| entry.url)
-        .unwrap_or_default();
+    let entry = reg.opens.remove(name);
+    let page_fetch_ms = entry
+        .as_ref()
+        .map_or(crate::lazy::DEFAULT_PAGE_FETCH_MS, |entry| {
+            entry.page_fetch_ms
+        });
+    let url = entry.map(|entry| entry.url).unwrap_or_default();
     let bound = match outcome {
         Ok(bound) => bound,
         Err(e) => return Err(Error::Open(e)),
     };
+    bound
+        .handle
+        .page_fetch_ms
+        .store(page_fetch_ms, std::sync::atomic::Ordering::Release);
     reg.registering.insert(name.clone());
     drop(reg);
     let _registering = Registering(name);

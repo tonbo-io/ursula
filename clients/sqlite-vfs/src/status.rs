@@ -140,6 +140,33 @@ pub(crate) fn status_json(b: &Binding) -> Result<String, Error> {
             json_str(&r.to_string()),
         )])
     });
+    let (fill, read_error) = {
+        let cache = h
+            .fill
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            object(&[
+                ("absent_pages", cache.absent_pages().to_string()),
+                ("fetched_bytes", cache.fetched_bytes.to_string()),
+                ("errors", cache.errors.to_string()),
+                (
+                    "error",
+                    cache
+                        .error
+                        .as_ref()
+                        .map_or_else(null, |e| json_str(&e.to_string())),
+                ),
+            ]),
+            cache.error.clone(),
+        )
+    };
+    let refused = read_error.map_or(refused, |error| {
+        with_kind(&[], error.kind(), Surface::Bound, &[(
+            "message",
+            json_str(&error.to_string()),
+        )])
+    });
     let reset_json = reset.map_or_else(null, |kind| {
         with_kind(&[], ErrorKind::Reset(kind), Surface::Bound, &[(
             "message",
@@ -174,6 +201,7 @@ pub(crate) fn status_json(b: &Binding) -> Result<String, Error> {
         ("replication", repl),
         ("attach", attach),
         ("snapshot", snapshot),
+        ("fill", fill),
         ("refused", refused),
         ("salvage", json::array(&salvage)),
         ("reset", reset_json),

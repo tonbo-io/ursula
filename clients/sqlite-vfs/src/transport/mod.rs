@@ -182,7 +182,7 @@ pub(crate) fn read_split_answer(
     mut body: impl Read,
 ) -> Exchange {
     let matches_range = matches!(&answer.typed,
-        Ok(Typed::SnapshotRead { range: Some(span), .. })
+        Ok(Typed::SnapshotRead { range: Some(span), .. } | Typed::PackRead { range: Some(span), .. })
             if request.range == Some(ByteRange::Bounded { first: span.first(), last: span.last() })
                 && span.len() == limit
     );

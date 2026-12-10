@@ -427,7 +427,8 @@ impl Request {
     /// How much of a `200` body the client keeps: a header read keeps the snapshot prefix of a
     /// whole body that a server ignoring `Range` sends, every other request the whole body.
     pub(crate) fn whole_answer_cut(&self) -> Option<u64> {
-        (self.range == Some(HEADER_RANGE)).then_some(SNAPSHOT_HEADER)
+        (matches!(self.target, Target::Snapshot { .. }) && self.range == Some(HEADER_RANGE))
+            .then_some(SNAPSHOT_HEADER)
     }
 
     /// Emits every header of the request this module owns, as `(lowercase name, value)`.
@@ -545,6 +546,11 @@ pub(crate) enum Typed {
     /// the whole body of a `200`.
     SnapshotRead {
         read: SnapshotRead,
+        range: Option<ByteSpan>,
+    },
+    /// A pack range carries a token and Content-Range, but no snapshot digest.
+    PackRead {
+        incarnation: Incarnation,
         range: Option<ByteSpan>,
     },
     /// A read's `404`, `410` or `416` (a catch-up read or a snapshot read). `incarnation` is the
@@ -787,15 +793,32 @@ where I: IntoIterator<Item = (&'a str, &'a [u8])> + Clone {
                 range,
             }
         }
-        (Method::Get, Target::Read { .. } | Target::Snapshot { .. })
-            if matches!(status, 404 | 410 | 416) =>
+        (Method::Get, Target::Pack { .. } | Target::ImmutablePack(_))
+            if matches!(status, 200 | 206) =>
         {
-            Typed::ReadRefused {
-                incarnation: text(headers, names::STREAM_INCARNATION)?
-                    .map(|token| Incarnation::parse(names::STREAM_INCARNATION, token))
-                    .transpose()?,
+            let range = match ContentRange::parse(status, headers.clone())? {
+                Some(ContentRange::Partial(span)) => Some(span),
+                None => None,
+                Some(ContentRange::Unsatisfied { .. }) => {
+                    return Err(HeaderError::InvalidContentRange);
+                }
+            };
+            Typed::PackRead {
+                incarnation: required(names::STREAM_INCARNATION, headers, Incarnation::parse)?,
+                range,
             }
         }
+        (
+            Method::Get,
+            Target::Read { .. }
+            | Target::Snapshot { .. }
+            | Target::Pack { .. }
+            | Target::ImmutablePack(_),
+        ) if matches!(status, 404 | 410 | 416) => Typed::ReadRefused {
+            incarnation: text(headers, names::STREAM_INCARNATION)?
+                .map(|token| Incarnation::parse(names::STREAM_INCARNATION, token))
+                .transpose()?,
+        },
         (Method::Get, Target::Read { .. }) if status == 200 => Typed::Read {
             next: required(names::STREAM_NEXT_OFFSET, headers.clone(), Offset::parse)?,
             up_to_date: flag(headers.clone(), names::STREAM_UP_TO_DATE)?,

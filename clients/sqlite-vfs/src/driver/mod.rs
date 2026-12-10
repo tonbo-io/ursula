@@ -20,6 +20,7 @@
 
 pub(crate) mod core;
 pub(crate) mod disk;
+pub(crate) mod fill;
 pub(crate) mod runtime;
 
 #[cfg(test)]
@@ -159,6 +160,8 @@ pub(crate) enum SyncError {
 /// connections still read (design: Materialize).
 #[derive(Debug)]
 pub(crate) struct BindingHandle {
+    pub(crate) fill: Mutex<crate::lazy::Cache>,
+    pub(crate) page_fetch_ms: AtomicU64,
     pub(crate) generation: Generation,
     /// The cache root the open bound under, as its spec named it.
     pub(crate) dir: PathBuf,
@@ -367,7 +370,10 @@ pub(crate) struct LogPoisoned;
 
 impl BindingHandle {
     pub(crate) fn new(bind: Bind, root: Arc<Root>) -> Self {
+        let fill = Mutex::new(crate::lazy::Cache::load(&bind.generation));
         Self {
+            fill,
+            page_fetch_ms: AtomicU64::new(crate::lazy::DEFAULT_PAGE_FETCH_MS),
             generation: bind.generation,
             dir: bind.dir,
             name: bind.name,
@@ -514,6 +520,7 @@ impl BindingHandle {
 
     /// Records a reset: true for the first one, which stays.
     pub(crate) fn mark_reset(&self, kind: ResetKind) -> bool {
+        let _fill = self.fill.lock().unwrap_or_else(PoisonError::into_inner);
         let n = RESETS
             .iter()
             .position(|k| *k == kind)

@@ -128,7 +128,9 @@ export interface UrsulaStatus {
 		/** The `log_bytes` past which a snapshot is due. */
 		readonly due_bytes: number;
 	};
-	/** The last write refused with nothing committed. `class` is `write_refused`. */
+	/** Sparse cache fill counters. An unavailable page fails its statement without resetting the binding. */
+	readonly fill: { readonly absent_pages: number; readonly fetched_bytes: number; readonly errors: number; readonly error: string | null };
+	/** The latest write or page fetch refused. */
 	readonly refused: { readonly kind: string; readonly action: string; readonly class: string; readonly message: string } | null;
 	/**
 	 * Local caches of this stream moved aside, oldest first, never read or deleted by the extension:

@@ -1,0 +1,371 @@
+//! On-demand segment fetches, driven through the same HTTP, disk and timer paths as opens.
+
+use std::sync::Arc;
+use std::sync::PoisonError;
+use std::sync::mpsc::Sender;
+
+use ursula_headers::Incarnation;
+use ursula_headers::Offset;
+use ursula_headers::SnapshotRef;
+
+use super::BindingHandle;
+use super::Role;
+use crate::lazy::FetchError;
+use crate::lazy::PackDownload;
+use crate::open::Download;
+use crate::open::Failure;
+use crate::open::Retry;
+use crate::replicator::ResetKind;
+use crate::transport::Attempt;
+use crate::wire::Exchange;
+use crate::wire::Method;
+use crate::wire::Request;
+use crate::wire::Target;
+use crate::wire::Typed;
+
+#[derive(Debug)]
+enum Stage {
+    Head { released: bool },
+    Index { download: Download, bytes: Vec<u8> },
+    Pack(PackDownload),
+    Disk,
+}
+
+#[derive(Debug)]
+pub(crate) struct Fill {
+    pub(crate) handle: Arc<BindingHandle>,
+    pub(crate) url: Arc<str>,
+    pub(crate) segment: u32,
+    pub(crate) waiters: Vec<Sender<Result<(), FetchError>>>,
+    pub(crate) deadline: u64,
+    pub(crate) wake_at: Option<u64>,
+    base: SnapshotRef,
+    acknowledged: Offset,
+    token: Incarnation,
+    limit: u64,
+    stage: Stage,
+    retry: Retry,
+    attempt: Attempt,
+}
+
+pub(crate) enum Step {
+    Send(Request, Attempt),
+    Wait { at_ms: u64, jitter_ms: u64 },
+    Disk(Job),
+    Done(Result<(), FetchError>),
+}
+
+impl Fill {
+    #[cfg(test)]
+    pub(crate) fn ignore_ack_bound(&mut self) {
+        self.acknowledged = Offset::from_u64(u64::MAX);
+    }
+
+    pub(crate) fn new(
+        handle: Arc<BindingHandle>,
+        url: Arc<str>,
+        segment: u32,
+        now_ms: u64,
+    ) -> Result<Self, FetchError> {
+        let base = {
+            let cache = handle.fill.lock().unwrap_or_else(PoisonError::into_inner);
+            cache
+                .map
+                .as_ref()
+                .ok_or_else(|| FetchError::Unavailable("missing page map".into()))?
+                .base
+        };
+        // A lazy ACK may only be in the page cache. Its snapshot bound becomes durable before
+        // the first request, and never includes a frame a reader has not caught up to.
+        let acknowledged = {
+            let mut log = handle
+                .log()
+                .map_err(|e| FetchError::Unavailable(e.to_string()))?;
+            log.sync()
+                .map_err(|e| FetchError::Unavailable(e.to_string()))?;
+            log.acknowledged_offset()
+        };
+        let token = handle.incarnation();
+        let limit = handle.replication().request_limit.max(4096);
+        let deadline = now_ms.saturating_add(
+            handle
+                .page_fetch_ms
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        Ok(Self {
+            handle,
+            url,
+            segment,
+            waiters: Vec::new(),
+            deadline,
+            wake_at: None,
+            base,
+            acknowledged,
+            token,
+            limit,
+            stage: Stage::Head { released: false },
+            retry: Retry::default(),
+            attempt: Attempt::default(),
+        })
+    }
+
+    pub(crate) fn next(&self) -> Step {
+        if let Some(kind) = self.handle.reset() {
+            return Step::Done(Err(FetchError::Reset(kind)));
+        }
+        let segments = self
+            .handle
+            .fill
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .segments(
+                u64::from(self.segment).saturating_mul(64 * crate::codec::PAGE as u64),
+                64 * crate::codec::PAGE as u64,
+            );
+        match segments {
+            Ok(segments) if segments.is_empty() => return Step::Done(Ok(())),
+            Err(error) => return Step::Done(Err(error)),
+            _ => {}
+        }
+        let request = match &self.stage {
+            Stage::Head { .. } => Request::new(Method::Head, Target::Stream),
+            Stage::Index { download, .. } => download.request(self.token),
+            Stage::Pack(pack) => pack.request(),
+            Stage::Disk => {
+                return Step::Done(Err(FetchError::Unavailable(
+                    "fill disk job is still running".into(),
+                )));
+            }
+        };
+        Step::Send(request, self.attempt)
+    }
+
+    pub(crate) fn token_changed(&mut self) {
+        self.retry.token_changed();
+        if self.wake_at.is_some() && self.retry.wakes() {
+            self.wake_at = Some(0);
+        }
+    }
+
+    pub(crate) fn answered(&mut self, exchange: Exchange, now_ms: u64) -> Step {
+        if now_ms >= self.deadline {
+            return Step::Done(Err(FetchError::Unavailable(
+                "page fetch deadline exceeded".into(),
+            )));
+        }
+        if let Exchange::Answered(answer) = &exchange {
+            let other_token = match &answer.typed {
+                Ok(Typed::IncarnationMismatch(mismatch)) => mismatch.current,
+                Ok(Typed::ReadRefused { incarnation }) => *incarnation,
+                Ok(Typed::PackRead { incarnation, .. }) => Some(*incarnation),
+                _ => None,
+            };
+            if other_token.is_some_and(|token| token != self.token) {
+                return Step::Done(Err(FetchError::Reset(ResetKind::Rewound)));
+            }
+            match &mut self.stage {
+                Stage::Head { released } => {
+                    if let Ok(Typed::Head {
+                        identity,
+                        stream: Some(head),
+                    }) = &answer.typed
+                        && answer.status == 200
+                    {
+                        if crate::open::table::check_identity(
+                            identity.as_ref(),
+                            Some(&self.handle.cluster_id),
+                        )
+                        .is_err()
+                        {
+                            return Step::Done(Err(FetchError::Unavailable(
+                                "page fetch HEAD belongs to another server".into(),
+                            )));
+                        }
+                        if head.incarnation() != self.token {
+                            return Step::Done(Err(FetchError::Reset(ResetKind::Rewound)));
+                        }
+                        self.limit = head.max_request_bytes().max(1);
+                        let snapshot = match head.snapshot().filter(|s| {
+                            crate::lazy::qualifies(self.base.offset, s.offset, self.acknowledged)
+                        }) {
+                            Some(snapshot) => snapshot,
+                            None if *released => {
+                                return Step::Done(Err(if self.handle.role == Role::Reader {
+                                    FetchError::Stale
+                                } else {
+                                    FetchError::Unavailable(
+                                        "released pack has no qualifying snapshot".into(),
+                                    )
+                                }));
+                            }
+                            None => self.base,
+                        };
+                        self.stage = Stage::Index {
+                            download: Download {
+                                snapshot,
+                                at: 0,
+                                total: None,
+                                chunk: self.limit,
+                                whole: head.max_snapshot_bytes().unwrap_or(self.limit),
+                                retried: false,
+                            },
+                            bytes: Vec::new(),
+                        };
+                        return self.next();
+                    }
+                }
+                Stage::Index { download, bytes } => {
+                    if let Ok(Typed::SnapshotRead { read, range }) = &answer.typed
+                        && matches!(answer.status, 200 | 206)
+                        && read.incarnation == self.token
+                        && let Some(chunk) =
+                            download.continued(read, *range, answer.body.len() as u64)
+                    {
+                        if chunk.at == 0 {
+                            bytes.clear();
+                        }
+                        bytes.extend_from_slice(&answer.body);
+                        if chunk.complete {
+                            let result = crate::lazy::check_index(bytes, download.snapshot)
+                                .and_then(|index| {
+                                    PackDownload::new(
+                                        &index,
+                                        download.snapshot,
+                                        self.token,
+                                        self.segment,
+                                        self.limit,
+                                    )
+                                });
+                            match result {
+                                Ok(pack) => {
+                                    self.stage = Stage::Pack(pack);
+                                    return self.next();
+                                }
+                                Err(_) => {
+                                    download.at = 0;
+                                    download.total = None;
+                                    bytes.clear();
+                                }
+                            }
+                        } else {
+                            return self.next();
+                        }
+                    } else if answer.status == 404 {
+                        self.stage = Stage::Head { released: true };
+                        return self.next();
+                    }
+                }
+                Stage::Pack(pack) => {
+                    if answer.status == 404 {
+                        self.stage = Stage::Head { released: true };
+                        return self.next();
+                    }
+                    if let Ok(result) = pack.feed(answer) {
+                        match result {
+                            Some(bytes) => {
+                                let job = Job {
+                                    handle: Arc::clone(&self.handle),
+                                    token: self.token,
+                                    segment: self.segment,
+                                    entry: pack.segment.clone(),
+                                    bytes,
+                                };
+                                self.stage = Stage::Disk;
+                                return Step::Disk(job);
+                            }
+                            None => return self.next(),
+                        }
+                    }
+                }
+                Stage::Disk => {}
+            }
+        }
+        if matches!(&exchange, Exchange::Answered(answer) if (200..300).contains(&answer.status)) {
+            return self.failed(
+                &Exchange::NoAnswer(crate::wire::NoAnswer::Lost {
+                    reason: "invalid index or pack response".into(),
+                }),
+                now_ms,
+            );
+        }
+        self.failed(&exchange, now_ms)
+    }
+
+    pub(crate) fn disk_done(&mut self, result: Result<(), FetchError>, now_ms: u64) -> Step {
+        match result {
+            Ok(()) => Step::Done(Ok(())),
+            Err(FetchError::Reset(kind)) => Step::Done(Err(FetchError::Reset(kind))),
+            Err(_) => {
+                // Corrupt pack bytes are retried from an index, with the ordinary backoff.
+                self.stage = Stage::Head { released: false };
+                self.failed(
+                    &Exchange::NoAnswer(crate::wire::NoAnswer::Lost {
+                        reason: "segment decode or disk fill failed".into(),
+                    }),
+                    now_ms,
+                )
+            }
+        }
+    }
+
+    fn failed(&mut self, exchange: &Exchange, now_ms: u64) -> Step {
+        match self.retry.failed(exchange, now_ms) {
+            Failure::Again {
+                at_ms,
+                jitter_ms,
+                attempt,
+            } => {
+                self.attempt = attempt;
+                Step::Wait { at_ms, jitter_ms }
+            }
+            Failure::Restart => {
+                self.stage = Stage::Head { released: false };
+                self.next()
+            }
+            Failure::Closed => {
+                Step::Done(Err(FetchError::Unavailable("page fetch refused".into())))
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Job {
+    handle: Arc<BindingHandle>,
+    token: Incarnation,
+    segment: u32,
+    entry: crate::codec::packed_snapshot::Segment,
+    bytes: Vec<u8>,
+}
+
+impl Job {
+    pub(crate) fn run(self) -> Result<(), FetchError> {
+        let image = crate::lazy::decode_segment(&self.entry, &self.bytes)
+            .map_err(FetchError::Unavailable)?;
+        let db = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(self.handle.generation.db())
+            .map_err(|e| FetchError::Unavailable(e.to_string()))?;
+        let mut cache = self
+            .handle
+            .fill
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(kind) = self.handle.reset() {
+            return Err(FetchError::Reset(kind));
+        }
+        if self.handle.incarnation() != self.token {
+            return Err(FetchError::Reset(ResetKind::Rewound));
+        }
+        let map = cache
+            .map
+            .as_mut()
+            .ok_or_else(|| FetchError::Unavailable("missing page map".into()))?;
+        crate::lazy::install(map, &db, self.segment, &image)
+            .map_err(|e| FetchError::Unavailable(e.to_string()))?;
+        cache.fetched_bytes = cache.fetched_bytes.saturating_add(self.bytes.len() as u64);
+        cache.error = None;
+        Ok(())
+    }
+}

@@ -1,0 +1,312 @@
+//! Sparse generation cache. The fill lock serializes fills with main-db writes and resets.
+//! Fills publish presence only after all their writes are fdatasynced.
+
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "page and segment arithmetic is bounded by the validated USS4 and UPM1 codecs"
+)]
+
+use std::fs::File;
+use std::io;
+use std::io::Read;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+use ursula_headers::Incarnation;
+use ursula_headers::Offset;
+use ursula_headers::SnapshotRef;
+
+use crate::codec::PAGE;
+use crate::codec::digest::SnapshotDigester;
+use crate::codec::marker;
+use crate::codec::packed_snapshot::Index;
+use crate::codec::packed_snapshot::Segment;
+use crate::codec::page_map::PageMap;
+use crate::codec::page_map::Reference;
+use crate::error::ErrorKind;
+use crate::generation::Generation;
+use crate::ids::Lineage;
+use crate::ids::Position;
+use crate::replicator::ResetKind;
+
+pub(crate) const DEFAULT_PAGE_FETCH_MS: u64 = 30_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum FetchError {
+    #[error(
+        "the reader's absent pages no longer have a snapshot at its acknowledged offset; reopen"
+    )]
+    Stale,
+    #[error("page fetch unavailable: {0}")]
+    Unavailable(String),
+    #[error("the binding reset ({0:?})")]
+    Reset(ResetKind),
+}
+
+impl FetchError {
+    pub(crate) fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Stale => ErrorKind::Reset(ResetKind::Stale),
+            Self::Unavailable(_) => ErrorKind::Unavailable,
+            Self::Reset(kind) => ErrorKind::Reset(*kind),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Cache {
+    pub(crate) map: Option<PageMap>,
+    /// A damaged map must never make holes look like present zero pages.
+    pub(crate) invalid: Option<String>,
+    pub(crate) fetched_bytes: u64,
+    pub(crate) errors: u64,
+    pub(crate) error: Option<FetchError>,
+}
+
+impl Cache {
+    pub(crate) fn load(g: &Generation) -> Self {
+        let result = match std::fs::read(g.dir.join("db-upm")) {
+            Ok(bytes) => PageMap::decode(&bytes).map(Some).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        };
+        match result {
+            Ok(map) if map.as_ref().is_none_or(|m| m.lineage == g.lineage) => Self {
+                map,
+                ..Self::default()
+            },
+            Ok(_) => Self {
+                invalid: Some("page map belongs to another lineage".into()),
+                ..Self::default()
+            },
+            Err(e) => Self {
+                invalid: Some(e),
+                ..Self::default()
+            },
+        }
+    }
+
+    pub(crate) fn absent_pages(&self) -> u32 {
+        self.map.as_ref().map_or(0, |m| {
+            (1..=m.fetch_limit).filter(|&p| !m.is_present(p)).count() as u32
+        })
+    }
+
+    pub(crate) fn segments(&self, off: u64, len: u64) -> Result<Vec<u32>, FetchError> {
+        if let Some(e) = &self.invalid {
+            return Err(FetchError::Unavailable(e.clone()));
+        }
+        let Some(map) = &self.map else {
+            return Ok(Vec::new());
+        };
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let first = off / PAGE as u64 + 1;
+        let last = off.saturating_add(len.saturating_sub(1)) / PAGE as u64 + 1;
+        let mut segments = Vec::new();
+        for page in first..=last.min(u64::from(map.fetch_limit)) {
+            let page = page as u32;
+            if !map.is_present(page) {
+                let segment = (page - 1) / 64;
+                if segments.last() != Some(&segment) {
+                    segments.push(segment);
+                }
+            }
+        }
+        Ok(segments)
+    }
+
+    pub(crate) fn failed(&mut self, error: FetchError) {
+        self.errors = self.errors.saturating_add(1);
+        self.error = Some(error);
+    }
+}
+
+pub(crate) fn qualifies(base: Offset, candidate: Offset, acknowledged: Offset) -> bool {
+    base <= candidate && candidate <= acknowledged
+}
+
+pub(crate) fn check_index(bytes: &[u8], snapshot: SnapshotRef) -> Result<Index, String> {
+    let mut digest = SnapshotDigester::new(crate::codec::frame::CONTENT_TYPE);
+    digest.update(bytes);
+    if digest.finalize() != snapshot.digest {
+        return Err("snapshot index digest mismatch".into());
+    }
+    let index = Index::decode(bytes).map_err(|e| e.to_string())?;
+    if index.fields.offset != snapshot.offset {
+        return Err("snapshot index offset mismatch".into());
+    }
+    Ok(index)
+}
+
+pub(crate) fn new_map(
+    index: &Index,
+    snapshot: SnapshotRef,
+    token: Incarnation,
+    lineage: Lineage,
+    position: Position,
+) -> PageMap {
+    PageMap {
+        lineage,
+        base: snapshot,
+        reference: Some(Reference {
+            snapshot,
+            token,
+            position,
+        }),
+        pages: index.pages,
+        fetch_limit: index.pages,
+        present: vec![0; index.pages.div_ceil(8) as usize],
+        last_written: vec![position; index.segments.len()],
+    }
+}
+
+/// Check one complete, independently checksummed zstd frame before allowing any disk write.
+pub(crate) fn decode_segment(segment: &Segment, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if bytes.len() != segment.length as usize || crc32c::crc32c(bytes) != segment.crc {
+        return Err("pack segment crc32c mismatch".into());
+    }
+    let expected = u64::from(segment.pages) * PAGE as u64;
+    if bytes.get(4).is_none_or(|descriptor| descriptor & 4 == 0)
+        || zstd::zstd_safe::get_frame_content_size(bytes)
+            .ok()
+            .flatten()
+            != Some(expected)
+        || zstd::zstd_safe::find_frame_compressed_size(bytes).ok() != Some(bytes.len())
+    {
+        return Err("pack segment must be one checksummed zstd frame of the declared size".into());
+    }
+    let mut decoder = zstd::stream::read::Decoder::new(bytes).map_err(|e| e.to_string())?;
+    decoder
+        .window_log_max(crate::codec::frame::ZSTD_WINDOW_LOG_MAX)
+        .map_err(|e| e.to_string())?;
+    let mut image = Vec::new();
+    decoder
+        .take(expected + 1)
+        .read_to_end(&mut image)
+        .map_err(|e| e.to_string())?;
+    if image.len() as u64 != expected {
+        return Err("pack segment image length mismatch".into());
+    }
+    Ok(image)
+}
+
+/// Caller holds the generation's fill lock. Write only pages that are still absent (V4).
+/// A disk error leaves every bit unset, even for pages whose write reached the file.
+pub(crate) fn install(map: &mut PageMap, db: &File, segment: u32, image: &[u8]) -> io::Result<()> {
+    let mut written = Vec::new();
+    for (i, bytes) in image.chunks_exact(PAGE).enumerate() {
+        let page = segment
+            .saturating_mul(64)
+            .saturating_add(i as u32)
+            .saturating_add(1);
+        if page <= map.fetch_limit && !map.is_present(page) {
+            let mut bytes = bytes.to_vec();
+            if page == 1 {
+                marker::stamp(&mut bytes, map.lineage).map_err(io::Error::other)?;
+            }
+            db.write_all_at(&bytes, u64::from(page - 1) * PAGE as u64)?;
+            written.push(page);
+        }
+    }
+    db.sync_data()?;
+    for page in written {
+        map.set_present(page);
+    }
+    Ok(())
+}
+
+pub(crate) fn map_path(db: &Path) -> std::path::PathBuf {
+    db.with_file_name("db-upm")
+}
+
+/// Bounded range download of one segment. Each answer must cover exactly the requested bytes.
+#[derive(Debug)]
+pub(crate) struct PackDownload {
+    snapshot: SnapshotRef,
+    token: Incarnation,
+    pack: ursula_headers::PackId,
+    pub(crate) segment: Segment,
+    limit: u64,
+    bytes: Vec<u8>,
+    total: Option<u64>,
+}
+
+impl PackDownload {
+    pub(crate) fn new(
+        index: &Index,
+        snapshot: SnapshotRef,
+        token: Incarnation,
+        segment: u32,
+        limit: u64,
+    ) -> Result<Self, String> {
+        let entry = index
+            .segments
+            .get(segment as usize)
+            .ok_or("snapshot lacks requested segment")?
+            .clone();
+        let pack = index
+            .packs
+            .packs()
+            .get(entry.pack as usize)
+            .ok_or("snapshot lacks pack")?
+            .clone();
+        Ok(Self {
+            snapshot,
+            token,
+            pack,
+            segment: entry,
+            limit: limit.max(1),
+            bytes: Vec::new(),
+            total: None,
+        })
+    }
+
+    pub(crate) fn request(&self) -> crate::wire::Request {
+        use crate::wire::Method;
+        use crate::wire::Request;
+        use crate::wire::Target;
+        let first = self.segment.offset + self.bytes.len() as u64;
+        let last = (first + self.limit.min(u64::from(self.segment.length)) - 1)
+            .min(self.segment.offset + u64::from(self.segment.length) - 1);
+        let mut request = Request::new(Method::Get, Target::Pack {
+            offset: self.snapshot.offset,
+            pack: Box::new(self.pack.clone()),
+        });
+        request.keys.precondition = Some(ursula_headers::IncarnationPrecondition {
+            incarnation: self.token,
+        });
+        request.range = Some(ursula_headers::ByteRange::Bounded { first, last });
+        request.answer_bytes = last - first + 1;
+        request.split_part = true;
+        request
+    }
+
+    pub(crate) fn feed(&mut self, answer: &crate::wire::Answer) -> Result<Option<Vec<u8>>, String> {
+        let request = self.request();
+        let Ok(crate::wire::Typed::PackRead {
+            incarnation,
+            range: Some(span),
+        }) = &answer.typed
+        else {
+            return Err("pack answer lacks its range or token".into());
+        };
+        if answer.status != 206
+            || *incarnation != self.token
+            || request.range
+                != Some(ursula_headers::ByteRange::Bounded {
+                    first: span.first(),
+                    last: span.last(),
+                })
+            || span.len() != answer.body.len() as u64
+            || self.total.is_some_and(|total| total != span.total())
+        {
+            return Err("pack answer does not continue the segment".into());
+        }
+        self.total = Some(span.total());
+        self.bytes.extend_from_slice(&answer.body);
+        Ok((self.bytes.len() == self.segment.length as usize)
+            .then(|| std::mem::take(&mut self.bytes)))
+    }
+}

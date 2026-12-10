@@ -110,6 +110,7 @@ def open(  # noqa: A001 - the package's entry point, as Node's `open`
     read_only: bool = False,
     recreate: bool = False,
     max_pending_bytes: int | None = None,
+    page_fetch_ms: int | None = None,
     timeout: float = DEFAULT_OPEN_S,
     busy_timeout: float = DEFAULT_BUSY_S,
     **connect_kwargs: Any,
@@ -135,6 +136,7 @@ def open(  # noqa: A001 - the package's entry point, as Node's `open`
       again and move the cache aside, instead of failing with ``not_found``.
     - ``max_pending_bytes``: how many bytes of compressed commits may wait for the stream before
       writes fail with ``backlog_full``. By default 64 MiB.
+    - ``page_fetch_ms``: an absent page fetch deadline in milliseconds, 30000 by default.
     - ``timeout``: how many seconds the open may take, 30 by default.
     - ``busy_timeout``: ``sqlite3.connect``'s ``timeout``, 5 seconds by default, since the
       connections of a binding share its files.
@@ -159,6 +161,7 @@ def open(  # noqa: A001 - the package's entry point, as Node's `open`
         read_only,
         recreate,
         max_pending_bytes,
+        page_fetch_ms,
         timeout,
         busy_timeout,
         connect_kwargs,
@@ -204,6 +207,7 @@ async def aopen(
     read_only: bool = False,
     recreate: bool = False,
     max_pending_bytes: int | None = None,
+    page_fetch_ms: int | None = None,
     timeout: float = DEFAULT_OPEN_S,
     busy_timeout: float = DEFAULT_BUSY_S,
     **connect_kwargs: Any,
@@ -224,6 +228,7 @@ async def aopen(
         read_only,
         recreate,
         max_pending_bytes,
+        page_fetch_ms,
         timeout,
         busy_timeout,
         connect_kwargs,
@@ -285,6 +290,7 @@ def _plan(
     read_only: object,
     recreate: object,
     max_pending_bytes: object,
+    page_fetch_ms: object,
     timeout: object,
     busy_timeout: object,
     connect_kwargs: dict[str, Any],
@@ -303,6 +309,16 @@ def _plan(
                 f"max_pending_bytes must be a whole number of bytes, not {max_pending_bytes!r}"
             )
         settings["max_pending_bytes"] = max_pending_bytes
+    if page_fetch_ms is not None:
+        if (
+            isinstance(page_fetch_ms, bool)
+            or not isinstance(page_fetch_ms, int)
+            or page_fetch_ms <= 0
+        ):
+            raise invalid(
+                f"page_fetch_ms must be a positive whole number of milliseconds, not {page_fetch_ms!r}"
+            )
+        settings["page_fetch_ms"] = page_fetch_ms
     if flag("recreate", recreate):
         settings["recreate"] = True
     ro = flag("read_only", read_only)

@@ -69,6 +69,8 @@ export interface OpenOptions extends Omit<DatabaseSyncOptions, "open" | "readOnl
 	readonly signal?: AbortSignal | undefined;
 	/** How many bytes of compressed commits may wait for the stream before writes fail with `backlog_full`. By default 64 MiB. */
 	readonly maxPendingBytes?: number | undefined;
+	/** Deadline for fetching an absent page during a statement, 30 s by default. */
+	readonly pageFetchMs?: number | undefined;
 	/**
 	 * When the stream is missing and the local cache holds data: create the stream again, moving the
 	 * cache aside into the cache root's `salvage/` (reason `recreated`), instead of failing with
@@ -154,7 +156,7 @@ const byAbort = new WeakSet<object>();
  * fails `unauthorized` with that failure as its cause, and action `retry` unless it failed for good.
  */
 export async function open(url: string | URL, options: OpenOptions = {}): Promise<UrsulaDatabase> {
-	const { dir, token, signal, maxPendingBytes, recreate, readOnly, timeout, ...rest } = options;
+	const { dir, token, signal, maxPendingBytes, pageFetchMs, recreate, readOnly, timeout, ...rest } = options;
 	const stream = String(url);
 	const settings: Record<string, unknown> = { timeout_ms: EXTENSION_OPEN_MS };
 	if (token !== undefined && typeof token !== "string" && typeof token !== "function") {
@@ -165,6 +167,12 @@ export async function open(url: string | URL, options: OpenOptions = {}): Promis
 			throw new UrsulaSetupError(`invalid_argument: maxPendingBytes must be a whole number of bytes, not ${maxPendingBytes}`, "invalid_argument");
 		}
 		settings.max_pending_bytes = maxPendingBytes;
+	}
+	if (pageFetchMs !== undefined) {
+		if (!Number.isSafeInteger(pageFetchMs) || pageFetchMs <= 0) {
+			throw new UrsulaSetupError(`invalid_argument: pageFetchMs must be a positive whole number of milliseconds, not ${pageFetchMs}`, "invalid_argument");
+		}
+		settings.page_fetch_ms = pageFetchMs;
 	}
 	if (recreate !== undefined) {
 		if (typeof recreate !== "boolean") {

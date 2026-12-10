@@ -175,6 +175,7 @@ pub mod ids;
 mod import;
 pub mod inspection;
 mod json;
+mod lazy;
 mod log;
 mod materialize;
 #[cfg(any(test, feature = "model"))]

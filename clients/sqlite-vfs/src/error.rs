@@ -283,6 +283,7 @@ pub(crate) struct Classified {
 /// retired (or was given up), so that no connection opens its path again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FailureState {
+    pub(crate) read_refused: Option<crate::lazy::FetchError>,
     pub(crate) reset: Option<ResetKind>,
     pub(crate) refused: Option<WriteRefusal>,
     pub(crate) retired: bool,
@@ -342,6 +343,17 @@ pub(crate) fn classify(
                       it (a path ursula_open handed out stays openable for a minute): \
                       ursula_open it again."
                 .to_owned(),
+        });
+    }
+    if errcode == i64::from(ffi::SQLITE_IOERR_READ)
+        && let Some(refused) = state.read_refused
+    {
+        let kind = refused.kind();
+        return Some(Classified {
+            kind,
+            action: kind.action(),
+            class: kind.class(Surface::Bound),
+            message: refused.to_string(),
         });
     }
     let refused = state
@@ -434,6 +446,7 @@ impl OpenError {
             OpenError::WrongCluster { .. } => ErrorKind::WrongCluster,
             OpenError::StreamState(_)
             | OpenError::Snapshot(_)
+            | OpenError::Packed(_)
             | OpenError::ImportIncomplete { .. } => ErrorKind::StreamState,
             OpenError::NotFound => ErrorKind::NotFound,
             OpenError::ClaimRaces => ErrorKind::ClaimRaces,
@@ -778,6 +791,7 @@ mod tests {
 
     fn reset(kind: ResetKind) -> Option<FailureState> {
         Some(FailureState {
+            read_refused: None,
             reset: Some(kind),
             refused: None,
             retired: false,
@@ -820,6 +834,7 @@ mod tests {
         // Any other I/O error of a reset database, a refused write's included: the reset.
         let other = classify("disk I/O error", IOERR_AUTH, || {
             Some(FailureState {
+                read_refused: None,
                 reset: Some(ResetKind::LocalDamage),
                 refused: Some(WriteRefusal::Unsupported(
                     "EXCLUSIVE locking mode".to_owned(),
@@ -842,6 +857,7 @@ mod tests {
         let refused = |refusal: WriteRefusal| {
             classify("authorization denied", IOERR_AUTH, || {
                 Some(FailureState {
+                    read_refused: None,
                     reset: None,
                     refused: Some(refusal),
                     retired: false,
@@ -891,6 +907,7 @@ mod tests {
     fn an_io_error_the_database_does_not_name_stays_sqlites() {
         let clean = || {
             Some(FailureState {
+                read_refused: None,
                 reset: None,
                 refused: None,
                 retired: false,
@@ -902,6 +919,7 @@ mod tests {
         // A refused write explains only SQLITE_IOERR_AUTH.
         let refused = || {
             Some(FailureState {
+                read_refused: None,
                 reset: None,
                 refused: Some(WriteRefusal::BacklogFull { pending: 1, max: 0 }),
                 retired: false,
@@ -926,6 +944,7 @@ mod tests {
         let state = |reset: Option<ResetKind>, retired: bool| {
             move || {
                 Some(FailureState {
+                    read_refused: None,
                     reset,
                     refused: None,
                     retired,
