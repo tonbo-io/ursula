@@ -154,6 +154,9 @@ fn stream_refusals() -> Vec<StreamRefusal> {
         HistoryMismatch,
         PackBatchConsumed,
         PendingPacksLimit,
+        StagedPartsLimit,
+        SnapshotPartConflict,
+        SnapshotPartNotFound,
         SnapshotTooLarge,
     });
     let producer_refusals = every!(ProducerRefusal {
@@ -187,6 +190,8 @@ fn stream_refusals() -> Vec<StreamRefusal> {
             seq: "seq".to_owned(),
         },
         StreamErrorContext::RetryAfterMs { .. } => StreamErrorContext::RetryAfterMs { ms: 300_001 },
+        StreamErrorContext::SnapshotPart { .. } => StreamErrorContext::SnapshotPart { part_id: "part-id".to_owned() },
+        StreamErrorContext::StagedPartBytes => StreamErrorContext::StagedPartBytes,
         StreamErrorContext::PendingPackBytes => StreamErrorContext::PendingPackBytes,
     });
     contexts.extend(
@@ -490,6 +495,9 @@ fn infra_errors() -> Vec<GroupInfraError> {
             OffloadColdRefs,
             Sweep,
             StagePacks,
+            StageInlineSnapshotPart,
+            RemoveInlineSnapshotParts,
+            ExpireInlineSnapshotParts,
             ExpirePendingPacks,
             BucketCreated,
             BucketAlreadyExists,
@@ -524,6 +532,9 @@ fn infra_errors() -> Vec<GroupInfraError> {
             PlanColdFlush,
             PlanGroupColdFlush,
             ColdHotBacklog,
+            ReadInlineSnapshotParts,
+            StageInlineSnapshotPart,
+            RemoveInlineSnapshotParts,
             StagePacks,
         })
         .into_iter()
@@ -646,6 +657,7 @@ fn snapshot_errors() -> Vec<GroupSnapshotError> {
         StreamSnapshotError::ActiveBucketErased(_) => {
             StreamSnapshotError::ActiveBucketErased("bucket".to_owned())
         },
+        StreamSnapshotError::InvalidInlineSnapshotParts(_) => StreamSnapshotError::InvalidInlineSnapshotParts(stream()),
         StreamSnapshotError::DuplicateStream(_) => StreamSnapshotError::DuplicateStream(stream()),
         StreamSnapshotError::DuplicateProducer { .. } => StreamSnapshotError::DuplicateProducer {
             stream_id: stream(),

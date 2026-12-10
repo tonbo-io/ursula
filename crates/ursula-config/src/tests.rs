@@ -440,11 +440,11 @@ listen = "127.0.0.1:4437"
         assert_eq!(config.raft.wal.path, None); // a single node may run without a path
     }
 
-    /// The tiny and small presets give a cold-backed node the smallest
-    /// in-flight body budget that holds a request and a snapshot commit's
-    /// copy; a smaller one is refused at load.
+    /// The tiny and small presets give a node the smallest in-flight body
+    /// budget that holds a request and a snapshot commit's copy, or without a
+    /// cold backend a whole inline assembly; a smaller one is refused at load.
     #[test]
-    fn a_cold_backed_node_needs_room_for_a_request_and_a_copy() {
+    fn a_node_needs_room_for_a_request_and_a_commit() {
         for preset in [Preset::Tiny, Preset::Small] {
             let tmp = temp_config(
                 ".toml",
@@ -459,7 +459,7 @@ backend = "memory"
             let config = load_config(Some(tmp.path()), Some(preset), Some(1)).unwrap();
             assert_eq!(
                 config.server.http_inflight_body_size.as_bytes(),
-                crate::config::ServerConfig::MIN_INFLIGHT_BODY_SIZE_WITH_COLD,
+                crate::config::ServerConfig::MIN_INFLIGHT_BODY_SIZE,
                 "{preset:?}"
             );
         }
@@ -484,16 +484,26 @@ backend = "memory"
             ),
             "{err}"
         );
-        // Without a cold backend nothing copies, and the budget may be smaller.
+        // Without a cold backend an inline commit assembles its whole staged
+        // window (32 MiB) beside a request: the same floor holds.
         let tmp = temp_config(
             ".toml",
             r#"
 [server]
 listen = "127.0.0.1:4437"
-http_inflight_body_size = "33MiB"
+http_inflight_body_size = "63MiB"
 "#,
         );
-        load_config(Some(tmp.path()), None, Some(1)).unwrap();
+        let err = load_config(Some(tmp.path()), None, Some(1)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::load::ConfigError::Validation(
+                    crate::validate::ValidationError::InflightBodyBudgetTooSmall { .. }
+                )
+            ),
+            "{err}"
+        );
     }
 
     #[test]

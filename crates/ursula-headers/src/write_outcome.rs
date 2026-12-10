@@ -129,7 +129,6 @@
 //! | `too-large` | node | `413` | `REQUEST_TOO_LARGE` or `SNAPSHOT_TOO_LARGE`, the limit (through a gateway, the gateway's own `413`, which fires first) | `Refused` |
 //! | `producer-limit` | node | `429` | `PRODUCER_LIMIT` | `Refused` |
 //! | `staged-parts-limit` | node | `429` | `STAGED_PARTS_LIMIT`, `Ursula-Max-Staged-Parts` or `Ursula-Max-Staged-Bytes` | `Refused` |
-//! | `no-cold-store` | node | `501` | `NO_COLD_STORE` | `Refused` |
 //! | `no-leader-before-body` | node | `503` | `NO_LEADER`, `x-ursula-raft-group` | `Refused` |
 //! | `no-leader-before-proposal` | node | `503` | `NO_LEADER` after the body, before any proposal | `Refused` |
 //! | `leadership-lost-after-proposal` | node | `503` | `OUTCOME_UNKNOWN` | `Unknown` |

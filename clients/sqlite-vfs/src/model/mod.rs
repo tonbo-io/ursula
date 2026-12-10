@@ -154,7 +154,7 @@ pub(crate) fn incarnation_token(created_at_ms: u64, history: u64) -> Incarnation
 pub(crate) struct Limits {
     /// `Ursula-Max-Request-Bytes`, for every request body.
     pub(crate) max_request_bytes: u64,
-    /// `Ursula-Max-Snapshot-Bytes`: `Some` with a cold store.
+    /// Cold-backed assembled limit; `None` selects the 32 MiB inline limit.
     pub(crate) max_snapshot_bytes: Option<u64>,
     /// The most bytes one read returns.
     pub(crate) read_chunk: u64,
@@ -613,7 +613,11 @@ impl ModelServer {
         .with_closed(stream.closed)
         .with_snapshot(stream.snapshot.as_ref().map(|s| s.snapshot))
         .expect("a published snapshot is at most the tail")
-        .with_max_snapshot_bytes(self.limits.max_snapshot_bytes)
+        .with_max_snapshot_bytes(Some(
+            self.limits
+                .max_snapshot_bytes
+                .unwrap_or(ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES),
+        ))
         .with_inherited(stream.inherited(self.history))
         .expect("the inherited offset is at most the tail, under another token");
         head.render(answer.emit());
@@ -854,14 +858,11 @@ impl ModelServer {
 
     /// `POST {stream}/snapshot/{offset}/parts` (extensions: Publish Snapshot): `201` naming a part
     /// id minted for this request alone, bound to the stream and its token, never to the offset.
-    /// Not idempotent: a repeat stages another part. `501` without a cold store. The bound is per
+    /// Not idempotent: a repeat stages another part. Without a cold store the byte bound is 32 MiB. The bound is per
     /// stream id: the parts of earlier incarnations count until they are deleted, and a part
     /// deletes those staged more than [`RETIRED_MIN_AGE_MS`] ago. A part past either bound is `429
     /// STAGED_PARTS_LIMIT` naming it, with the stream's token and no `Retry-After`.
     fn stage_part(&mut self, path: &str, request: &Request) -> RawAnswer {
-        if self.limits.max_snapshot_bytes.is_none() {
-            return no_cold_store();
-        }
         self.sweep_parts();
         let (history, now_ms) = (self.history, self.clock_ms);
         let token = match self.stream(path, request) {
@@ -877,10 +878,17 @@ impl ModelServer {
             },
         );
         let len = u64::try_from(request.body.len()).unwrap_or(u64::MAX);
+        let staged_limit = if self.limits.max_snapshot_bytes.is_none() {
+            self.limits
+                .max_staged_bytes
+                .min(ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES)
+        } else {
+            self.limits.max_staged_bytes
+        };
         let over = if count >= self.limits.max_staged_parts {
             Some(StagedPartsLimit::Parts(self.limits.max_staged_parts))
-        } else if bytes.saturating_add(len) > self.limits.max_staged_bytes {
-            Some(StagedPartsLimit::Bytes(self.limits.max_staged_bytes))
+        } else if bytes.saturating_add(len) > staged_limit {
+            Some(StagedPartsLimit::Bytes(staged_limit))
         } else {
             None
         };
@@ -904,15 +912,11 @@ impl ModelServer {
         answer
     }
 
-    /// `DELETE {stream}/snapshot/parts`: `501` without a cold store, before the stream;
-    /// then the precondition (`404`, `412`); then discards every part staged under the stream's
+    /// `DELETE {stream}/snapshot/parts`: the precondition (`404`, `412`); then discards every part staged under the stream's
     /// current token and the parts of its earlier incarnations staged more than
     /// [`RETIRED_MIN_AGE_MS`] ago, `204` with the token whether any was staged or not. A commit or
     /// discard that runs meanwhile is scripted (`commit-in-progress`).
     fn discard_parts(&mut self, path: &str, request: &Request) -> RawAnswer {
-        if self.limits.max_snapshot_bytes.is_none() {
-            return no_cold_store();
-        }
         let history = self.history;
         let token = match self.stream(path, request) {
             Ok(stream) => stream.token_in(history),
@@ -945,7 +949,7 @@ impl ModelServer {
     }
 
     /// `PUT {stream}/snapshot/{offset}` with `Stream-Snapshot-Parts` (extensions: Publish
-    /// Snapshot), in the server's order: `501` without a cold store; the stream (`404`, `412`); the
+    /// Snapshot), in the server's order: the stream (`404`, `412`); the
     /// key, before the body, so a repeat is answered even after its parts are gone: `204` for the
     /// latest snapshot, `409` naming the latest when another one is at or after the offset, `410`
     /// below retention, `409` beyond the tail. Then the manifest and its parts: `400` for a
@@ -959,9 +963,10 @@ impl ModelServer {
         offset: Offset,
         commit: PartsCommit,
     ) -> RawAnswer {
-        let Some(max_snapshot) = self.limits.max_snapshot_bytes else {
-            return no_cold_store();
-        };
+        let max_snapshot = self
+            .limits
+            .max_snapshot_bytes
+            .unwrap_or(ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES);
         self.sweep_parts();
         let history = self.history;
         let ours = SnapshotRef {
@@ -1232,11 +1237,6 @@ fn commit_refused(refused: CommitRefusal) -> RawAnswer {
     let mut answer = refusal(503, refused.code());
     answer.header(RETRY_AFTER, "1");
     answer
-}
-
-/// The `501` of a node without a cold store to a part, a parts commit or a discard.
-fn no_cold_store() -> RawAnswer {
-    refusal(501, ErrorCode::NoColdStore)
 }
 
 /// An error answer of `status` with the error body of `code`, as the server renders every one.

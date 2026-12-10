@@ -42,7 +42,6 @@ For an `application/json` stream the offset must be a message boundary: a `Strea
 | `410` | Snapshot offset is older than the retained stream history. |
 | `412` | `Stream-Incarnation` did not match: the stream was deleted and recreated. Nothing was published; the response's `Stream-Incarnation` is the current token. |
 | `413` | The body is above `Ursula-Max-Request-Bytes`, which the response names. For a commit of parts, the assembled snapshot is above `Ursula-Max-Snapshot-Bytes`, which the response names instead. |
-| `501` | A commit of parts on a node without a cold backend. |
 | `502` | The cold backend failed while storing the body or copying the parts. |
 | `503` | Retry after `Retry-After`. Nothing was published. The error body names the cause: `SNAPSHOT_COMMITS_BUSY` (every copy slot taken, or no room in the in-flight budget beside a request), `SNAPSHOT_COMMIT_IN_PROGRESS` (this commit runs now), `INGRESS_BODY_BYTES_LIMIT_REACHED`, `WAL_DISK_PRESSURE`, `RAFT_LOG_PRESSURE`, `NO_LEADER` (no leader is known), or `JSON_BOUNDARY_UNVERIFIED` (on a JSON stream, Ursula could not read the byte before the offset to check the boundary). |
 
@@ -60,7 +59,7 @@ curl -X PUT 'http://127.0.0.1:4437/demo/hello/snapshot/00000000000000000042' \
 
 ## Upload in parts
 
-On a node with a cold backend, a snapshot above `Ursula-Max-Request-Bytes` goes up in parts, up to `Ursula-Max-Snapshot-Bytes` (**1 GiB**) in at most 4,096 parts. `HEAD` advertises both limits.
+A snapshot goes up in at most 4,096 parts, each within `Ursula-Max-Request-Bytes`. The assembled snapshot is at most `Ursula-Max-Snapshot-Bytes`: **1 GiB** with a cold backend, **32 MiB** without one. `HEAD` advertises both limits.
 
 1. Stage each part with `POST /{bucket}/{stream}/snapshot/{offset}/parts`. Its body is the part's bytes, at most `Ursula-Max-Request-Bytes`. The answer is `201` with the part's id in `Stream-Snapshot-Part`. Staging changes nothing a reader sees, and repeating it stages another part. The stream must exist (`404` otherwise), and the request may carry `Stream-Incarnation`. A part belongs to the stream's current incarnation, not to the offset in its path, which is checked and otherwise ignored. A part is charged against the node's in-flight body budget but is not refused for WAL or Raft-log pressure. A stream holds at most 8,192 staged parts that no commit used, and at most 2 GiB of them (see [staged parts](#staged-parts)).
 2. Commit with `PUT /{bucket}/{stream}/snapshot/{offset}`, `Stream-Snapshot-Parts: <count>` and `Stream-Snapshot-Digest: <digest of the whole snapshot>`. The body lists the part ids in order, each followed by a line feed, no id twice. `Content-Type` is the snapshot's.
@@ -74,13 +73,13 @@ Whether Ursula deletes the parts depends on the answer:
 - After a `400` that copies nothing (an unknown part, another stream's part, a part listed twice, a malformed or oversized manifest), the parts stay, so a corrected commit can use them.
 - After a `503` or any other retryable answer, the parts stay. Repeat the same commit.
 
-The orphan sweep reclaims a part that no commit used once it is older than its grace, a day by default, whether its stream still exists or not, so commit within a day of staging the first part. Without a cold backend, parts, commits and discards answer `501`.
+The orphan sweep reclaims a part that no commit used once it is older than its grace, a day by default, whether its stream still exists or not, so commit within a day of staging the first part. Without a cold backend, parts are acknowledged after replication, stay within a separate 32 MiB staged-byte bound and expire one day after their original staging time; ordinary and packed commits use the same protocol.
 
 ### Staged parts
 
 A stream holds at most 8,192 staged parts that no commit used, and at most 2 GiB of them. That is twice what one commit can use, so an abandoned upload and a full retry both fit. The parts of the stream's earlier incarnations count until they are deleted, so deleting and recreating a stream does not reset the bound. A part past either bound answers `429 Too Many Requests` before its body is read, with the error code `STAGED_PARTS_LIMIT`, the stream's `Stream-Incarnation` and the bound it hit: `Ursula-Max-Staged-Parts: 8192` or `Ursula-Max-Staged-Bytes: 2147483648`. The answer has no `Retry-After`, because a short wait does not free anything. A commit frees its parts once it has deleted them, a discard frees them at once, and the orphan sweep frees the parts it reclaims after its grace. Commit or discard the parts you staged before you stage another snapshot. A part counts its `Content-Length` while it uploads, and 32 MiB when it has none, so send `Content-Length` near the byte bound.
 
-Discard a stream's staged parts with `DELETE /{bucket}/{stream}/snapshot/parts`. It deletes every staged part of the stream's current incarnation, and the parts of its earlier incarnations staged more than a minute before it, and answers `204` with `Stream-Incarnation`. It may carry `Stream-Incarnation` (`412` when it does not match), answers `404` for a stream that does not exist, `501` without a cold backend and `502` with `COLD_STORE_FAILED` when the cold backend fails to list or delete the parts, and is answered by the stream's leader like a write. A part whose upload ends during a discard may or may not survive it. While a commit of the stream runs, a discard answers `503` with `Retry-After` and the error code `SNAPSHOT_COMMIT_IN_PROGRESS`. Through `ursulagw` a discard is authorized as a snapshot publish.
+Discard a stream's staged parts with `DELETE /{bucket}/{stream}/snapshot/parts`. It deletes exactly the staged parts selected from the stream's current incarnation, and, with a cold backend, the parts of its earlier incarnations staged more than a minute before it, and answers `204` with `Stream-Incarnation`. It may carry `Stream-Incarnation` (`412` when it does not match), answers `404` for a stream that does not exist, `502` with `COLD_STORE_FAILED` when the cold backend fails to list or delete the parts, and is answered by the stream's leader like a write. A part admitted after an inline discard selects its ids survives that discard. With a cold backend a part whose upload ends during a discard may or may not survive it. While a commit of the stream runs, a discard answers `503` with `Retry-After` and the error code `SNAPSHOT_COMMIT_IN_PROGRESS`. Through `ursulagw` a discard is authorized as a snapshot publish.
 
 Deleting a stream deletes its staged parts after the delete has answered, in a task the node owns: the parts of the incarnations the stream's leader knew of at any age, and the stream's other parts staged more than a minute before the delete. A recreated stream's next listing deletes the parts of its earlier incarnations staged more than a minute before it. These margins assume the nodes' clocks agree within a minute. When the delete of a commit's spent parts fails, they stay until a discard, a delete of the stream or the orphan sweep removes them.
 
@@ -93,7 +92,6 @@ The stream's leader keeps the count in memory. It lists the stream's parts at th
 | `412` | `Stream-Incarnation` did not match. |
 | `413` | The part is above `Ursula-Max-Request-Bytes`, which the response names. |
 | `429` | The stream holds as many staged parts, or bytes of them, as it may. The response names the bound and the stream's `Stream-Incarnation`. |
-| `501` | The node has no cold backend. |
 | `502` | The cold backend failed while storing the part or listing the stream's parts. |
 
 A stream deleted and created again while its commit copies is not published to. A commit that sent `Stream-Incarnation` then answers `412`. One that did not answers `400` for an unknown part, as a commit sent after the new create does.

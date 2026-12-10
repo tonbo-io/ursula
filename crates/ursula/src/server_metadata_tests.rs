@@ -143,7 +143,7 @@ async fn every_head_answer_carries_one_server_identity() {
 }
 
 #[tokio::test]
-async fn head_advertises_the_request_limit_and_no_snapshot_limit_without_a_cold_store() {
+async fn head_advertises_inline_snapshot_limits_without_a_cold_store() {
     let app = app();
     create(&app, "/limits/s").await;
     let response = send(
@@ -156,7 +156,14 @@ async fn head_advertises_the_request_limit_and_no_snapshot_limit_without_a_cold_
     assert_eq!(response.status(), StatusCode::OK);
     let head = StreamHead::parse(pairs(&response)).expect("stream head");
     assert_eq!(head.max_request_bytes(), REQUEST_LIMIT);
-    assert_eq!(head.max_snapshot_bytes(), None);
+    assert_eq!(
+        head.max_snapshot_bytes(),
+        Some(ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES)
+    );
+    assert_eq!(
+        head.max_packed_snapshot_bytes(),
+        Some(ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES)
+    );
     assert_eq!(head.next_offset(), Offset::from_u64(2));
     assert_eq!(head.retained_offset(), Offset::from_u64(0));
     assert!(!head.closed());

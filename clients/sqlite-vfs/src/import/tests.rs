@@ -302,35 +302,38 @@ fn a_file_becomes_the_first_snapshot_of_a_new_stream() {
     assert_eq!(server.lock().unwrap().frames(PATH).unwrap(), &frames[..]);
 }
 
-// Above the request limit, with a cold store, the body goes up in parts.
+// Above the request limit, both storage modes use the same parts path.
 #[test]
 fn a_file_above_the_request_limit_goes_up_in_parts() {
-    let dir = TempDir::new("import-parts");
-    let path = write_db(dir.path(), &image(64));
-    let server = server();
-    server.lock().unwrap().set_limits(Limits {
-        max_request_bytes: 4096,
-        max_snapshot_bytes: Some(1 << 30),
-        ..Limits::default()
-    });
-    let transport = ModelTransport::new(Arc::clone(&server), PATH);
-    let imported = import(&transport, &path).unwrap();
-    assert!(imported.bytes > 4096, "{imported:?}");
-    let (offset, got) = snapshot_image(&server);
-    assert_eq!(offset, imported.offset);
-    assert_eq!(got[20..], image(64)[20..]);
-    assert_eq!(server.lock().unwrap().staged_parts(), 0);
+    for cold in [false, true] {
+        let dir = TempDir::new("import-parts");
+        let path = write_db(dir.path(), &image(64));
+        let server = server();
+        server.lock().unwrap().set_limits(Limits {
+            max_request_bytes: 4096,
+            max_snapshot_bytes: cold.then_some(1 << 30),
+            ..Limits::default()
+        });
+        let transport = ModelTransport::new(Arc::clone(&server), PATH);
+        let imported = import(&transport, &path).unwrap();
+        assert!(imported.bytes > 4096, "{imported:?}");
+        let (offset, got) = snapshot_image(&server);
+        assert_eq!(offset, imported.offset);
+        assert_eq!(got[20..], image(64)[20..]);
+        assert_eq!(server.lock().unwrap().staged_parts(), 0);
+    }
 }
 
-// Without a cold store, a body above the limit is refused naming it: the stream keeps its claim
+// A body above the advertised assembled limit is refused naming it: the stream keeps its claim
 // alone.
 #[test]
-fn a_file_above_the_limit_without_parts_is_refused_naming_it() {
+fn a_file_above_the_assembled_limit_is_refused_naming_it() {
     let dir = TempDir::new("import-too-large");
     let path = write_db(dir.path(), &image(64));
     let server = server();
     server.lock().unwrap().set_limits(Limits {
         max_request_bytes: 4096,
+        max_snapshot_bytes: Some(4096),
         ..Limits::default()
     });
     let transport = ModelTransport::new(Arc::clone(&server), PATH);
@@ -339,7 +342,7 @@ fn a_file_above_the_limit_without_parts_is_refused_naming_it() {
         matches!(
             e,
             ImportError::Publish(crate::snapshotter::SnapshotFailure::TooLarge {
-                bound: crate::snapshotter::SizeBound::NoParts { request: 4096 },
+                bound: crate::snapshotter::SizeBound::Snapshot(4096),
                 ..
             })
         ),

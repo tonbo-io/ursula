@@ -192,7 +192,6 @@ const EXPECTED: &[Expected] = expected! {
     // Unlike every other `429`, the snapshotter decides on this one
     // (`transient_part`): no repeat of the part lifts the stream's bound.
     "staged-parts-limit" => Resend, -, Decides, SAFE_RESEND;
-    "no-cold-store" => Resend, -, Decides, SAFE_RESEND;
     "no-leader-before-body" => Resend, Resend, Resend, SAFE_RESEND;
     "no-leader-before-proposal" => Resend, Resend, Resend, SAFE_RESEND;
     "leadership-lost-after-proposal" => Resend, Resend, Resend, FOLLOWS;

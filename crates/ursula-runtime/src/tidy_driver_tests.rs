@@ -322,3 +322,117 @@ async fn the_sweep_folds_end_records_past_their_retention() {
     // `/__ursula/metrics` counts the folds this node's replicas applied.
     assert_eq!(runtime.metrics().snapshot().usage_end_records_retired, 40);
 }
+
+/// The production tidy path releases staged and pending bytes in both modes,
+/// one fenced proposal per bounded slot, and preserves the consumed receipt.
+#[tokio::test]
+async fn tidy_expires_snapshot_staging_with_or_without_a_cold_store() {
+    for cold in [false, true] {
+        let store = cold.then(|| std::sync::Arc::new(crate::ColdStore::memory().unwrap()));
+        let runtime = ShardRuntime::spawn_with_engine_factory_and_cold_store(
+            RuntimeConfig::new(1, 1),
+            crate::InMemoryGroupEngineFactory::with_cold_store(store.clone()),
+            store.clone(),
+        )
+        .unwrap();
+        let stream_id = BucketStreamId::new("expiry", "db");
+        let created = runtime
+            .create_stream(CreateStreamRequest::new(
+                stream_id.clone(),
+                DEFAULT_CONTENT_TYPE,
+            ))
+            .await
+            .unwrap();
+        let part_id = format!("{:032x}-0000000000000001.part", 10_000_000_u128);
+        runtime
+            .stage_inline_snapshot_part(crate::StageInlineSnapshotPartRequest {
+                stream_id: stream_id.clone(),
+                incarnation: created.incarnation,
+                part_id,
+                payload: bytes::Bytes::from_static(b"staged"),
+                staged_at_ms: 10,
+                now_ms: 10,
+            })
+            .await
+            .unwrap();
+        let body = if let Some(store) = store {
+            let path = crate::new_cold_pack_path("expiry", 0);
+            let size = store.write_chunk(&path, b"p").await.unwrap();
+            ursula_stream::PackBody::Object(ursula_stream::ExternalPayloadRef {
+                s3_path: path,
+                payload_len: 1,
+                object_size: size,
+            })
+        } else {
+            ursula_stream::PackBody::Inline(vec![b'p'])
+        };
+        let batch = "0123456789abcdef0123456789abcdef".to_owned();
+        let request = crate::StagePacksRequest {
+            stream_id: stream_id.clone(),
+            batch,
+            packs: vec![ursula_stream::PackRef {
+                id: "expired".to_owned(),
+                body,
+            }],
+            oldest_part_ms: 10,
+            now_ms: 20,
+            upload: None,
+            if_incarnation: Some(created.incarnation),
+        };
+        runtime.stage_packs(request.clone()).await.unwrap();
+        let group = runtime.locate(&stream_id).raft_group_id;
+        assert_eq!(
+            runtime
+                .bucket_usage(group)
+                .await
+                .unwrap()
+                .snapshot_bytes
+                .get("expiry"),
+            Some(&1)
+        );
+        assert_eq!(
+            runtime
+                .inline_snapshot_part_usage(group)
+                .await
+                .unwrap()
+                .unwrap()
+                .get("expiry"),
+            Some(&6)
+        );
+        let expired_at = 20 + ursula_stream::SNAPSHOT_PART_TTL_MS;
+        for _ in 0..2 {
+            runtime
+                .tidy_streams_all_groups_once(tidy(1, 0, expired_at))
+                .await
+                .into_result()
+                .unwrap();
+        }
+        assert!(
+            runtime
+                .inline_snapshot_part_usage(group)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            runtime
+                .bucket_usage(group)
+                .await
+                .unwrap()
+                .snapshot_bytes
+                .is_empty()
+        );
+        let mut repeat = request;
+        repeat.packs.clear();
+        repeat.now_ms = expired_at;
+        assert_eq!(
+            runtime
+                .stage_packs(repeat)
+                .await
+                .unwrap_err()
+                .stream_error_code(),
+            Some(crate::StreamErrorCode::PackBatchConsumed)
+        );
+    }
+}

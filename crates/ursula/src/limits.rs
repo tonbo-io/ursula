@@ -5,10 +5,11 @@
 //! (`RequestTooLarge` or `SnapshotTooLarge`).
 //!
 //! A node has one request limit, [`MAX_REQUEST_BYTES`], for every request.
-//! A node with a cold store also accepts snapshots of up to
+//! A node with a cold store accepts assembled snapshots of up to
 //! [`MAX_SNAPSHOT_BYTES`] uploaded in parts ([`crate::snapshot_parts`]),
 //! and a refusal of an assembled snapshot names that limit,
-//! [`SNAPSHOT_LIMIT`].
+//! [`SNAPSHOT_LIMIT`]. Without a cold store, assembled and packed snapshots
+//! each have a 32 MiB bound.
 
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
@@ -30,16 +31,26 @@ pub(crate) const REQUEST_LIMIT: SizeLimit = SizeLimit::Request(MAX_REQUEST_BYTES
 pub(crate) const SNAPSHOT_LIMIT: SizeLimit = SizeLimit::Snapshot(MAX_SNAPSHOT_BYTES);
 
 /// `Ursula-Max-Snapshot-Bytes`: the largest snapshot a node accepts in
-/// parts, which only a node with a cold store advertises.
+/// parts, in either storage mode.
 pub(crate) fn max_snapshot_bytes(cold_store: bool) -> Option<u64> {
-    cold_store.then_some(MAX_SNAPSHOT_BYTES)
+    Some(if cold_store {
+        MAX_SNAPSHOT_BYTES
+    } else {
+        ursula_stream::MAX_INLINE_SNAPSHOT_PART_BYTES
+    })
 }
 
-/// `Ursula-Max-Packed-Snapshot-Bytes`: the most bytes a packed snapshot's
-/// index and packs hold, which a node with a cold store advertises
-/// (extensions Section 2.6).
+pub(crate) fn packed_snapshot_bytes(cold_store: bool) -> u64 {
+    if cold_store {
+        ursula_headers::MAX_PACKED_SNAPSHOT_BYTES
+    } else {
+        ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES
+    }
+}
+
+/// The packed limit is advertised in both storage modes.
 pub(crate) fn max_packed_snapshot_bytes(cold_store: bool) -> Option<u64> {
-    cold_store.then_some(ursula_headers::MAX_PACKED_SNAPSHOT_BYTES)
+    Some(packed_snapshot_bytes(cold_store))
 }
 
 /// A `413` that names `limit`.

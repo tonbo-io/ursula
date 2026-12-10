@@ -2906,6 +2906,23 @@ async fn raft_uncommitted_admission_rejects_when_incoming_would_exceed_limit() {
 
     // A within-budget append still succeeds.
     append_bytes(&runtime, &stream, b"abcd").await;
+
+    // A single-PUT snapshot above the cap arrives whole and cannot be split:
+    // on the idle group it is admitted rather than refused forever.
+    runtime
+        .publish_snapshot(crate::PublishSnapshotRequest {
+            stream_id: stream.clone(),
+            snapshot_offset: 4,
+            content_type: DEFAULT_CONTENT_TYPE.to_owned(),
+            payload: Bytes::from_static(b"state-above-cap"),
+            cold_body: None,
+            now_ms: crate::runtime::unix_time_ms(),
+            expected_incarnation: None,
+            if_incarnation: None,
+            packed: None,
+        })
+        .await
+        .expect("a whole snapshot above the cap is admitted on an idle group");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
