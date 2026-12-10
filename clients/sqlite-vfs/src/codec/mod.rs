@@ -16,6 +16,8 @@
 pub mod digest;
 pub mod frame;
 pub mod marker;
+pub mod packed_snapshot;
+pub mod page_map;
 pub mod segment;
 pub mod snapshot;
 pub mod stream;
