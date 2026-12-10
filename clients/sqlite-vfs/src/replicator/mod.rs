@@ -300,6 +300,13 @@ pub(crate) enum Event {
     /// blocked goes again at once under the new one ([`Link::token_changed`]). Timers stay as
     /// they were.
     TokenChanged,
+    /// A page fetch met a history its HEAD could not show inheriting the binding's (design:
+    /// History): the replicator's own HEAD decides. A streaming replicator with its append slot
+    /// idle and no probe out sends a probe read from the tail, whose `412` or `416` sends the HEAD;
+    /// otherwise a request it has out meets the change when it goes, so the event does nothing
+    /// (a fill that is still undecided raises it again). Repeated events never put more than one
+    /// probe out.
+    HistoryCheck,
     /// A batch must end exactly at `position` (a snapshot's `k`, design: Snapshots): once it is
     /// acknowledged, [`Action::Boundary`] reports it.
     Boundary(Position),
@@ -1323,7 +1330,9 @@ fn common_event(
             ctx.token_changes = ctx.token_changes.wrapping_add(1);
             Ok(Some(event))
         }
-        Event::Answer { .. } | Event::Tick | Event::CaughtUp { .. } => Ok(Some(event)),
+        Event::Answer { .. } | Event::Tick | Event::CaughtUp { .. } | Event::HistoryCheck => {
+            Ok(Some(event))
+        }
     }
 }
 
@@ -1340,6 +1349,12 @@ fn activating(
     {
         // The catch-up takes the next positions: a commit logged meanwhile breaks them.
         return reset(ResetKind::Internal, actions);
+    }
+    if matches!(event, Event::HistoryCheck) {
+        // Every step has a request out or a disk job to finish first, and the next request
+        // meets the change itself. A step that binds with none out leaves it to the fill's next
+        // undecided HEAD, which raises the event again once streaming.
+        return Replicator::Activating { kind, step, ctx };
     }
     let event = match common_event(&mut ctx, event, actions) {
         Err(terminal) => return terminal.into(),
@@ -1382,6 +1397,7 @@ fn activating(
             | Event::Snapshotted { .. }
             | Event::Sync { .. }
             | Event::CaughtUp { .. }
+            | Event::HistoryCheck
             | Event::Stop => Replicator::Activating {
                 kind,
                 step: Step::Claim { epoch, link },
@@ -1463,6 +1479,7 @@ fn activating(
             | Event::Snapshotted { .. }
             | Event::Sync { .. }
             | Event::CaughtUp { .. }
+            | Event::HistoryCheck
             | Event::Stop => Replicator::Activating {
                 kind,
                 step: Step::Reconcile { reconcile, link },
@@ -1500,6 +1517,7 @@ fn activating(
             | Event::Snapshotted { .. }
             | Event::Sync { .. }
             | Event::Stop
+            | Event::HistoryCheck
             | Event::TokenChanged => Replicator::Activating {
                 kind,
                 step: Step::Applying { reconcile, end },
@@ -1538,6 +1556,7 @@ fn activating(
             | Event::Snapshotted { .. }
             | Event::Sync { .. }
             | Event::Stop
+            | Event::HistoryCheck
             | Event::TokenChanged => Replicator::Activating {
                 kind,
                 step: Step::CatchingUp(done),
@@ -2639,6 +2658,18 @@ impl Stream {
                     return self.append_answered(id, &exchange, now_ms, actions);
                 }
                 self.into()
+            }
+            Event::HistoryCheck => {
+                if self.probe.is_none() && matches!(self.work, Work::Idle) {
+                    let from = self.ctx.tail();
+                    let link = Box::new(Link::send(
+                        self.ctx.read_request(from),
+                        &mut self.ctx,
+                        actions,
+                    ));
+                    self.probe = Some(Probe { from, link });
+                }
+                self.kick(actions)
             }
             Event::Logged(_)
             | Event::Boundary(_)
