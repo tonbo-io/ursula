@@ -155,7 +155,7 @@ trailer = n x (u8 len | pack id) | u32 m | u32 n | "UPKL"    the server's pack l
 
 A segment's `pack` is its pack's place in the trailer's list.
 
-- The 56-byte prefix keeps `USS3`'s field offsets and its own checksum, with the image checksum's slot holding the checksum of the rest of the index. The `410` rule's ranged read of bytes 0 to 55 (`wire.rs:64`, `replicator/mod.rs:1940`) is unchanged; its parser takes `USS4` in place of `USS3` (D1).
+- The 56-byte prefix keeps `USS3`'s field offsets and its own checksum, with the image checksum's slot holding the checksum of the rest of the index. The `410` rule's ranged read of bytes 0 to 55 (`wire.rs:64`, `replicator/mod.rs:1940`) is unchanged; its parser takes a `USS4` prefix or a 0.11 `USS3` header (D1).
 - Each segment is a zstd frame that declares `pages x 4096` bytes and carries a content checksum, with a window of at most 2^22, as commit frames. A segment records its own page count, so the last segment of a shrunk database is a segment of its own length.
 - The index's integrity is the snapshot digest the server and the client check. A segment's integrity is its crc32c in the index and its zstd checksum.
 - At 10 GiB the index holds 40,960 segments of 21 bytes, about 840 KiB, plus its pack list.
@@ -210,7 +210,7 @@ A build of a fresh generation from a packed snapshot:
 
 Its time is a `HEAD`, the index, one segment, the tail (at most about 64 MiB by the due rule) and the publish, independent of the database's size except for the index, about 21 bytes per 256 KiB of database.
 
-A trusted generation with absent pages resumes and catches up as today. 0.12 reads only `USS4` (D1).
+A trusted generation with absent pages resumes and catches up as today. 0.12 writes only `USS4`, and builds a 0.11 `USS3` snapshot whole (D1).
 
 **Re-key of a generation with absent pages.** A re-key keeps the generation's pages and drops its reference (`has_ref = 0`), since a history event may make an older snapshot latest again; its next snapshot uploads every segment. Its absent pages also need a source under the new token, because the packs of its base may be gone. The history inherits the generation, so the new stream's bytes below the inherited offset, and with them the state at every offset up to the generation's acknowledged offset `A`, are the old stream's. Before the re-key:
 

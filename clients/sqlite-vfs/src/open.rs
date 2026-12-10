@@ -1445,19 +1445,21 @@ impl Build {
             })
         };
         self.building.db.set_len(0).map_err(write)?;
+        (&self.building.db)
+            .seek(SeekFrom::Start(0))
+            .map_err(write)?;
         let mut out = std::io::BufWriter::new(&self.building.db);
-        snapshot_v3::read_image(&header, &mut body, &mut out).map_err(uss3)?;
+        snapshot_v3::read_image(&header, &mut body, &mut out).map_err(|e| match e {
+            // The local db file refused the write: a local failure, not the stream's.
+            snapshot_v3::Uss3Error::Write(source) => write(source),
+            e => uss3(e),
+        })?;
         std::io::Write::flush(&mut out).map_err(write)?;
         drop(out);
         drop(body);
         self.building.remove_snapshot_body().map_err(local)?;
-        let mut page = vec![0u8; crate::codec::PAGE];
-        self.building
-            .db
-            .read_exact_at(&mut page, 0)
-            .map_err(write)?;
-        marker::stamp(&mut page, self.header.lineage).map_err(|e| packed_error(e.to_string()))?;
-        self.building.db.write_all_at(&page, 0).map_err(write)?;
+        crate::applier::stamp_page_one(&self.building.db, &db_path, self.header.lineage)
+            .map_err(|e| local(LocalError::from(e)))?;
         self.installed_snapshot(snapshot, header.fields.epoch)
     }
 
