@@ -1657,7 +1657,7 @@ impl Transport for Rewrite {
 
 /// `raw` when `request` is not a publish or commit, else `status` alone.
 fn publish_answered(request: &Request, raw: RawAnswer, status: u16) -> RawAnswer {
-    match (request.method, request.target) {
+    match (request.method, request.target.clone()) {
         (Method::Put, Target::Snapshot { .. }) => RawAnswer::new(status),
         _ => raw,
     }
@@ -1931,7 +1931,7 @@ fn an_open_below_retention_builds_from_the_snapshot_and_the_tail() {
     let reads: Vec<_> = w.sent[sent_before..]
         .iter()
         .filter(|s| s.core == c)
-        .map(|s| s.request.target)
+        .map(|s| s.request.target.clone())
         .collect();
     assert!(reads.contains(&Target::Snapshot {
         offset: ursula_headers::Offset::from_u64(retained as u64),
@@ -2965,7 +2965,10 @@ fn an_idle_owner_pays_one_probe_per_synced() {
         let ticket = w.sync(c, bound.binding);
         w.run_for(5_000);
         assert_eq!(w.outcome(c, ticket), Some(Ok(())));
-        let probes: Vec<_> = w.sent[before..].iter().map(|s| s.request.target).collect();
+        let probes: Vec<_> = w.sent[before..]
+            .iter()
+            .map(|s| s.request.target.clone())
+            .collect();
         assert_eq!(probes.len(), 1, "{probes:?}");
         assert!(matches!(probes[0], Target::Read { leader: true, .. }));
     }

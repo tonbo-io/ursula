@@ -337,7 +337,7 @@ fn row_6_a_410_naming_our_token_heads_and_a_416_naming_it_is_resent() {
         let actions = h.tick_at(at + jitter);
         let resent: Vec<(Method, Target)> = sends(&actions)
             .iter()
-            .map(|r| (r.method, r.target))
+            .map(|r| (r.method, r.target.clone()))
             .collect();
         assert_eq!(
             resent,

@@ -9,6 +9,7 @@ use ursula_headers::Epoch;
 use ursula_headers::Incarnation;
 use ursula_headers::Inherited;
 use ursula_headers::Offset;
+use ursula_headers::PackId;
 use ursula_headers::SnapshotRef;
 
 use super::producer::IDLE_RETIREMENT_MS;
@@ -28,6 +29,7 @@ pub(crate) struct Snapshot {
     pub(crate) snapshot: SnapshotRef,
     pub(crate) content_type: String,
     pub(crate) body: Arc<[u8]>,
+    pub(crate) packs: BTreeMap<PackId, Arc<[u8]>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +42,7 @@ pub(crate) struct Stream {
     pub(crate) closed: bool,
     pub(crate) retained: Offset,
     pub(crate) snapshot: Option<Snapshot>,
+    pub(super) packs: super::packs::Packs,
     /// By `Producer-Id`.
     pub(crate) producers: BTreeMap<String, ProducerRecord>,
     /// `retired_epoch_watermark`, the epoch floor: the highest epoch of any record retired.
@@ -58,6 +61,7 @@ impl Stream {
             closed: false,
             retained: Offset::ZERO,
             snapshot: None,
+            packs: super::packs::Packs::default(),
             producers: BTreeMap::new(),
             watermark: None,
             history,

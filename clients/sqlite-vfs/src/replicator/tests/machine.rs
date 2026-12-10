@@ -214,7 +214,7 @@ fn a_lost_answer_resends_the_identical_request_on_a_fresh_connection_after_backo
     else {
         panic!("{actions:?}")
     };
-    assert_eq!(request, &first);
+    assert_eq!(request.as_ref(), &first);
     assert!(attempt.fresh_connection);
     // Backoff doubles up to its cap.
     assert_eq!(backoff_ms(2), 50);

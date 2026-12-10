@@ -310,7 +310,7 @@ fn reply(incoming: &Incoming, server: &Mutex<ModelServer>) -> Reply {
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_slice()))
     };
-    let request = match Request::parse(method, target, headers(), incoming.body.clone()) {
+    let request = match Request::parse(method, target.clone(), headers(), incoming.body.clone()) {
         Ok(request) => request,
         Err(e) => return answer(malformed(malformed_code(method, target, headers()), &e)),
     };

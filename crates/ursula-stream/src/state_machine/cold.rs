@@ -19,7 +19,7 @@ use crate::usage::StreamEnd;
 /// (bounded-state F14i). It matches the default
 /// `storage.cold.compaction_gc_grace`; apply cannot read node configuration,
 /// so the replicated rule uses this constant.
-pub const RETENTION_COLD_GC_GRACE_MS: u64 = 300_000;
+pub const RETENTION_COLD_GC_GRACE_MS: u64 = ursula_headers::SNAPSHOT_RELEASE_GRACE_MS;
 
 /// The body of a snapshot publish: inline bytes, or a staged cold-tier
 /// object with the digest its proposer computed (F16).

@@ -329,7 +329,7 @@ pub(crate) enum Event {
 pub(crate) enum Action {
     Send {
         id: RequestId,
-        request: Request,
+        request: Box<Request>,
         attempt: Attempt,
     },
     /// Append a CLAIM record and fsync it before carrying out any later action: a claim frame
