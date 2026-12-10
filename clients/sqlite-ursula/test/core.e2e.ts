@@ -463,8 +463,17 @@ describe("the 0.8 core on node:sqlite", () => {
 		await owner.exec("CREATE TABLE t(x, pad)");
 		for (let i = 1; i <= 40; i++) await owner.exec(`INSERT INTO t VALUES (${i}, randomblob(3000))`);
 		expect((await owner.send({ synced: 10_000 })).synced).toMatchObject({ synced: true });
-		// Published, with no other snapshot due after it.
-		const st = await waitStatus(owner, (st) => st.snapshot.offset !== null && st.snapshot.log_bytes <= st.snapshot.due_bytes);
+		// Published, the snapshot HEAD names, with no other snapshot due after it, as conformance.e2e.ts waits. The
+		// status reads its offset and its log bytes apart: just after a publish it can pair the old offset with the bytes
+		// after the new snapshot, so HEAD decides.
+		let st = (await owner.send({ status: true })).status as Status;
+		let named = (await retention(s.path)).snapshot;
+		for (const deadline = Date.now() + 20_000; !(st.snapshot.offset !== null && st.snapshot.offset === named && st.snapshot.log_bytes <= st.snapshot.due_bytes); ) {
+			if (Date.now() >= deadline) throw new Error(`no snapshot settled within 20 s: status ${JSON.stringify(st.snapshot)}, HEAD names ${named}`);
+			await new Promise((r) => setTimeout(r, 50));
+			st = (await owner.send({ status: true })).status as Status;
+			named = (await retention(s.path)).snapshot;
+		}
 		expect(st.reset).toBeNull();
 		return { owner, s, st };
 	}
