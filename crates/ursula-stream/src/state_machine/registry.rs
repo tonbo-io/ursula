@@ -308,6 +308,7 @@ mod tests {
             retained_offset: 0,
             visible_snapshot: None,
             packs: crate::model::StreamPackState::default(),
+            inline_parts: Default::default(),
             producers: HashMap::new(),
             retired_epoch_watermark: None,
             history: 0,

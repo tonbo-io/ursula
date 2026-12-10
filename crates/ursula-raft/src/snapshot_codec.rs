@@ -416,6 +416,15 @@ fn stream_to_proto(
         }),
         usage: Some(usage_to_proto(usage)),
         packs: (!entry.packs.is_empty()).then(|| pack_state_to_proto(entry.packs)),
+        inline_parts: entry
+            .inline_parts
+            .into_iter()
+            .map(|part| proto::InlineSnapshotPartV1 {
+                id: part.id,
+                payload: part.payload,
+                staged_at_ms: part.staged_at_ms,
+            })
+            .collect(),
     })
 }
 
@@ -459,6 +468,15 @@ fn stream_from_proto(
             history: inherited.history,
             offset: inherited.offset,
         }),
+        inline_parts: entry
+            .inline_parts
+            .into_iter()
+            .map(|part| ursula_stream::InlineSnapshotPart {
+                id: part.id,
+                payload: part.payload,
+                staged_at_ms: part.staged_at_ms,
+            })
+            .collect(),
         packs: entry
             .packs
             .map(pack_state_from_proto)
@@ -938,6 +956,9 @@ fn placement_from_proto(placement: proto::ShardPlacementV1) -> ShardPlacement {
 fn required<T>(value: Option<T>, field: &'static str) -> Result<T, SnapshotStoreError> {
     value.ok_or(SnapshotStoreError::MissingField { field })
 }
+
+#[cfg(test)]
+pub(crate) use tests::inline_part_frame_sample;
 
 #[cfg(test)]
 mod tests {
@@ -1421,6 +1442,39 @@ mod tests {
             history_from_proto(header.history.expect("a history")),
             Err(SnapshotStoreError::BackupDigestLength { len: 5 })
         ));
+    }
+
+    /// One stream frame with nonempty staging, shared with the epoch fixture.
+    pub(crate) fn inline_part_frame_sample() -> (StreamSnapshotEntry, VersionUsage, Vec<u8>) {
+        let mut entry = ursula_runtime::wire_samples::stream_snapshot()
+            .streams
+            .remove(0);
+        // Staged external objects start at zero; the MessagePack sample gives
+        // same-typed fields distinct witnesses rather than a reachable state.
+        for object in &mut entry.external_segments {
+            object.object_offset = 0;
+        }
+        let usage = VersionUsage {
+            seq: 9,
+            counters: sample_end_record(1).counters,
+            history_baseline: sample_end_record(1).history_baseline,
+            last_write: LastWrite::At(77),
+            counted_since: NonZeroU64::new(5).unwrap(),
+        };
+        let encoded = stream_to_proto(entry.clone(), usage)
+            .unwrap()
+            .encode_to_vec();
+        (entry, usage, encoded)
+    }
+
+    /// Stream frame field 26 preserves every staged byte and original age.
+    #[test]
+    fn inline_part_stream_frames_round_trip_without_refreshing_ages() {
+        let (entry, usage, encoded) = inline_part_frame_sample();
+        let decoded =
+            stream_from_proto(proto::StreamSnapshotEntryV1::decode(encoded.as_slice()).unwrap())
+                .unwrap();
+        assert_eq!(decoded, (entry, usage));
     }
 
     /// The ledger rides in the group snapshot (F20): each stream frame's

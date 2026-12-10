@@ -227,6 +227,9 @@ pub enum ResponseKind {
     OffloadColdRefs,
     Sweep,
     StagePacks,
+    StageInlineSnapshotPart,
+    RemoveInlineSnapshotParts,
+    ExpireInlineSnapshotParts,
     ExpirePendingPacks,
     /// A state-machine answer that no group write answers.
     BucketCreated,
@@ -255,6 +258,9 @@ impl ResponseKind {
             StreamCommand::PublishSnapshot { .. }
             | StreamCommand::PublishSnapshotExternal { .. }
             | StreamCommand::PublishSnapshotPacked { .. } => Self::PublishSnapshot,
+            StreamCommand::StageInlineSnapshotPart { .. } => Self::StageInlineSnapshotPart,
+            StreamCommand::RemoveInlineSnapshotParts { .. } => Self::RemoveInlineSnapshotParts,
+            StreamCommand::ExpireInlineSnapshotParts { .. } => Self::ExpireInlineSnapshotParts,
             StreamCommand::StagePacks { .. } => Self::StagePacks,
             StreamCommand::ExpirePendingPacks { .. } => Self::ExpirePendingPacks,
             StreamCommand::AdvanceRetention { .. } => Self::AdvanceRetention,
@@ -290,6 +296,9 @@ impl From<&StreamResponse> for ResponseKind {
             StreamResponse::ColdFlushed { .. } => Self::FlushCold,
             StreamResponse::ColdCompacted { .. } => Self::CompactCold,
             StreamResponse::SnapshotPublished { .. } => Self::PublishSnapshot,
+            StreamResponse::InlineSnapshotPartStaged => Self::StageInlineSnapshotPart,
+            StreamResponse::InlineSnapshotPartsRemoved { .. } => Self::RemoveInlineSnapshotParts,
+            StreamResponse::InlineSnapshotPartsExpired { .. } => Self::ExpireInlineSnapshotParts,
             StreamResponse::PacksStaged { .. } => Self::StagePacks,
             StreamResponse::PendingPacksExpired { .. } => Self::ExpirePendingPacks,
             StreamResponse::RetentionAdvanced { .. } => Self::AdvanceRetention,
@@ -328,6 +337,9 @@ pub enum EngineOperation {
     PlanGroupColdFlush,
     ColdHotBacklog,
     StagePacks,
+    ReadInlineSnapshotParts,
+    StageInlineSnapshotPart,
+    RemoveInlineSnapshotParts,
 }
 
 /// The cold-tier operation that failed ([`GroupInfraError::ColdStore`]).
@@ -1005,6 +1017,9 @@ fn stream_refusal_status(code: StreamErrorCode) -> ErrorStatus {
         | StreamErrorCode::IncarnationMismatch
         | StreamErrorCode::HistoryMismatch
         | StreamErrorCode::PackBatchConsumed
+        | StreamErrorCode::StagedPartsLimit
+        | StreamErrorCode::SnapshotPartConflict
+        | StreamErrorCode::SnapshotPartNotFound
         | StreamErrorCode::PendingPacksLimit
         | StreamErrorCode::SnapshotTooLarge => ErrorStatus::Permanent,
     }

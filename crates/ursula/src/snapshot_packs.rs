@@ -25,7 +25,8 @@
 //! stream incarnation at a time, in a copy slot, charged against the
 //! in-flight body budget, owned by the node once its body is read, and its
 //! parts are deleted after an answer that is final for its key (`201` and
-//! `409`). Without a cold store a batch answers `501`.
+//! `409`). Without a cold store, assemblies and pending packs use bounded
+//! replicated inline bytes with the same HTTP contract.
 
 use std::sync::atomic::Ordering;
 
@@ -52,9 +53,7 @@ use ursula_headers::HeaderError;
 use ursula_headers::ImmutablePack;
 use ursula_headers::Incarnation;
 use ursula_headers::MAX_MANIFEST_BYTES;
-use ursula_headers::MAX_PACKED_SNAPSHOT_BYTES;
 use ursula_headers::MAX_PENDING_PACKS;
-use ursula_headers::MAX_SNAPSHOT_BYTES;
 use ursula_headers::MAX_SNAPSHOT_PACKS;
 use ursula_headers::PackBatchConsumed;
 use ursula_headers::PackBatchKey;
@@ -109,11 +108,6 @@ use crate::snapshot_parts::ResolvedPart;
 const MAX_BATCH_BYTES: usize = MAX_MANIFEST_BYTES
     .saturating_add((MAX_SNAPSHOT_PACKS as usize).saturating_mul("pack 4096\n".len()));
 
-/// The bytes of a stream's pending packs: the packed-snapshot bound, so
-/// every packed publish within it can stage its packs
-/// (`ursula_stream::MAX_PENDING_PACK_BYTES`).
-const MAX_PENDING_PACK_BYTES: u64 = MAX_PACKED_SNAPSHOT_BYTES;
-
 const OCTET_STREAM: &str = "application/octet-stream";
 
 /// `PUT {stream}/snapshot/packs`: turns staged parts into pending packs
@@ -152,10 +146,7 @@ pub(crate) async fn stage_pack_batch(
             return crate::answer_before_body(refused, version, &headers, body).await;
         }
     };
-    let Some(cold_store) = state.runtime.cold_store() else {
-        let refused = PartsRefusal::NoColdStore.into_response();
-        return crate::answer_before_body(refused, version, &headers, body).await;
-    };
+    let cold_store = state.runtime.cold_store();
     let request_target = crate::request_target(&uri);
     if let HeadDecision::Answer(answer) =
         front_door::route_before_body(&state, &stream_id, &request_target, None, None).await
@@ -253,7 +244,7 @@ pub(crate) async fn stage_pack_batch(
     let task = tokio::spawn(async move {
         let _running = running;
         let _slot = slot;
-        let (response, spent) = batch.run(&cold_store, budget.as_ref(), fence).await;
+        let (response, spent) = batch.run(cold_store.as_ref(), budget.as_ref(), fence).await;
         if answer.send(response).is_err() {
             tracing::debug!(
                 stream = %batch.stream_id,
@@ -261,12 +252,7 @@ pub(crate) async fn stage_pack_batch(
             );
         }
         if let Some(parts) = spent {
-            let paths = parts.into_iter().map(|part| part.path).collect();
-            batch
-                .state
-                .staged_parts
-                .delete_spent(&cold_store, &batch.stream_id, batch.raft_group_id, paths)
-                .await;
+            crate::snapshot_parts::cleanup_parts(&batch.state, batch.owner(), parts).await;
         }
     });
     match answered.await {
@@ -310,29 +296,38 @@ impl Batch {
     /// parts to delete after it: those of an answer final for the key.
     async fn run(
         &self,
-        cold_store: &ColdStoreHandle,
+        cold_store: Option<&ColdStoreHandle>,
         budget: Option<&BodyBudget>,
         fence: UploadFence,
     ) -> (Response, Option<Vec<ResolvedPart>>) {
         let names = self.manifest.parts().cloned().collect::<Vec<_>>();
-        let parts = match crate::snapshot_parts::resolve(
-            cold_store,
-            self.owner(),
-            &names,
-            MAX_SNAPSHOT_BYTES,
-        )
-        .await
-        {
-            Ok(parts) => parts,
-            // A part is gone: the batch may have answered already and
-            // deleted its parts.
-            Err(PartsRefusal::UnknownPart { part }) => return (self.probe(part).await, None),
-            Err(refusal) => return (refusal.into_response(), None),
+        let parts =
+            match crate::snapshot_parts::resolve_parts(&self.state, self.owner(), &names).await {
+                Ok(parts) => parts,
+                // A part is gone: the batch may have answered already and
+                // deleted its parts.
+                Err(PartsRefusal::UnknownPart { part }) => return (self.probe(part).await, None),
+                Err(refusal) => return (refusal.into_response(), None),
+            };
+        let (pieces, charge) = if cold_store.is_some() {
+            crate::snapshot_parts::copy_plan(budget.map_or(u64::MAX, BodyBudget::capacity))
+        } else {
+            (
+                1,
+                parts
+                    .iter()
+                    .map(ResolvedPart::size)
+                    .fold(0, u64::saturating_add),
+            )
         };
-        let (pieces, charge) =
-            crate::snapshot_parts::copy_plan(budget.map_or(u64::MAX, BodyBudget::capacity));
         let charged = match budget
-            .map(|budget| budget.reserve_leaving(charge, limits::MAX_REQUEST_BYTES))
+            .map(|budget| {
+                if cold_store.is_some() {
+                    budget.reserve_leaving(charge, limits::MAX_REQUEST_BYTES)
+                } else {
+                    budget.reserve(charge)
+                }
+            })
             .transpose()
         {
             Ok(charged) => charged,
@@ -344,8 +339,10 @@ impl Batch {
                 return (PartsRefusal::Busy.into_response(), None);
             }
         };
-        let packs = self.copy(cold_store, &parts, pieces).await;
-        drop(charged);
+        let packs = match cold_store {
+            Some(cold) => self.copy(cold, &parts, pieces).await,
+            None => self.copy_inline(&parts),
+        };
         let packs = match packs {
             Ok(packs) => packs,
             Err(PartsRefusal::UnknownPart { part }) => return (self.probe(part).await, None),
@@ -357,16 +354,38 @@ impl Batch {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         let result = self
-            .propose(packs, oldest_part_ms(&parts), Some(fence))
+            .propose(packs, oldest_part_ms(&parts), cold_store.map(|_| fence))
             .await;
         if let Err(err) = &result
             && crate::staged_external_definitely_unreferenced(err)
+            && let Some(cold) = cold_store
         {
-            delete_all(cold_store, &written).await;
+            delete_all(cold, &written).await;
         }
+        drop(charged);
         let response = self.answer(result);
         let spent = final_for_key(&response).then_some(parts);
         (response, spent)
+    }
+
+    fn copy_inline(&self, parts: &[ResolvedPart]) -> Result<Vec<PackRef>, PartsRefusal> {
+        let mut rest = parts;
+        let mut packs = Vec::with_capacity(self.manifest.packs().len());
+        for group in self.manifest.packs() {
+            let Some((these, tail)) = rest.split_at_checked(group.len()) else {
+                return Err(PartsRefusal::Invariant(HeaderError::PackBatchParts {
+                    parts: parts.len(),
+                }));
+            };
+            rest = tail;
+            let payload = crate::snapshot_parts::assemble_inline_body(these)?;
+            let logical = new_external_payload_path(&self.stream_id);
+            packs.push(PackRef {
+                id: pack_id_of(&logical).to_owned(),
+                body: PackBody::Inline(payload),
+            });
+        }
+        Ok(packs)
     }
 
     /// Copies each pack's parts, in order, into one new object. A failure
@@ -525,7 +544,9 @@ fn batch_refusal(state: &HttpState, err: RuntimeError) -> Response {
         }
         Some(StreamErrorCode::PendingPacksLimit) => {
             let limit = if context.contains(&StreamErrorContext::PendingPackBytes) {
-                PendingPacksLimit::Bytes(MAX_PENDING_PACK_BYTES)
+                PendingPacksLimit::Bytes(limits::packed_snapshot_bytes(
+                    state.runtime.has_cold_store(),
+                ))
             } else {
                 PendingPacksLimit::Packs(MAX_PENDING_PACKS)
             };
@@ -566,8 +587,7 @@ fn oldest_part_ms(parts: &[ResolvedPart]) -> u64 {
 }
 
 fn part_staged_ms(id: &str) -> Option<u64> {
-    let nanos = u128::from_str_radix(id.get(..32)?, 16).ok()?;
-    u64::try_from(nanos.checked_div(1_000_000)?).ok()
+    ursula_stream::snapshot_part_staged_ms(id)
 }
 
 async fn delete_all(cold_store: &ColdStoreHandle, paths: &[String]) {

@@ -69,10 +69,10 @@ async function snapshotLength(path: string): Promise<number> {
 	return Number((r.headers.get("content-range") ?? "").split("/")[1]);
 }
 
-/** Whether the stream's node takes snapshots in parts: its HEAD advertises `Ursula-Max-Snapshot-Bytes` (a cold store). */
-async function takesParts(path: string): Promise<boolean> {
+/** The largest snapshot the stream's node assembles from parts, as its HEAD advertises `Ursula-Max-Snapshot-Bytes`: 1 GiB with a cold store, 32 MiB inline without one. */
+async function snapshotBound(path: string): Promise<number> {
 	const r = await fetch(`${directUrl()}${path}`, { method: "HEAD" });
-	return r.headers.get("ursula-max-snapshot-bytes") !== null;
+	return Number(r.headers.get("ursula-max-snapshot-bytes") ?? 0);
 }
 
 /** Sets the model's limits: its request limit, and its snapshot limit (`cold` for a cold store's 1 GiB, `none` for no cold store). */
@@ -431,9 +431,9 @@ describe("the 0.8 core on node:sqlite", () => {
 
 	/**
 	 * An owner under a 32 KiB request limit whose snapshot body is above it, after `before` ran on the opened owner: the
-	 * owner, the stream and the snapshot status once it published (`published`) or failed.
+	 * owner, the stream and the snapshot status once it published.
 	 */
-	async function oversized(label: string, published: boolean, before = async (): Promise<void> => {}): Promise<{ owner: Child; s: { url: string; path: string }; st: Status }> {
+	async function oversized(label: string, before = async (): Promise<void> => {}): Promise<{ owner: Child; s: { url: string; path: string }; st: Status }> {
 		const s = stream(label);
 		const owner = new Child(s.url, freshDir(), { URSULA_VFS_SNAPSHOT_DUE_BYTES: "100000", URSULA_VFS_MAX_REQUEST_BYTES: "32768" });
 		await owner.opened();
@@ -442,23 +442,14 @@ describe("the 0.8 core on node:sqlite", () => {
 		for (let i = 1; i <= 40; i++) await owner.exec(`INSERT INTO t VALUES (${i}, randomblob(3000))`);
 		expect((await owner.send({ synced: 10_000 })).synced).toMatchObject({ synced: true });
 		// Published, with no other snapshot due after it.
-		const st = await waitStatus(owner, (st) => (published ? st.snapshot.offset !== null && st.snapshot.log_bytes <= st.snapshot.due_bytes : st.snapshot.error !== null));
+		const st = await waitStatus(owner, (st) => st.snapshot.offset !== null && st.snapshot.log_bytes <= st.snapshot.due_bytes);
 		expect(st.reset).toBeNull();
 		return { owner, s, st };
 	}
 
-	/** Without a cold store, a body above the request limit is not published, and snapshot.error says so. */
-	async function notPublished(label: string): Promise<void> {
-		const { owner, s, st } = await oversized(label, false);
-		expect(st.snapshot.error).toMatch(/^request_too_large: .*not published/);
-		expect(st.snapshot.offset).toBeNull();
-		expect(await retention(s.path)).toEqual({ snapshot: null, retained: 0 });
-		await owner.stop();
-	}
-
-	/** With a cold store, it publishes in parts of the request limit: HEAD names it, and a fresh directory builds from it. */
+	/** It publishes in parts of the request limit, inline without a cold store or in the cold store: HEAD names it, and a fresh directory builds from it. */
 	async function publishedInParts(label: string, before?: () => Promise<void>): Promise<void> {
-		const { owner, s, st } = await oversized(label, true, before);
+		const { owner, s, st } = await oversized(label, before);
 		expect(st.snapshot.error).toBeNull();
 		// An earlier snapshot may have published during the writes, retention one behind.
 		expect((await retention(s.path)).snapshot).toBe(st.snapshot.offset);
@@ -470,18 +461,13 @@ describe("the 0.8 core on node:sqlite", () => {
 		expect(await fromStream(s.url, "PRAGMA integrity_check")).toEqual([{ integrity_check: "ok" }]);
 	}
 
-	it("publishes a snapshot body above the request limit in parts with a cold store, and reports it in snapshot.error without one", async () => {
+	it("publishes a snapshot body above the request limit in parts, inline without a cold store and in one with it", async () => {
 		if (!onModel()) {
-			const probe = stream("oversized-probe");
-			const owner = new Child(probe.url, freshDir());
-			await owner.opened();
-			const parts = await takesParts(probe.path);
-			await owner.stop();
-			await (parts ? publishedInParts("oversized-parts") : notPublished("oversized"));
+			await publishedInParts("oversized-parts");
 			return;
 		}
 		// The model without a cold store, then with one.
-		await notPublished("oversized");
+		await publishedInParts("oversized-inline");
 		await modelLimits(32 << 20, "cold");
 		try {
 			await publishedInParts("oversized-parts");
@@ -504,7 +490,8 @@ describe("the 0.8 core on node:sqlite", () => {
 		// Due past 36 MiB of acknowledged frames: one snapshot, of a database above 32 MiB.
 		const owner = new Child(s.url, freshDir(), { URSULA_VFS_SNAPSHOT_DUE_BYTES: String(36 << 20) });
 		await owner.opened();
-		if (!(await takesParts(s.path))) {
+		// Without a cold store the node assembles at most 32 MiB inline, below this snapshot.
+		if ((await snapshotBound(s.path)) <= 36 << 20) {
 			await owner.stop();
 			return;
 		}

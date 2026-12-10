@@ -675,6 +675,45 @@ impl InMemoryGroupEngine {
                 next_offset,
                 context,
             )),
+            StreamResponse::InlineSnapshotPartStaged => {
+                self.advance_commit_index();
+                Ok(GroupWriteResponse::StageInlineSnapshotPart(
+                    crate::request::StageInlineSnapshotPartResponse {
+                        placement,
+                        group_commit_index: self.commit_index,
+                    },
+                ))
+            }
+            StreamResponse::InlineSnapshotPartsRemoved { removed } => {
+                self.advance_commit_index();
+                Ok(GroupWriteResponse::RemoveInlineSnapshotParts(
+                    crate::request::RemoveInlineSnapshotPartsResponse {
+                        placement,
+                        group_commit_index: self.commit_index,
+                        removed,
+                    },
+                ))
+            }
+            StreamResponse::InlineSnapshotPartsExpired { expired } => {
+                self.advance_commit_index();
+                Ok(GroupWriteResponse::ExpireInlineSnapshotParts(
+                    crate::request::ExpireInlineSnapshotPartsResponse {
+                        placement,
+                        group_commit_index: self.commit_index,
+                        expired,
+                    },
+                ))
+            }
+            StreamResponse::PendingPacksExpired { released } => {
+                self.advance_commit_index();
+                Ok(GroupWriteResponse::ExpirePendingPacks(
+                    crate::request::ExpirePendingPacksResponse {
+                        placement,
+                        group_commit_index: self.commit_index,
+                        released,
+                    },
+                ))
+            }
             StreamResponse::PacksStaged { pack_ids } => {
                 let stream_id = require_response_stream_id(stream_id, ResponseKind::StagePacks)?;
                 self.advance_commit_index();
@@ -688,8 +727,7 @@ impl InMemoryGroupEngine {
                 ))
             }
             other @ (StreamResponse::BucketCreated { .. }
-            | StreamResponse::BucketAlreadyExists { .. }
-            | StreamResponse::PendingPacksExpired { .. }) => Err(GroupEngineError::Infra(
+            | StreamResponse::BucketAlreadyExists { .. }) => Err(GroupEngineError::Infra(
                 GroupInfraError::UnexpectedResponse {
                     expected,
                     actual: ResponseKind::from(&other),
@@ -919,6 +957,47 @@ impl InMemoryGroupEngine {
     /// that the entry removed a stream.
     pub fn removed_state(&self) -> ursula_stream::RemovedState {
         self.state_machine.removed_state()
+    }
+
+    /// Authoritative bounded part selection; the replicated engine establishes
+    /// linearizable admission before entering this local read.
+    pub fn read_inline_snapshot_parts_local(
+        &self,
+        request: crate::request::ReadInlineSnapshotPartsRequest,
+    ) -> Result<ursula_stream::InlineSnapshotParts, GroupEngineError> {
+        self.state_machine
+            .inline_snapshot_parts(
+                &request.stream_id,
+                request.incarnation,
+                request.part_ids.as_deref(),
+                request.now_ms,
+            )
+            .map_err(|response| match response {
+                StreamResponse::Error {
+                    code,
+                    message,
+                    next_offset,
+                    context,
+                } => GroupEngineError::stream_with_context(code, message, next_offset, context),
+                other => GroupEngineError::Infra(GroupInfraError::UnexpectedResponse {
+                    expected: ResponseKind::StreamError,
+                    actual: ResponseKind::from(&other),
+                }),
+            })
+    }
+
+    /// Bounded expiry work for the node-owned tidy driver, in either storage mode.
+    pub fn snapshot_staging_expiry_commands(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> Vec<StreamCommand> {
+        self.state_machine
+            .snapshot_staging_expiry_commands(now_ms, limit)
+    }
+
+    pub fn inline_snapshot_part_usage_local(&self) -> std::collections::BTreeMap<String, u64> {
+        self.state_machine.inline_snapshot_part_usage()
     }
 
     /// Streams with `TidyStream` debt (bounded-state F0), for the leader's
@@ -1587,6 +1666,45 @@ impl GroupEngine for InMemoryGroupEngine {
         })
     }
 
+    fn stage_inline_snapshot_part<'a>(
+        &'a mut self,
+        request: crate::request::StageInlineSnapshotPartRequest,
+        placement: ShardPlacement,
+    ) -> super::GroupStageInlineSnapshotPartFuture<'a> {
+        Box::pin(async move {
+            crate::request::StageInlineSnapshotPartResponse::try_from(
+                self.apply_committed_write(StreamCommand::from(request), placement)?,
+            )
+        })
+    }
+
+    fn remove_inline_snapshot_parts<'a>(
+        &'a mut self,
+        request: crate::request::RemoveInlineSnapshotPartsRequest,
+        placement: ShardPlacement,
+    ) -> super::GroupRemoveInlineSnapshotPartsFuture<'a> {
+        Box::pin(async move {
+            crate::request::RemoveInlineSnapshotPartsResponse::try_from(
+                self.apply_committed_write(StreamCommand::from(request), placement)?,
+            )
+        })
+    }
+
+    fn read_inline_snapshot_parts<'a>(
+        &'a mut self,
+        request: crate::request::ReadInlineSnapshotPartsRequest,
+        _placement: ShardPlacement,
+    ) -> super::GroupReadInlineSnapshotPartsFuture<'a> {
+        Box::pin(async move { self.read_inline_snapshot_parts_local(request) })
+    }
+
+    fn inline_snapshot_part_usage<'a>(
+        &'a mut self,
+        _placement: ShardPlacement,
+    ) -> super::GroupInlineSnapshotPartUsageFuture<'a> {
+        Box::pin(async move { Ok(Some(self.inline_snapshot_part_usage_local())) })
+    }
+
     fn stage_packs<'a>(
         &'a mut self,
         request: crate::request::StagePacksRequest,
@@ -1745,6 +1863,14 @@ impl GroupEngine for InMemoryGroupEngine {
                 }
             }
             let mut error = None;
+            for command in
+                self.snapshot_staging_expiry_commands(request.now_ms, request.max_streams)
+            {
+                if let Err(err) = self.apply_committed_write(command, placement) {
+                    error = Some(err);
+                    break;
+                }
+            }
             for stream_id in self.tidy_candidates(request.now_ms, request.max_streams) {
                 match self.tidy_stream(stream_id, request.now_ms, placement).await {
                     Ok(response) => {
@@ -2370,6 +2496,9 @@ fn command_stream_id(command: &StreamCommand) -> Option<BucketStreamId> {
         | StreamCommand::PublishSnapshot { stream_id, .. }
         | StreamCommand::PublishSnapshotExternal { stream_id, .. }
         | StreamCommand::PublishSnapshotPacked { stream_id, .. }
+        | StreamCommand::StageInlineSnapshotPart { stream_id, .. }
+        | StreamCommand::RemoveInlineSnapshotParts { stream_id, .. }
+        | StreamCommand::ExpireInlineSnapshotParts { stream_id, .. }
         | StreamCommand::StagePacks { stream_id, .. }
         | StreamCommand::ExpirePendingPacks { stream_id, .. }
         | StreamCommand::AdvanceRetention { stream_id, .. }

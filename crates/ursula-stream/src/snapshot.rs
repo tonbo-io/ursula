@@ -145,6 +145,7 @@ pub struct StreamSnapshotEntry {
     pub visible_snapshot: Option<StreamVisibleSnapshot>,
     /// Pending packs, batch receipts and the consumed ring.
     pub packs: StreamPackState,
+    pub inline_parts: Vec<crate::model::InlineSnapshotPart>,
     pub producer_states: Vec<ProducerSnapshot>,
     /// The stream's epoch floor: the highest epoch of any producer record it
     /// retired.
@@ -160,6 +161,8 @@ pub struct StreamSnapshotEntry {
 pub enum StreamSnapshotError {
     #[error("snapshot contains duplicate bucket '{0}'")]
     DuplicateBucket(String),
+    #[error("snapshot stream '{0}' has invalid staged inline parts")]
+    InvalidInlineSnapshotParts(BucketStreamId),
     #[error("snapshot contains duplicate erased bucket '{0}'")]
     DuplicateErasedBucket(String),
     #[error("snapshot bucket '{0}' is both active and erased")]
