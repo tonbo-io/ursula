@@ -102,7 +102,7 @@ struct Report {
     unfenced: Vec<UnfencedNaming>,
 }
 
-fn engine_index(node_id: u64) -> usize {
+pub(super) fn engine_index(node_id: u64) -> usize {
     node_id
         .checked_sub(1)
         .and_then(|index| usize::try_from(index).ok())
@@ -117,7 +117,7 @@ fn node_id(index: usize) -> u64 {
 
 /// The fence of `engine` once it leads with the blank entry of its term
 /// applied, so a write it proposes is not held for its first quorum.
-fn settled_fence(engine: &RaftGroupEngine) -> Option<UploadFence> {
+pub(super) fn settled_fence(engine: &RaftGroupEngine) -> Option<UploadFence> {
     let metrics = engine.raft_handle().metrics().borrow_watched().clone();
     let settled = metrics.state == ServerState::Leader
         && metrics
@@ -127,7 +127,7 @@ fn settled_fence(engine: &RaftGroupEngine) -> Option<UploadFence> {
 }
 
 /// The node that leads the group with its term's blank entry applied.
-async fn settled_leader(engines: &[RaftGroupEngine]) -> u64 {
+pub(super) async fn settled_leader(engines: &[RaftGroupEngine]) -> u64 {
     for _ in 0..200 {
         if let Some(index) = engines
             .iter()
@@ -143,7 +143,7 @@ async fn settled_leader(engines: &[RaftGroupEngine]) -> u64 {
 /// Ends the uploader's leadership `ended` and has the uploader lead again,
 /// in a later term: it steps down and campaigns, and when another node wins
 /// that election, that node hands the leadership back.
-async fn reelect(engines: &[RaftGroupEngine], uploader: u64, ended: UploadFence) {
+pub(super) async fn reelect(engines: &[RaftGroupEngine], uploader: u64, ended: UploadFence) {
     let target = (uploader % 3).saturating_add(1);
     engines[engine_index(uploader)]
         .step_down_and_campaign(target)
@@ -174,7 +174,7 @@ async fn reelect(engines: &[RaftGroupEngine], uploader: u64, ended: UploadFence)
 
 /// Moves the leadership away from the uploader: it is cut off until the
 /// others elect a leader, then rejoins and follows it.
-async fn change_leader(
+pub(super) async fn change_leader(
     engines: &[RaftGroupEngine],
     policy: &InProcessRaftNetworkPolicy,
     uploader: u64,

@@ -580,6 +580,8 @@ mod cold_path;
 #[cfg(test)]
 mod cold_upload_fence;
 mod generators;
+#[cfg(test)]
+mod packed_snapshots;
 use cold_path::run_cold_delete_fault_inner;
 use cold_path::run_cold_live_read_inner;
 use cold_path::run_cold_read_delay_inner;
