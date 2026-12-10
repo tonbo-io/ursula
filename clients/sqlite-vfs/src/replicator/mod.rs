@@ -146,7 +146,7 @@ use crate::codec::digest::producer_digest;
 use crate::codec::frame;
 use crate::codec::frame::CONTENT_TYPE;
 use crate::codec::snapshot::SnapshotHeader;
-use crate::codec::snapshot::read_prefix;
+use crate::codec::snapshot::read_any_prefix;
 use crate::ids::Activation;
 use crate::ids::CommitId;
 use crate::ids::Lineage;
@@ -2023,8 +2023,9 @@ impl Gone {
                     && range.is_none_or(|span| span.first() == 0) =>
             {
                 ctx.set_condition(None, actions);
-                // The header verifies without the body (design: Snapshots).
-                match read_prefix(&answer.body) {
+                // The header verifies without the body (design: Snapshots), a `USS4` index's or
+                // a 0.11 `USS3` body's.
+                match read_any_prefix(&answer.body) {
                     Ok((header, _))
                         if header.fields.offset == snapshot.offset
                             && self.covers(&ctx, &header) =>

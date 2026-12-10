@@ -2428,7 +2428,7 @@ runs every e2e suite against one real node with an in-memory cold store and agai
 | | format |
 | --- | --- |
 | stream frames | `USQ2` ([Frames](#frames)), and the reserved import activation `ursula-import-v1` ([Import](#import)) |
-| snapshot bodies | `USS4` ([Snapshots](#snapshots)), digest BLAKE3 of the length-prefixed content type and the body |
+| snapshot bodies | `USS4` ([Snapshots](#snapshots)), digest BLAKE3 of the length-prefixed content type and the body; a build also reads a 0.11 `USS3` body of one image ([packed snapshots](packed-snapshots.md#compatibility-and-rollout), D1) |
 | local state | generation directories ([Layout](#layout)), `USL1` log segments ([Log](#log)), the page-1 marker ([Marker](#marker)), `db-uwal`, `manifest.json` |
 | host directory | `dir-<key>` records, the JSON of `ursula-vfs-host inspect`, and the JSON of `ursula-vfs-host prune`, whose keys and their order are fixed within its `v` ([Hosts](#hosts)) |
 | producer | `Producer-Id: sqlite-ursula-vfs/2`, `Producer-Digest`, receipt contiguity |

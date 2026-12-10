@@ -10,6 +10,7 @@
 //! - [`marker`]: the page-1 marker a generation's db file holds on disk in place of SQLite's
 //!   magic.
 //! - [`snapshot`]: the checksummed 56-byte prefix of a `USS4` snapshot index.
+//! - [`snapshot_v3`]: the `USS3` snapshot bodies of 0.11, read only.
 //! - [`digest`]: the producer digest of an append body and the server's snapshot digest.
 //! - [`stream`]: `USQ2` frames read out of a stream range, read by read.
 
@@ -20,6 +21,7 @@ pub mod packed_snapshot;
 pub mod page_map;
 pub mod segment;
 pub mod snapshot;
+pub mod snapshot_v3;
 pub mod stream;
 #[cfg(test)]
 mod vectors;

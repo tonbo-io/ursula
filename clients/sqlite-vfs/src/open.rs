@@ -1408,9 +1408,57 @@ impl Build {
             self.building.remove_snapshot_body().map_err(local)?;
             return Ok(());
         }
+        if magic == *crate::codec::snapshot_v3::MAGIC {
+            return self.install_whole(body, snapshot);
+        }
         Err(OpenError::Snapshot(SnapshotError::Magic {
             found: magic.to_vec(),
         }))
+    }
+
+    /// Installs a `USS3` body, the one image a 0.11 extension published (and a database restored
+    /// from a 0.11 backup holds): checked as it streams (the digest the HEAD named, the header's
+    /// checksum and offset), its image written into the db file whole, so the generation is not
+    /// sparse and has no page map, then page 1 stamped with the marker. With no reference, the
+    /// owner's next snapshot uploads every segment as a `USS4` index.
+    fn install_whole(
+        &mut self,
+        mut body: BufReader<File>,
+        snapshot: SnapshotRef,
+    ) -> Result<(), OpenError> {
+        use crate::codec::snapshot_v3;
+        let uss3 = |e: snapshot_v3::Uss3Error| packed_error(format!("USS3 snapshot: {e}"));
+        let (header, at) =
+            snapshot_v3::check_file(CONTENT_TYPE, &mut body, snapshot.offset, &snapshot.digest)
+                .map_err(uss3)?;
+        body.seek(SeekFrom::Start(u64::try_from(at).unwrap_or(u64::MAX)))
+            .map_err(|e| packed_error(e.to_string()))?;
+        if header.pages == 0 {
+            return Err(packed_error("USS3 SQLite snapshot has no page 1".into()));
+        }
+        let db_path = self.building.db_path();
+        let write = |source: std::io::Error| {
+            local(LocalError::Io {
+                op: "write",
+                path: db_path.clone(),
+                source,
+            })
+        };
+        self.building.db.set_len(0).map_err(write)?;
+        let mut out = std::io::BufWriter::new(&self.building.db);
+        snapshot_v3::read_image(&header, &mut body, &mut out).map_err(uss3)?;
+        std::io::Write::flush(&mut out).map_err(write)?;
+        drop(out);
+        drop(body);
+        self.building.remove_snapshot_body().map_err(local)?;
+        let mut page = vec![0u8; crate::codec::PAGE];
+        self.building
+            .db
+            .read_exact_at(&mut page, 0)
+            .map_err(write)?;
+        marker::stamp(&mut page, self.header.lineage).map_err(|e| packed_error(e.to_string()))?;
+        self.building.db.write_all_at(&page, 0).map_err(write)?;
+        self.installed_snapshot(snapshot, header.fields.epoch)
     }
 
     fn installed_snapshot(&mut self, snapshot: SnapshotRef, epoch: Epoch) -> Result<(), OpenError> {
