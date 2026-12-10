@@ -109,7 +109,7 @@ fn read(server: &mut ModelServer, offset: u64, id: &PackId, range: Option<ByteRa
         range,
         ..Request::new(Method::Get, Target::Pack {
             offset: Offset::from_u64(offset),
-            pack: id.clone(),
+            pack: Box::new(id.clone()),
         })
     })
 }
@@ -150,10 +150,10 @@ fn batches_commits_ranges_reuse_release_and_retries_in_both_modes() {
         let token = server.token(PATH).unwrap();
         let immutable = Request::new(
             Method::Get,
-            Target::ImmutablePack(ImmutablePack {
+            Target::ImmutablePack(Box::new(ImmutablePack {
                 incarnation: token,
                 pack: ids[0].clone(),
-            }),
+            })),
         );
         let before = server.handle(PATH, &immutable);
         let mut planned = read(&mut server, 1, &ids[1], None);
@@ -285,14 +285,14 @@ fn wire_routes_and_request_headers_round_trip() {
         commit,
         Request::new(Method::Get, Target::Pack {
             offset: Offset::from_u64(1),
-            pack: PackId::new("a?#%+\"").unwrap(),
+            pack: Box::new(PackId::new("a?#%+\"").unwrap()),
         }),
         Request::new(
             Method::Get,
-            Target::ImmutablePack(ImmutablePack {
+            Target::ImmutablePack(Box::new(ImmutablePack {
                 incarnation: token,
                 pack: PackId::new("p1").unwrap(),
-            }),
+            })),
         ),
     ] {
         let url = format!("{PATH}{}", request.target.suffix());
@@ -345,19 +345,19 @@ fn pack_lookup_range_and_incarnation_refusals_keep_their_order() {
         .unwrap();
     let mut request = Request::new(
         Method::Get,
-        Target::ImmutablePack(ImmutablePack {
+        Target::ImmutablePack(Box::new(ImmutablePack {
             incarnation: stale,
             pack: ids[0].clone(),
-        }),
+        })),
     );
     request.range = Some(ByteRange::From { first: 5 });
     assert_eq!(server.handle(PATH, &request).status, 416);
     request.range = None;
     assert_eq!(server.handle(PATH, &request).status, 412);
-    request.target = Target::ImmutablePack(ImmutablePack {
+    request.target = Target::ImmutablePack(Box::new(ImmutablePack {
         incarnation: stale,
         pack: PackId::new("missing").unwrap(),
-    });
+    }));
     assert_eq!(server.handle(PATH, &request).status, 404);
 }
 
