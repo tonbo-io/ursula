@@ -282,7 +282,10 @@ mod tests {
         );
     }
 
-    fn flush(machine: &mut StreamStateMachine, name: &str, start: u64, end: u64) {
+    /// Flushes `[start, end)` cold: into an object of its own, which the cold
+    /// index records, or into a shared object, which the stream's state keeps
+    /// as a cold chunk ref.
+    fn flush(machine: &mut StreamStateMachine, name: &str, start: u64, end: u64, shared: bool) {
         let stream_id = BucketStreamId::new("tenant", name);
         let cold_generation = machine
             .cold_index_generation(&stream_id)
@@ -297,7 +300,7 @@ mod tests {
                     s3_path: format!("tenant/cold/{name}-{start}"),
                     object_size: end.saturating_sub(start),
                     object_offset: 0,
-                    shared_object: false,
+                    shared_object: shared,
                     payload_digest: String::new(),
                 },
                 cold_generation,
@@ -346,7 +349,7 @@ mod tests {
             },
             "Appended",
         );
-        flush(&mut machine, "orders", 0, 10);
+        flush(&mut machine, "orders", 0, 10, true);
         apply(
             &mut machine,
             StreamCommand::PublishSnapshot {
@@ -373,9 +376,9 @@ mod tests {
             "Closed",
         );
 
-        // A stream trimmed by retention.
+        // A stream trimmed by retention, its cold bytes in an object of its own.
         create(&mut machine, "trimmed", b"aaaabbbbcccc");
-        flush(&mut machine, "trimmed", 0, 8);
+        flush(&mut machine, "trimmed", 0, 8, false);
         apply(
             &mut machine,
             StreamCommand::PublishSnapshot {
@@ -415,7 +418,12 @@ mod tests {
                 .iter()
                 .any(|s| matches!(s.metadata.status, StreamStatus::Closed))
         );
-        assert!(snapshot.streams.iter().any(|s| s.retained_offset == 8));
+        let trimmed = snapshot
+            .streams
+            .iter()
+            .find(|s| s.metadata.stream_id.stream_id == "trimmed")
+            .expect("trimmed");
+        assert_eq!(trimmed.retained_offset, 8);
         let usage = machine.bucket_usage_report();
         assert!(
             usage.iter().any(|row| row.usage.committed_append_bytes > 0
