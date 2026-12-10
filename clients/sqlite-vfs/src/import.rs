@@ -468,7 +468,11 @@ impl Staged {
         let pages = check_header(file, &header, len).map_err(ImportError::Source)?;
         copy.write_all_at(&WAL_VERSIONS, WRITE_VERSION_AT)
             .map_err(io("write", &image))?;
-        Ok(Self { dir, image, pages })
+        Ok(Self {
+            _dir: dir,
+            image,
+            pages,
+        })
     }
 }
 
