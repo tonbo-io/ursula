@@ -155,6 +155,18 @@ impl Fill {
         if let Some(kind) = self.handle.reset() {
             return Step::Done(Err(FetchError::Reset(kind)));
         }
+        if self
+            .handle
+            .fill
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rekeying
+        {
+            return Step::Wait {
+                at_ms: self.deadline,
+                jitter_ms: 0,
+            };
+        }
         let segments = self
             .handle
             .fill
@@ -193,6 +205,18 @@ impl Fill {
     pub(crate) fn answered(&mut self, exchange: Exchange, now_ms: u64) -> Step {
         if self.handle.fills_retired() {
             return Step::Done(Err(FetchError::Retired));
+        }
+        if self
+            .handle
+            .fill
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rekeying
+        {
+            return Step::Wait {
+                at_ms: self.deadline,
+                jitter_ms: 0,
+            };
         }
         if now_ms >= self.deadline {
             return Step::Done(Err(FetchError::Unavailable(
@@ -444,6 +468,11 @@ impl Job {
         }
         if let Some(kind) = self.handle.reset() {
             return Err(FetchError::Reset(kind));
+        }
+        if cache.rekeying {
+            return Err(FetchError::Unavailable(
+                "sparse re-key is preparing its source".into(),
+            ));
         }
         if self.handle.incarnation() != self.token {
             return Err(FetchError::Reset(ResetKind::Rewound));

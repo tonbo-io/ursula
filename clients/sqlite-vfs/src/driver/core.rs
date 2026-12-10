@@ -146,6 +146,7 @@ enum LocalFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Owner {
     Open(OpenId),
+    Donor(BindingId),
     Fill(BindingId, u32),
     /// Retained through cancellation until the worker returns; retirement waits for it.
     FillDisk(BindingId, u32),
@@ -437,11 +438,22 @@ impl Background {
     }
 }
 
+/// Re-key actions and events stay ordered behind the donor's durable completion.
+#[derive(Debug)]
+struct RekeyWork {
+    donor: super::donor::Donor,
+    actions: Vec<Action>,
+    events: Vec<(Event, u64)>,
+    busy: bool,
+}
+
 /// The deterministic core of the driver.
 #[derive(Debug)]
 pub(crate) struct Core {
     background: BTreeMap<BindingId, Background>,
     fills: BTreeMap<(BindingId, u32), super::fill::Fill>,
+    rekeys: BTreeMap<BindingId, RekeyWork>,
+    rekey_ready: BTreeSet<BindingId>,
     rng: Rng,
     next_id: u64,
     opens: BTreeMap<OpenId, OpenSlot>,
@@ -469,6 +481,8 @@ impl Core {
         Self {
             background: BTreeMap::new(),
             fills: BTreeMap::new(),
+            rekeys: BTreeMap::new(),
+            rekey_ready: BTreeSet::new(),
             rng: Rng::new(seed),
             next_id: 1,
             opens: BTreeMap::new(),
@@ -552,6 +566,7 @@ impl Core {
             .chain(bindings)
             .chain(deferred)
             .chain(readers)
+            .chain(self.rekeys.values().map(|r| r.donor.wake_at))
             .chain(self.fills.iter().map(|(key, f)| {
                 if self
                     .ios
@@ -967,6 +982,10 @@ impl Core {
 
     /// One event into a binding's replicator, and its actions carried out.
     fn drive(&mut self, binding: BindingId, event: Event, now_ms: u64, ios: &mut Vec<Io>) {
+        if let Some(work) = self.rekeys.get_mut(&binding) {
+            work.events.push((event, now_ms));
+            return;
+        }
         self.contained(binding, now_ms, |core| {
             let Some(b) = core
                 .bindings
@@ -989,7 +1008,8 @@ impl Core {
         ios: &mut Vec<Io>,
     ) {
         let mut bound = false;
-        for action in actions {
+        let mut actions = actions.into_iter();
+        while let Some(action) = actions.next() {
             let Some(b) = self.bindings.get_mut(&binding) else {
                 return;
             };
@@ -1026,13 +1046,82 @@ impl Core {
                     epoch,
                     activation,
                 } => {
+                    if !self.rekey_ready.remove(&binding) {
+                        let target = match &b.stage {
+                            Stage::Bound { handle } => {
+                                handle
+                                    .held_root()
+                                    .map(|root| super::donor::TargetGeneration {
+                                        generation: handle.generation.clone(),
+                                        handle: Some(Arc::clone(handle)),
+                                        root,
+                                    })
+                            }
+                            Stage::Opening {
+                                root,
+                                local: Local::Ready(m),
+                                ..
+                            } => Some(super::donor::TargetGeneration {
+                                generation: m.generation.clone(),
+                                handle: None,
+                                root: Arc::clone(root),
+                            }),
+                            _ => None,
+                        };
+                        let Some(target) = target else {
+                            return self.reset(binding, ResetKind::Internal, now_ms);
+                        };
+                        let map = match target.map() {
+                            Ok(map) => map,
+                            Err(_e) => return self.reset(binding, ResetKind::LocalDamage, now_ms),
+                        };
+                        if map.is_some() {
+                            if let Some(handle) = &target.handle {
+                                handle
+                                    .fill
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .rekeying = true;
+                            }
+                            let Some(ctx) = b.replicator.ctx() else {
+                                return self.reset(binding, ResetKind::Internal, now_ms);
+                            };
+                            let mut donor = super::donor::Donor::new(
+                                target,
+                                Arc::clone(&b.url),
+                                ctx.cluster_id.clone(),
+                                incarnation,
+                                ctx.acked_offset,
+                            );
+                            let step = donor.next(now_ms);
+                            let mut deferred = vec![Action::ReKey {
+                                incarnation,
+                                epoch,
+                                activation,
+                            }];
+                            deferred.extend(actions);
+                            let work = RekeyWork {
+                                donor,
+                                actions: deferred,
+                                events: Vec::new(),
+                                busy: false,
+                            };
+                            self.donor_step(binding, work, step, now_ms, ios);
+                            return;
+                        }
+                    }
                     // Durable before any later action, its send among them.
                     let rekeyed = b.with_log(|log| log.rekey(incarnation, epoch, activation));
                     if let Err(e) = rekeyed {
                         return self.local_damage(binding, &e, now_ms);
                     }
                     if let Some(handle) = b.handle() {
+                        let mut cache = handle
+                            .fill
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         handle.set_incarnation(incarnation);
+                        cache.rekeying = false;
                     }
                 }
                 Action::PersistAck {
@@ -1322,6 +1411,7 @@ impl Core {
     /// acknowledged offset (design: History, Log): an ACK lost to a power loss would let it re-key
     /// a generation that lost data. When that fsync fails the reset is `local_damage` instead.
     fn reset(&mut self, binding: BindingId, kind: ResetKind, now_ms: u64) {
+        self.rekey_ready.remove(&binding);
         let Some(b) = self.bindings.get_mut(&binding) else {
             return;
         };
@@ -1362,6 +1452,7 @@ impl Core {
         if opening {
             return self.fail_open(binding, OpenError::Reset(kind));
         }
+        self.rekeys.remove(&binding);
         let Some(mut b) = self.bindings.remove(&binding) else {
             return;
         };
@@ -1396,6 +1487,16 @@ impl Core {
     /// as a tombstone, its root locked, and the open resolves when the job returns: the next open
     /// of the stream never runs beside a job still writing its files.
     fn fail_open(&mut self, binding: BindingId, e: OpenError) {
+        if self.rekeys.get(&binding).is_some_and(|work| work.busy) {
+            if let Some(b) = self.bindings.get_mut(&binding)
+                && b.failing.is_none()
+            {
+                b.failing = Some(e);
+            }
+            return;
+        }
+        self.rekeys.remove(&binding);
+        self.rekey_ready.remove(&binding);
         let Some(b) = self.bindings.get_mut(&binding) else {
             return;
         };
@@ -1731,6 +1832,103 @@ impl Core {
         }
     }
 
+    fn donor_step(
+        &mut self,
+        binding: BindingId,
+        mut work: RekeyWork,
+        step: super::donor::Step,
+        now_ms: u64,
+        ios: &mut Vec<Io>,
+    ) {
+        use super::donor::Step;
+        if !self.bindings.contains_key(&binding) {
+            return;
+        }
+        work.donor.wake_at = None;
+        work.busy = false;
+        match step {
+            Step::Send(request, attempt) => self.send(
+                Owner::Donor(binding),
+                &work.donor.url,
+                request,
+                attempt,
+                ios,
+            ),
+            Step::Disk(job) => {
+                work.busy = true;
+                let id = IoId(self.id());
+                self.ios.insert(id, Owner::Donor(binding));
+                ios.push(Io::Disk(DiskIo { id, job }));
+            }
+            Step::Wait { at_ms, jitter_ms } => {
+                work.donor.wake_at = Some(at_ms.saturating_add(self.rng.up_to(jitter_ms)))
+            }
+            Step::Done(Err(crate::lazy::FetchError::Reset(kind))) => {
+                return self.reset(binding, kind, now_ms);
+            }
+            Step::Done(Err(_)) => {
+                let step = work.donor.retry(now_ms);
+                return self.donor_step(binding, work, step, now_ms, ios);
+            }
+            Step::Done(Ok(())) => {
+                // Drop the donor (and its scratch root) before rolling the target's log.
+                let RekeyWork {
+                    donor,
+                    actions,
+                    events,
+                    ..
+                } = work;
+                drop(donor);
+                self.rekey_ready.insert(binding);
+                self.execute(binding, actions, now_ms, ios);
+                let keys: Vec<_> = self
+                    .fills
+                    .keys()
+                    .filter(|(id, _)| *id == binding)
+                    .copied()
+                    .collect();
+                for key in keys {
+                    if let Some(old) = self.fills.remove(&key) {
+                        self.ios
+                            .retain(|_, owner| *owner != Owner::Fill(key.0, key.1));
+                        match super::fill::Fill::new(
+                            Arc::clone(&old.handle),
+                            Arc::clone(&old.url),
+                            key.1,
+                            now_ms,
+                        ) {
+                            Ok(mut fill) => {
+                                fill.deadline = old.deadline;
+                                fill.waiters = old.waiters;
+                                fill.background = old.background;
+                                if self.segment_disk_pending(key.0, key.1) {
+                                    // As in `fetch_page`: the disk job still out answers it.
+                                    self.fills.insert(key, fill);
+                                } else {
+                                    let step = fill.next();
+                                    self.fill_step(key, fill, step, now_ms, ios);
+                                }
+                            }
+                            Err(e) => {
+                                if e != crate::lazy::FetchError::Retired {
+                                    self.background_failed(key.0, key.1, now_ms);
+                                }
+                                for waiter in old.waiters {
+                                    let _sent = waiter.send(Err(e.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                for (event, _) in events {
+                    self.drive(binding, event, now_ms, ios);
+                }
+                return;
+            }
+        }
+        self.rekeys.insert(binding, work);
+    }
+
     pub(crate) fn fetch_page(
         &mut self,
         binding: BindingId,
@@ -1960,6 +2158,12 @@ impl Core {
     pub(crate) fn completed(&mut self, io: IoId, exchange: Exchange, now_ms: u64) -> Vec<Io> {
         let mut ios = Vec::new();
         match self.ios.remove(&io) {
+            Some(Owner::Donor(binding)) => {
+                if let Some(mut work) = self.rekeys.remove(&binding) {
+                    let step = work.donor.answered(exchange, now_ms);
+                    self.donor_step(binding, work, step, now_ms, &mut ios);
+                }
+            }
             Some(Owner::Fill(binding, segment)) => {
                 if let Some(mut fill) = self.fills.remove(&(binding, segment)) {
                     let step = fill.answered(exchange, now_ms);
@@ -2005,6 +2209,26 @@ impl Core {
     pub(crate) fn disk_done(&mut self, io: IoId, done: DiskDone, now_ms: u64) -> Vec<Io> {
         let mut ios = Vec::new();
         match self.ios.remove(&io) {
+            Some(Owner::Donor(binding)) => {
+                if self
+                    .bindings
+                    .get(&binding)
+                    .is_some_and(|b| b.failing.is_some())
+                {
+                    drop(done);
+                    self.rekeys.remove(&binding);
+                    if let Some(b) = self.bindings.remove(&binding)
+                        && let (Stage::Opening { open, .. }, Some(e)) = (b.stage, b.failing)
+                    {
+                        self.opened(open, Err(e));
+                    }
+                    return ios;
+                }
+                if let Some(mut work) = self.rekeys.remove(&binding) {
+                    let step = work.donor.disk_done(done, now_ms);
+                    self.donor_step(binding, work, step, now_ms, &mut ios);
+                }
+            }
             Some(Owner::FillDisk(binding, segment)) => {
                 let result = match done {
                     DiskDone::Filled(result) => result,
@@ -2132,7 +2356,11 @@ impl Core {
             | DiskDone::Chunk { result: Err(e), .. }
             | DiskDone::Published(Err(e))
             | DiskDone::Prepared(Err(e)) => self.fail_open(binding, e),
-            DiskDone::Prepared(Ok(_)) | DiskDone::Panicked | DiskDone::Filled(_) => {
+            DiskDone::Prepared(Ok(_))
+            | DiskDone::Panicked
+            | DiskDone::Filled(_)
+            | DiskDone::DonorStarted(_)
+            | DiskDone::DonorFinished(_) => {
                 self.reset(binding, ResetKind::Internal, now_ms);
             }
         }
@@ -2141,6 +2369,23 @@ impl Core {
     /// Runs what is due at `now_ms`: resends, deadlines, ACK flushes, replicator timers.
     pub(crate) fn tick(&mut self, now_ms: u64) -> Vec<Io> {
         let mut ios = Vec::new();
+        let due: Vec<_> = self
+            .rekeys
+            .iter()
+            .filter_map(|(id, work)| {
+                work.donor
+                    .wake_at
+                    .is_some_and(|at| now_ms >= at)
+                    .then_some(*id)
+            })
+            .collect();
+        for id in due {
+            if let Some(mut work) = self.rekeys.remove(&id) {
+                work.donor.wake_at = None;
+                let step = work.donor.next(now_ms);
+                self.donor_step(id, work, step, now_ms, &mut ios);
+            }
+        }
         self.start_deferred(now_ms, &mut ios);
         self.tick_fills(now_ms, &mut ios);
         self.tick_background(now_ms, &mut ios);

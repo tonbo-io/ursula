@@ -876,6 +876,12 @@ unsafe fn x_write(
             Some(bytes) => fwd!(file, xWrite, bytes.as_ptr().cast::<c_void>(), amt, off),
             None => fwd!(file, xWrite, buf, amt, off),
         };
+        // Recorded at `c.confirmed`: c.confirmed >= every commit whose frames a checkpoint can copy.
+        // SQLite sends PHASETWO from pager_end_transaction after sqlite3WalEndWriteTransaction but
+        // before pager_unlock/sqlite3WalEndReadTransaction, so the committing connection's read mark
+        // stays at or below the pre-commit mxFrame until PHASETWO has raised `c.confirmed`, and no
+        // checkpoint backfills the frames of a commit before that. publication.rs relies on the same
+        // order. Do not move PHASETWO handling past the read-lock release.
         if rc == OK
             && let Some(map) = &mut cache.map
         {
@@ -889,11 +895,12 @@ unsafe fn x_write(
                 .checked_div(PAGE as u64)
                 .unwrap_or_default()
                 .saturating_add(1);
-            for page in first..=last.min(u64::from(map.pages)) {
-                if let Ok(page) = u32::try_from(page) {
-                    map.set_present(page);
-                }
-            }
+            let pages = map.pages.max(u32::try_from(last).unwrap_or(u32::MAX));
+            map.record(
+                pages,
+                (first..=last).filter_map(|p| u32::try_from(p).ok()),
+                c.confirmed,
+            );
         }
         drop(cache);
         if let Some((_, first @ false)) = &mut c.checkpoint {
@@ -988,6 +995,12 @@ fn forward(file: *mut ffi::sqlite3_file, b: &Binding, data: &[u8], off: i64) -> 
 /// commit, before the WAL starts a new generation or is truncated to nothing. A failure resets
 /// `local_damage`.
 ///
+/// The fsync runs under the commit lock `c` alone, so readers and fills are not held for it: a
+/// fill fdatasyncs its pages before it sets their bits, and writers take `c` before the fill lock.
+/// The map is then written under the handle's map writer lock, which every writer of the
+/// generation's map holds from its encoding through its rename; the fill lock is taken only to
+/// encode it.
+///
 /// # Safety
 ///
 /// `c.writer` and `c.exclusive` name open main db handles of `b`, or are 0.
@@ -1005,6 +1018,10 @@ unsafe fn base(b: &Binding, c: &mut Commit, before: &'static str) -> c_int {
         return rc;
     }
     abort_at(Step::BaseSynced);
+    if let Err(e) = b.handle.persist_map(c.confirmed) {
+        b.reset(ResetKind::LocalDamage, &e);
+        return ffi::SQLITE_IOERR_FSYNC;
+    }
     if c.confirmed > c.based {
         let position = c.confirmed;
         let appended = match b.log_unless_reset() {
@@ -1138,6 +1155,7 @@ unsafe fn commit(
         }
     };
     // The pages are in the frame now: free them before the log write copies it.
+    let db_pages_after = record.db_pages_after;
     drop(record);
     let bytes = frame.len();
     abort_at(Step::Encode);
@@ -1168,6 +1186,11 @@ unsafe fn commit(
             return ffi::SQLITE_IOERR_WRITE;
         }
     };
+    b.handle
+        .fill
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .note_size(db_pages_after, position);
     abort_at(Step::Logged);
     let RecordBody::Commit { frame } = body else {
         return ffi::SQLITE_IOERR_WRITE;
@@ -1227,7 +1250,26 @@ unsafe fn x_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3_int64) -> 
                 ),
             );
         }
-        return fwd!(file, xTruncate, size);
+        let Ok(pages) = u32::try_from(size / PAGE_BYTES) else {
+            return ffi::SQLITE_IOERR_TRUNCATE;
+        };
+        let mut cache = b
+            .handle
+            .fill
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if b.reset_kind().is_some() {
+            return ffi::SQLITE_IOERR_TRUNCATE;
+        }
+        let rc = fwd!(file, xTruncate, size);
+        // Recorded at `c.confirmed`: c.confirmed >= every commit whose frames a checkpoint can copy;
+        // see the checkpoint xWrite above for the order this rests on.
+        if rc == OK
+            && let Some(map) = &mut cache.map
+        {
+            map.record(pages, [], c.confirmed);
+        }
+        return rc;
     }
     // Truncated to nothing (after a complete checkpoint, under the write lock or the closing
     // connection's EXCLUSIVE lock): F2 first. A truncate to a non-zero size cuts only frames

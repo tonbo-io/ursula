@@ -654,6 +654,8 @@ pub(crate) struct Build {
     pack: Option<crate::lazy::PackDownload>,
     page_map: Option<crate::codec::page_map::PageMap>,
     fetch: Fetch,
+    /// Donors replay exactly to the inherited acknowledged boundary, never the current tail.
+    ceiling: Option<Offset>,
     retry: Retry,
     /// The next attempt's flags, after a failure.
     attempt: Attempt,
@@ -923,6 +925,7 @@ impl Build {
             packed: None,
             pack: None,
             page_map: None,
+            ceiling: None,
             retry: Retry::default(),
             attempt: Attempt::default(),
             restarts: 0,
@@ -933,6 +936,11 @@ impl Build {
             head: None,
             timing: Timing::new(),
         }
+    }
+
+    pub(crate) fn bound_to(&mut self, end: Offset) {
+        self.ceiling = Some(end);
+        self.fetch.extend_to(end);
     }
 
     /// The next request, or done.
@@ -1037,7 +1045,9 @@ impl Build {
                 // reads up to its claim: a snapshot past the claim means another owner wrote
                 // after it.
                 match self.header.claim {
-                    None => self.fetch.extend_to(head.next_offset()),
+                    None => self
+                        .fetch
+                        .extend_to(self.ceiling.unwrap_or_else(|| head.next_offset())),
                     Some(_) => {
                         if head
                             .snapshot()
@@ -1046,6 +1056,12 @@ impl Build {
                             return BuildStep::Fail(OpenError::Reset(ResetKind::Fenced));
                         }
                     }
+                }
+                if self
+                    .ceiling
+                    .is_some_and(|end| head.snapshot().is_some_and(|s| s.offset > end))
+                {
+                    return BuildStep::Fail(OpenError::Reset(ResetKind::Stale));
                 }
                 self.stage = match head.snapshot() {
                     Some(snapshot) if snapshot.offset > Offset::ZERO => {
@@ -1307,7 +1323,7 @@ impl Build {
     /// times. A takeover's rebuild reads up to its claim, which the new history may not hold: the
     /// takeover resets `rewound`, and the reopen goes through the open table.
     fn history_changed(&mut self, incarnation: Incarnation) -> BuildStep {
-        if self.header.claim.is_some() {
+        if self.header.claim.is_some() || self.ceiling.is_some() {
             return BuildStep::Fail(OpenError::Reset(ResetKind::Rewound));
         }
         self.restarts = self.restarts.saturating_add(1);
@@ -1495,10 +1511,14 @@ impl Build {
             rechecks,
             fate,
             deadline_ms,
+            ceiling,
             ..
         } = self;
         building.discard().map_err(local)?;
         let mut build = start_build(root, header, fetch.stream.end(), fate, deadline_ms)?;
+        if let Some(end) = ceiling {
+            build.bound_to(end);
+        }
         build.retry = retry;
         build.restarts = restarts;
         build.rechecks = rechecks;
@@ -1515,28 +1535,10 @@ impl Build {
     /// Disk job: logs, acknowledges, fsyncs and applies one read's frames.
     pub(crate) fn apply(&mut self, frames: &[ForeignFrame]) -> Result<(), OpenError> {
         let db_path = self.building.db_path();
-        let mut position = self.building.log.next_position();
         materialize::catch_up_files(&mut self.building.log, &self.building.db, &db_path, frames)
             .map_err(local)?;
-        if let Some(map) = &mut self.page_map {
-            for frame in frames {
-                if let Frame::Commit { compressed, .. } = &frame.frame {
-                    let mut reader = crate::codec::frame::RecordReader::new(compressed)
-                        .map_err(|e| packed_error(e.to_string()))?;
-                    let pages = reader.header().db_pages_after;
-                    let mut written = Vec::new();
-                    let mut image = [0; crate::codec::PAGE];
-                    while let Some(page) = reader
-                        .next_page(&mut image)
-                        .map_err(|e| packed_error(e.to_string()))?
-                    {
-                        written.push(page);
-                    }
-                    map.record(pages, written, position);
-                    position.0 = position.0.saturating_add(1);
-                }
-            }
-        }
+        self.page_map = crate::lazy::load_map(&db_path, self.header.lineage)
+            .map_err(|e| local(LocalError::from(e)))?;
         Ok(())
     }
 
@@ -2453,7 +2455,23 @@ impl Opening {
                 from,
                 cluster_id,
                 head,
-            } => self.takeover(local, cluster_id, &head, None, Attach::ReKeyed, Some(from)),
+            } => {
+                let sparse =
+                    match crate::lazy::load_map(&local.generation.db(), local.generation.lineage) {
+                        Ok(Some(map)) => (1..=map.fetch_limit).any(|p| !map.is_present(p)),
+                        Ok(None) => false,
+                        Err(e) => return OpenStep::Fail(crate::open::local(LocalError::from(e))),
+                    };
+                if sparse
+                    && head
+                        .snapshot()
+                        .is_some_and(|s| s.offset > local.log.acknowledged_offset())
+                {
+                    self.catch_up_before_rekey(local, cluster_id, head, from)
+                } else {
+                    self.takeover(local, cluster_id, &head, None, Attach::ReKeyed, Some(from))
+                }
+            }
             OpenRow::Build {
                 superseded,
                 cluster_id,

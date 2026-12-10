@@ -112,6 +112,14 @@ pub(crate) enum Step {
     /// A publish that salvages: the superseded generation moved into `salvage/`, before its magic
     /// is restored.
     SalvageMoved,
+    /// A fill wrote its pages, before fdatasync and presence publication.
+    FillWritten,
+    /// A fill fdatasynced its pages, before presence publication.
+    FillSynced,
+    /// F2: the atomic page map rename, before its directory fsync and BASE.
+    MapRenamed,
+    /// A copy of a held generation: its map copied, before its db file.
+    CopyMap,
     /// A copy of a held generation: its db file copied, before its log.
     CopyDb,
     /// A copy of a held generation: its log copied, before the copy is published.
@@ -153,6 +161,10 @@ impl Step {
             Step::SalvageMarked => "salvage_marked",
             Step::PublishRenamed => "publish_renamed",
             Step::SalvageMoved => "salvage_moved",
+            Step::FillWritten => "fill_written",
+            Step::FillSynced => "fill_synced",
+            Step::MapRenamed => "map_renamed",
+            Step::CopyMap => "copy_map",
             Step::CopyDb => "copy_db",
             Step::CopyLog => "copy_log",
             Step::TrimUnlinked => "trim_unlinked",

@@ -54,6 +54,8 @@ pub(crate) struct NewBuild {
 
 #[derive(Debug)]
 pub(crate) enum DiskJob {
+    DonorStart(super::donor::Start),
+    DonorFinish(super::donor::Finish),
     Fill(super::fill::Job),
     Salvage {
         build: Box<Build>,
@@ -99,6 +101,8 @@ pub(crate) enum DiskJob {
 
 #[derive(Debug)]
 pub(crate) enum DiskDone {
+    DonorStarted(Result<Box<super::donor::Started>, crate::lazy::FetchError>),
+    DonorFinished(Result<(), crate::lazy::FetchError>),
     Filled(Result<(), crate::lazy::FetchError>),
     Prepared(Result<Prepared, OpenError>),
     Built(Result<Box<Build>, OpenError>),
@@ -127,6 +131,8 @@ pub(crate) fn caught_up(m: &Materialized) -> (Position, u64) {
 impl DiskJob {
     pub(crate) fn run(self) -> DiskDone {
         match self {
+            Self::DonorStart(job) => DiskDone::DonorStarted(job.run()),
+            Self::DonorFinish(job) => DiskDone::DonorFinished(job.run()),
             Self::Fill(job) => DiskDone::Filled(job.run()),
             Self::Salvage { mut build, bytes } => {
                 build.salvage_install(&bytes);

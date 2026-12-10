@@ -97,6 +97,8 @@ pub(crate) enum LocalError {
     Encode(#[source] FrameError),
     #[error(transparent)]
     Apply(#[from] ApplyError),
+    #[error(transparent)]
+    PageMap(#[from] crate::codec::page_map::PageMapError),
     /// Page 1 of the db file is not this generation's marker: the file was replaced (a copy, or
     /// another generation's), emptied or cut short.
     #[error(
@@ -216,7 +218,8 @@ pub(crate) fn materialize(g: &Generation) -> Result<Materialized, LocalError> {
         RecordBody::Commit { frame } => Some((r.position, frame.as_slice())),
         _ => None,
     });
-    let applied = apply(&db, &db_path, g.lineage, commits)?;
+    let mut map = crate::lazy::load_map(&db_path, g.lineage)?;
+    let applied = apply(&db, &db_path, g.lineage, commits, &mut map)?;
     let mut m = Materialized {
         generation: g.clone(),
         log,
@@ -224,7 +227,7 @@ pub(crate) fn materialize(g: &Generation) -> Result<Materialized, LocalError> {
         recovered,
     };
     if applied {
-        base(&mut m)?;
+        base_files(&mut m.log, &m.db, &db_path, map.as_ref())?;
     }
     Ok(m)
 }
@@ -320,22 +323,25 @@ pub(crate) fn catch_up_files(
         })
         .zip(logged)
         .map(|(compressed, position)| (position, compressed));
-    if apply_compressed(db, db_path, lineage, commits)? {
-        base_files(log, db, db_path)?;
+    let mut map = crate::lazy::load_map(db_path, lineage)?;
+    if apply_compressed(db, db_path, lineage, commits, &mut map)? {
+        base_files(log, db, db_path, map.as_ref())?;
     }
     Ok(())
 }
 
-/// fsyncs the db, then appends a BASE naming the last record. That is right only before binding,
-/// when the db holds every logged commit; F2 in the switch PR must name the last confirmed
-/// position instead, since a logged commit may be undecided then.
-fn base(m: &mut Materialized) -> Result<(), LocalError> {
-    let db_path = m.generation.db();
-    base_files(&mut m.log, &m.db, &db_path)
-}
-
-fn base_files(log: &mut Log, db: &File, db_path: &Path) -> Result<(), LocalError> {
+/// F2 before binding: the db, then the map, then BASE. Any failure leaves replay's
+/// COMMIT records available, including a crash after map rename but before BASE.
+fn base_files(
+    log: &mut Log,
+    db: &File,
+    db_path: &Path,
+    map: Option<&crate::codec::page_map::PageMap>,
+) -> Result<(), LocalError> {
     db.sync_all().map_err(io("fsync", db_path))?;
+    if let Some(map) = map {
+        map.write_atomic(&crate::lazy::map_path(db_path))?;
+    }
     let last = Position(log.next_position().0.saturating_sub(1));
     log.append(&RecordBody::Base { position: last })?;
     Ok(())
@@ -348,6 +354,7 @@ fn apply<'a>(
     db_path: &Path,
     lineage: Lineage,
     commits: impl Iterator<Item = (Position, &'a [u8])>,
+    map: &mut Option<crate::codec::page_map::PageMap>,
 ) -> Result<bool, LocalError> {
     let compressed = commits.map(|(position, frame)| {
         match decode(frame, u64::try_from(frame.len()).unwrap_or(u64::MAX)) {
@@ -363,7 +370,14 @@ fn apply<'a>(
     let mut any = false;
     for item in compressed {
         let (position, compressed) = item?;
-        add(&mut batch, db, db_path, lineage, position, &compressed)?;
+        add(
+            &mut batch,
+            db,
+            db_path,
+            lineage,
+            (position, &compressed),
+            map,
+        )?;
         any = true;
     }
     flush(&mut batch, db, db_path, lineage)?;
@@ -376,11 +390,19 @@ fn apply_compressed<'a>(
     db_path: &Path,
     lineage: Lineage,
     commits: impl Iterator<Item = (Position, &'a [u8])>,
+    map: &mut Option<crate::codec::page_map::PageMap>,
 ) -> Result<bool, LocalError> {
     let mut batch = PageBatch::default();
     let mut any = false;
     for (position, compressed) in commits {
-        add(&mut batch, db, db_path, lineage, position, compressed)?;
+        add(
+            &mut batch,
+            db,
+            db_path,
+            lineage,
+            (position, compressed),
+            map,
+        )?;
         any = true;
     }
     flush(&mut batch, db, db_path, lineage)?;
@@ -393,17 +415,24 @@ fn add(
     db: &File,
     db_path: &Path,
     lineage: Lineage,
-    position: Position,
-    compressed: &[u8],
+    (position, compressed): (Position, &[u8]),
+    map: &mut Option<crate::codec::page_map::PageMap>,
 ) -> Result<(), LocalError> {
     let frame_error = |source| LocalError::Frame { position, source };
     let mut reader = RecordReader::new(compressed).map_err(frame_error)?;
-    batch.begin(reader.header().db_pages_after);
+    let pages = reader.header().db_pages_after;
+    batch.begin(pages);
+    if let Some(map) = map {
+        map.record(pages, [], position);
+    }
     loop {
         let mut image = Box::new([0u8; PAGE]);
         let Some(pgno) = reader.next_page(&mut image).map_err(frame_error)? else {
             return Ok(());
         };
+        if let Some(map) = map {
+            map.record(pages, [pgno], position);
+        }
         batch.page(pgno, image);
         if batch.len() >= BATCH_PAGES {
             flush(batch, db, db_path, lineage)?;

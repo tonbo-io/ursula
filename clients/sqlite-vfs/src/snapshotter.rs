@@ -750,13 +750,8 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
         out.flush().map_err(io("write", &image_path.0))?;
     }
     conn.exec(c"COMMIT")?;
-    // F2 for BASE(k): the db file holds every commit up to `k` durably (design: Fsyncs).
-    if let Err(e) = conn.sync_db() {
-        b.reset(ResetKind::LocalDamage, &format_args!("snapshot: {e}"));
-        return Err(SnapshotFailure::Reset);
-    }
-    // While the private connection is open the binding cannot retire: the log is still its own.
-    base(b, k)?;
+    // F2: the db fsync, then the map (`base`).
+    base(b, k, &conn)?;
     let hold = SnapshotHold::begin();
     drop(conn);
     drop(hold);
@@ -849,13 +844,25 @@ fn durable_ack(
 
 /// Appends BASE(`k`) once the db file holds every commit up to `k` durably. A failure resets the
 /// binding `local_damage`.
-fn base(b: &Binding, k: Position) -> Result<(), SnapshotFailure> {
+fn base(b: &Binding, k: Position, conn: &Private) -> Result<(), SnapshotFailure> {
     let mut c = b.lock();
     if b.reset_kind().is_some() {
         return Err(SnapshotFailure::Reset);
     }
     if c.based >= k {
         return Ok(());
+    }
+    // As in `vfs::base`: the fsync under `c` alone, then the map under the map writer lock.
+    if let Err(e) = conn.sync_db() {
+        drop(c);
+        b.reset(ResetKind::LocalDamage, &e);
+        return Err(SnapshotFailure::Reset);
+    }
+    let persisted = b.handle.persist_map(k);
+    if let Err(e) = persisted {
+        drop(c);
+        b.reset(ResetKind::LocalDamage, &e);
+        return Err(SnapshotFailure::Reset);
     }
     let appended = match b.log_unless_reset() {
         Ok(mut log) => log.append(&RecordBody::Base { position: k }).map(drop),

@@ -76,6 +76,8 @@ pub(crate) struct CatchUp {
     fetch: Fetch,
     cluster_id: ClusterId,
     head: StreamHead,
+    /// An owner catches up to a newer snapshot before its sparse re-key.
+    rekey_from: Option<Incarnation>,
 }
 
 /// A catch-up in place whose generation a disk job holds, applying one read's frames.
@@ -134,10 +136,30 @@ impl Opening {
                     fetch,
                     cluster_id,
                     head,
+                    rekey_from: None,
                 };
                 self.catch_up_next(m, catch_up)
             }
         }
+    }
+
+    /// Case 3 of sparse re-key: with no pending commits, read the retained log up to the
+    /// newer snapshot first. A lost prefix uses the existing rebuild and salvage path.
+    pub(super) fn catch_up_before_rekey(
+        self: Box<Self>,
+        m: Box<Materialized>,
+        cluster_id: ClusterId,
+        head: StreamHead,
+        from: Incarnation,
+    ) -> OpenStep {
+        let end = head.snapshot().map_or(head.next_offset(), |s| s.offset);
+        let fetch = Fetch::new(head.incarnation(), m.log.acknowledged_offset(), end, None);
+        self.catch_up_next(m, CatchUp {
+            fetch,
+            cluster_id,
+            head,
+            rekey_from: Some(from),
+        })
     }
 
     /// The reader's first HEAD got no answer with nothing sent: a trusted reader generation opens
@@ -162,8 +184,24 @@ impl Opening {
     }
 
     /// The catch-up's next read, or the reader done once the tail is read.
-    fn catch_up_next(mut self: Box<Self>, m: Box<Materialized>, catch_up: CatchUp) -> OpenStep {
+    fn catch_up_next(mut self: Box<Self>, mut m: Box<Materialized>, catch_up: CatchUp) -> OpenStep {
         if catch_up.fetch.done() {
+            if let Some(from) = catch_up.rekey_from {
+                // This catch-up started without pending commits and every applied read was
+                // acknowledged before BASE. Refresh the open-time summary for the takeover.
+                m.recovered.acked = m.log.acked();
+                m.recovered.acked_offset = m.log.acknowledged_offset();
+                m.recovered.log_bytes = m.log.log_bytes();
+                m.recovered.records.clear();
+                return self.takeover(
+                    m,
+                    catch_up.cluster_id,
+                    &catch_up.head,
+                    catch_up.fetch.highest_epoch,
+                    Attach::ReKeyed,
+                    Some(from),
+                );
+            }
             let cluster_id = catch_up.cluster_id.as_str().to_owned();
             let incarnation = catch_up.head.incarnation();
             let closed = catch_up.head.closed();
@@ -204,11 +242,20 @@ impl Opening {
             // a HEAD whatever token the `410` names.
             ReadDecision::Gone { .. } => {
                 self.retry.succeeded();
+                let fate = if catch_up.rekey_from.is_some() {
+                    Fate::Salvage(super::salvage_manifest(
+                        &m,
+                        crate::salvage::Reason::HistoryChanged,
+                        Some(catch_up.head.incarnation()),
+                    ))
+                } else {
+                    Fate::Trash
+                };
                 drop(m);
                 let CatchUp {
                     cluster_id, head, ..
                 } = catch_up;
-                self.build(lineage, cluster_id, head, Fate::Trash)
+                self.build(lineage, cluster_id, head, fate)
             }
             ReadDecision::Common(_) => match self.retry.failed(exchange, now_ms) {
                 Failure::Again {
