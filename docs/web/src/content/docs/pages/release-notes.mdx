@@ -3,6 +3,18 @@ title: Release notes
 description: Changes that affect clients and operators, newest first.
 ---
 
+## 0.11.10
+
+0.11.10 is a patch of 0.11 and interoperates with 0.11.0 through 0.11.9: format epoch 7, backup format 5, protocol line `11` and every storage, wire and protocol format are unchanged, and the server, the gateway and `ursulactl` change only their version. Nodes, gateways and extensions of 0.11.0 through 0.11.10 run in one cluster and open, read and import the same streams. Upgrade a cluster in place with an ordinary rolling restart (`helm upgrade`), and the SQLite client by installing `@tonbo/sqlite-ursula` 0.11.10. Rolling back to any earlier 0.11 release is safe.
+
+### `@tonbo/sqlite-ursula`
+
+- **A cold open fetches its snapshot in concurrent ranged reads.** Opening a database with no local copy downloaded its snapshot as one serial stream of chunks. The VFS now splits the download into concurrent ranged reads of the same snapshot, merged in order under the same identity, incarnation and `ETag` checks, so a cold open is faster without more memory; each read buffers at most its own range. Any read that is not exactly the range it asked for falls back to the earlier single read, or to a fresh open when the snapshot changed. On S3, a 1 GiB compressed snapshot behind an 8 MiB request limit opened in about 11 s instead of about 23 s, and a 256 MiB one in about 2.3 s. See [SQLite VFS](/docs/examples/sqlite-vfs) (#982).
+
+### Known issues
+
+The known issues of [0.11.0](#0110) are unchanged.
+
 ## 0.11.9
 
 0.11.9 is a patch of 0.11 and interoperates with 0.11.0 through 0.11.8: format epoch 7, backup format 5, protocol line `11` and every storage, wire and protocol format are unchanged, and the server, the gateway and `ursulactl` change only their version. Nodes, gateways and extensions of 0.11.0 through 0.11.9 run in one cluster and open, read and import the same streams. Upgrade a cluster in place with an ordinary rolling restart (`helm upgrade`), and the SQLite client by installing `@tonbo/sqlite-ursula` 0.11.9. Rolling back to any earlier 0.11 release is safe.
