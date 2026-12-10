@@ -615,16 +615,22 @@ impl Fetch {
 /// so the generation it supersedes stays whole until then, and a failed build leaves it in place. A
 /// crash midway leaves only the `.tmp`, which the next open deletes (`finish_leftovers`).
 ///
-/// A HEAD names the latest snapshot. Its body is read in byte ranges of the HEAD's request limit,
-/// at most [`MAX_SNAPSHOT_CHUNK`], each written into `snapshot.body` in the `.tmp` by a disk job
-/// of its own, so memory stays bounded by one chunk. Every `206` must continue where the file
-/// ends, name the same total length, and name the snapshot the HEAD named; anything else deletes
-/// the `.tmp` and starts over from the HEAD. A `200` is the whole body, from a server that ignored
-/// `Range`, and a read after one that got no definite answer waits as long as the whole body
-/// takes. A `404` sends the HEAD again, and so does a `416`, after the open's backoff and counted
-/// as a recheck. The whole file is then checked as it streams
-/// (the digest the stream names, the `USS3` header's checksum and offset) and only then installed
-/// into the db file, whose image's checksum [`read_image`] checks; an ACK record then names the
+/// A HEAD names the latest snapshot. The first read asks for the HEAD's request limit, clamped
+/// between 4 KiB and [`MAX_SNAPSHOT_CHUNK`]. Once its answer proves ranges and names the total,
+/// each next read covers up to [`MAX_SNAPSHOT_CHUNK`], split into request-limit-sized sub-ranges
+/// by [`crate::transport::send`], with at most four in flight. The machine keeps one read out:
+/// each merged chunk is written into `snapshot.body` in the `.tmp` by a disk job before another
+/// read starts. Every `206` must continue where the file ends, name the same total length and
+/// name the snapshot the HEAD named; anything else deletes the `.tmp` and starts over from the
+/// HEAD. The transport merges sub-answers only when their snapshot, incarnation and ETag match.
+/// A split sub-answer buffers at most its range length: a whole-body `200`, invalid range or
+/// overflowing body is lost, so only an unsplit read can receive a whole-body `200` from a
+/// server that ignored `Range`. A read after one that got no
+/// definite answer stays unsplit and waits as long as the whole body takes. A `404` sends the
+/// HEAD again, and so does a `416`, after the open's backoff and counted as a recheck. The whole
+/// file is then checked as it streams (the digest the stream names, the `USS3` header's checksum
+/// and offset) and only then installed into the db file, whose image's checksum [`read_image`]
+/// checks; an ACK record then names the
 /// snapshot's offset as acknowledged at the position before the log's first (the base the header
 /// names). The tail is read from there, or from the stream's start without a snapshot. Each read's
 /// frames are logged as COMMIT records with an ACK and fsynced before they are applied
@@ -748,19 +754,28 @@ impl Download {
     /// definite answer waits for an answer body as large as the whole snapshot may be: a
     /// layer that strips `Range` (and so timed the read out) answers the whole body.
     fn request(&self, incarnation: Incarnation) -> Request {
-        let mut request = Request::snapshot_read(self.snapshot.offset, incarnation, self.part());
+        let split = self.total.is_some() && !self.retried;
+        let size = if split {
+            MAX_SNAPSHOT_CHUNK
+        } else {
+            self.chunk
+        };
+        let mut request =
+            Request::snapshot_read(self.snapshot.offset, incarnation, self.part(size));
+        if split {
+            request.split = Some(self.chunk);
+        }
         if self.retried {
             request.answer_bytes = request.answer_bytes.max(self.whole);
         }
         request
     }
 
-    /// The next ranged read: up to `chunk` bytes from `at`, within the body when its length is
-    /// known.
-    fn part(&self) -> SnapshotPart {
+    /// The next ranged read: up to `size` bytes from `at`, within the known body length.
+    fn part(&self, size: u64) -> SnapshotPart {
         let end = self
             .at
-            .saturating_add(self.chunk)
+            .saturating_add(size)
             .min(self.total.unwrap_or(u64::MAX));
         SnapshotPart::Chunk {
             first: self.at,
