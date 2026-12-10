@@ -682,6 +682,7 @@ pub(crate) fn producer_refusal_answer(
         | StreamErrorContext::LatestSnapshot { .. }
         | StreamErrorContext::LastStreamSeq { .. }
         | StreamErrorContext::RetryAfterMs { .. }
+        | StreamErrorContext::StagedPartBytes
         | StreamErrorContext::PendingPackBytes => None,
     })
 }
