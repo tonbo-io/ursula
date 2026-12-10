@@ -7,6 +7,7 @@ export default defineConfig({
 	test: {
 		include: ["test/**/*.e2e.ts"],
 		globalSetup: ["test/stack.ts"],
+		setupFiles: ["test/hot-bytes.ts"],
 		testTimeout: 120_000,
 		hookTimeout: 120_000,
 		fileParallelism: false,

@@ -812,7 +812,7 @@ jobs:
           E2E_SERVER=ursula E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" URSULA_BIN="$RUNNER_TEMP/ursula-bin/ursula" URSULA_VFS_MODEL="$RUNNER_TEMP/vfs/ursula-vfs-model" URSULA_VFS_HOST="$RUNNER_TEMP/vfs/ursula-vfs-host" SQLITE_URSULA_VFS="$RUNNER_TEMP/vfs/libsqlite_ursula_vfs.so" npm run test:e2e
 
       - name: Upload the server logs
-        if: failure()
+        if: always() && (failure() || matrix.nodes == '3')
         uses: actions/upload-artifact@v6
         with:
           name: sqlite-vfs-e2e-ursula-${{ matrix.nodes }}-logs
