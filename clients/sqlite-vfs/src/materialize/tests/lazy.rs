@@ -757,7 +757,16 @@ fn a_sparse_generation_is_hydrated_before_salvage_or_kept_incomplete_on_failure(
     // `blips`: one lost answer and one `401` mid-hydration, which the build's own retry policy
     // rides out (a fresh connection, then a token reread), so the salvage still ends plain.
     // `outage`: every salvage request is lost until the open's deadline.
-    for (outage, blips) in [(false, false), (true, false), (false, true)] {
+    // `diverged`: the first salvage HEAD adopts the new token by its exact base; then a writer
+    // under that token publishes a snapshot with other bytes for page 65 and the base's packs go.
+    // The read's 404 sends the HEAD again, and that snapshot, which the old token's history never
+    // held, is not installed: the salvage stays incomplete.
+    for (outage, blips, diverged) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
         let (mut server, image, offset) = source(65, 1);
         publish(&mut server, &image, offset, 1, None);
         let dir = TempDir::new("sparse-salvage");
@@ -793,6 +802,13 @@ fn a_sparse_generation_is_hydrated_before_salvage_or_kept_incomplete_on_failure(
         );
         assert!(!manifest.plain);
         assert_eq!(manifest.absent_pages, 1);
+        let mut manifest = manifest;
+        if diverged {
+            // Acknowledgments past the base, beyond where the diverged snapshot lands: an offset
+            // check alone would take it.
+            let acknowledged = manifest.acknowledged.as_mut().unwrap();
+            acknowledged.offset = Offset::from_u64(acknowledged.offset.get() + (1 << 20));
+        }
         drop(lazy);
         let mut rebuilding = crate::open::new_build(NewBuild {
             root: Arc::clone(&root),
@@ -813,11 +829,15 @@ fn a_sparse_generation_is_hydrated_before_salvage_or_kept_incomplete_on_failure(
         let mut flags = Vec::new();
         let mut published = false;
         let mut heads = 0;
+        let mut released = false;
         for _ in 0..1000 {
             step = match step {
                 BuildStep::Send { request, attempt } => {
                     if request.method == Method::Head {
                         heads += 1;
+                    } else if diverged && heads > 1 && !released {
+                        release_under(&mut server, &image, offset);
+                        released = true;
                     }
                     if heads > 1 {
                         salvage_requests += 1;
@@ -865,6 +885,8 @@ fn a_sparse_generation_is_hydrated_before_salvage_or_kept_incomplete_on_failure(
             };
         }
         assert!(published && salvage_requests > 0);
+        assert_eq!(released, diverged);
+        let incomplete = outage || diverged;
         if blips {
             assert_eq!(
                 flags[2],
@@ -877,10 +899,10 @@ fn a_sparse_generation_is_hydrated_before_salvage_or_kept_incomplete_on_failure(
         let [saved] = salvages.as_slice() else {
             panic!("one salvage");
         };
-        assert_eq!(saved.manifest.plain, !outage);
-        assert_eq!(saved.manifest.absent_pages, u32::from(outage));
+        assert_eq!(saved.manifest.plain, !incomplete);
+        assert_eq!(saved.manifest.absent_pages, u32::from(incomplete));
         let bytes = fs::read(saved.dir.join("db")).unwrap();
-        if outage {
+        if incomplete {
             assert!(marker::is_marked(&bytes[..marker::LEN], LINEAGE));
         } else {
             assert_eq!(bytes, image);

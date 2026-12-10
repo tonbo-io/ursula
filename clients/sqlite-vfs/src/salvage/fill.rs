@@ -22,6 +22,10 @@ use crate::wire::Typed;
 pub(crate) struct Fill {
     dir: PathBuf,
     map: PageMap,
+    /// The old generation's token, from its MANIFEST: the only token whose history the salvage
+    /// trusts beyond its exact base.
+    anchor: Incarnation,
+    /// The token its reads carry: the anchor, or the one a HEAD naming the exact base adopted.
     token: Incarnation,
     download: Download,
     index_bytes: Vec<u8>,
@@ -71,9 +75,11 @@ pub(crate) fn prepare(root: &Root, fate: &mut Fate) -> Option<Fill> {
         return None;
     }
     let map = cache.map?;
+    let anchor = manifest.incarnation?;
     Some(Fill {
         dir: generation.dir,
-        token: manifest.incarnation?,
+        anchor,
+        token: anchor,
         download: Download {
             snapshot: map.base,
             at: 0,
@@ -139,9 +145,11 @@ impl Fill {
             {
                 return Outcome::Failed;
             }
-            let inherited = head.incarnation() == self.token
+            // Measured from the anchor on every HEAD, never from a token an exact-base match
+            // adopted: that token's later snapshots may hold a diverged history.
+            let inherited = head.incarnation() == self.anchor
                 || head.inherited().is_some_and(|h| {
-                    h.previous_incarnation == self.token && h.offset >= self.acknowledged
+                    h.previous_incarnation == self.anchor && h.offset >= self.acknowledged
                 });
             let Some(snapshot) = head.snapshot().filter(|s| {
                 *s == self.map.base
