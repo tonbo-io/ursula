@@ -284,7 +284,7 @@ Unchanged: single writer by claims, the output gate, L1 to L5, F1 to F3, the `41
 | power loss reorders the db and the map | a bit set for unwritten bytes is impossible: the db is fsynced before the map | the map's write order |
 | a salvage of a sparse generation whose packs are gone | an incomplete salvage | `plain: false`, `absent_pages` (D7) |
 | corrupt pack bytes | crc32c or zstd checksum fails, the read is retried, then `IOERR_READ` | segment checks |
-| history event during a fill | a read under the old token is refused, and the fill's HEAD decides: a history that inherits the fill's goes on under its token, any other resets `rewound` | [History](sqlite-vfs.md#history) |
+| history event during a fill | a read under the old token is refused, and the fill's HEAD decides: a history that inherits the fill's goes on under its token; any other, or no HEAD deciding before the fill gives up, resets `rewound` | [History](sqlite-vfs.md#history) |
 | a fenced owner's snapshot thread publishes | `409` superseded | apply rules; only the new owner's snapshots are later |
 | a commit naming more than 4,096 packs | `400`: the count is malformed | compaction keeps the count far below it |
 | too many stored bytes in a commit, or too many pending packs or pending bytes | `413` naming the bound | compaction, sized against the bound |

@@ -278,12 +278,14 @@ fn fill_traced(
 }
 
 /// [`fill_traced`] with `event` on the server once the fill's first request was answered: a
-/// history event while the fill is in flight. Its result, and the HEADs it sent after the event.
+/// history event while the fill is in flight. After the event, `head` may answer a HEAD in the
+/// server's place. Its result, and the HEADs it sent after the event.
 fn fill_across(
     server: &mut ModelServer,
     handle: &Arc<BindingHandle>,
     segment: u32,
     event: crate::model::HistoryEvent,
+    mut head: impl FnMut(&Request) -> Option<crate::wire::Exchange>,
 ) -> (Result<(), FetchError>, usize) {
     let mut fill = Fill::new(
         Arc::clone(handle),
@@ -299,10 +301,13 @@ fn fill_across(
     for _ in 0..10000 {
         step = match step {
             Step::Send(request, _) => {
-                if event.is_none() && request.method == Method::Head {
+                let answer = if event.is_none() && request.method == Method::Head {
                     heads += 1;
+                    head(&*request)
+                } else {
+                    None
                 }
-                let answer = server.handle(PATH, &request).received(&request);
+                .unwrap_or_else(|| server.handle(PATH, &request).received(&request));
                 if let Some(event) = event.take() {
                     server.history_event(event).unwrap();
                 }
@@ -2109,6 +2114,7 @@ fn a_fill_across_an_inheriting_history_carries_on_under_its_token() {
             &handle,
             1,
             crate::model::HistoryEvent::NewHistory,
+            |_| None,
         );
         assert_eq!(result, Ok(()), "{role:?}");
         assert_ne!(server.token(PATH).unwrap(), before);
@@ -2160,12 +2166,52 @@ fn a_fill_across_a_restore_that_lost_an_acknowledged_frame_resets_rewound() {
             &handle,
             1,
             crate::model::HistoryEvent::Restore(checkpoint),
+            |_| None,
         );
         assert_eq!(
             result,
             Err(FetchError::Reset(crate::replicator::ResetKind::Rewound)),
             "{role:?}"
         );
+    }
+}
+
+/// A fill that meets another token and cannot get a HEAD to decide it (none answers, or each
+/// answers from another server, until the recheck limit or the deadline) resets `rewound`, for a
+/// reader and an owner alike: only a HEAD shows the new history inherits the fill's, so the fill
+/// never carries on without one, even when the history did inherit.
+#[test]
+fn a_fill_whose_token_change_no_head_decides_resets_rewound() {
+    for role in [Role::Reader, Role::Owner] {
+        for unreachable in [true, false] {
+            let (mut server, image, offset) = source(65, 1);
+            publish(&mut server, &image, offset, 1, None);
+            let dir = TempDir::new("fill-across-undecided");
+            let (root, lazy) = build(&mut server, &dir);
+            let handle = handle_role(root, lazy, server.token(PATH).unwrap(), role);
+            let mut other = ModelServer::new(ClusterId::new("cluster-b").unwrap(), 9);
+            let (result, heads) = fill_across(
+                &mut server,
+                &handle,
+                1,
+                crate::model::HistoryEvent::NewHistory,
+                |request| {
+                    Some(if unreachable {
+                        crate::wire::Exchange::NoAnswer(crate::wire::NoAnswer::Lost {
+                            reason: "unreachable".into(),
+                        })
+                    } else {
+                        other.handle(PATH, request).received(request)
+                    })
+                },
+            );
+            assert_eq!(
+                result,
+                Err(FetchError::Reset(crate::replicator::ResetKind::Rewound)),
+                "{role:?}, unreachable: {unreachable}"
+            );
+            assert!(heads >= 1, "it tried a HEAD: {role:?}");
+        }
     }
 }
 

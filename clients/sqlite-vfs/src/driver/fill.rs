@@ -54,6 +54,10 @@ pub(crate) struct Fill {
     /// The binding's token when the fill began. Under the fill lock only a re-key changes it, so
     /// a disk job that finds another one returns after a re-key ([`Job::run`]).
     binding_token: Incarnation,
+    /// Another token a read met that no HEAD has decided yet. Only a HEAD shows that its history
+    /// inherits ours, so a fill that gives up meanwhile resets the binding `rewound`
+    /// ([`Fill::undecided`]).
+    unresolved: Option<Incarnation>,
     limit: u64,
     stage: Stage,
     retry: Retry,
@@ -147,6 +151,7 @@ impl Fill {
             acknowledged,
             token,
             binding_token,
+            unresolved: None,
             limit,
             stage,
             retry: Retry::default(),
@@ -211,6 +216,25 @@ impl Fill {
     }
 
     pub(crate) fn answered(&mut self, exchange: Exchange, now_ms: u64) -> Step {
+        match self.answer(exchange, now_ms) {
+            Step::Done(Err(error)) => Step::Done(Err(self.undecided(error))),
+            step => step,
+        }
+    }
+
+    /// How a fill that gives up with `error` ends: while another token is undecided (no HEAD was
+    /// reached, or none answered within the recheck limit or the deadline), `rewound`, since
+    /// carrying on would trust a history no HEAD showed inherits ours.
+    pub(crate) fn undecided(&self, error: FetchError) -> FetchError {
+        match error {
+            FetchError::Unavailable(_) if self.unresolved.is_some() => {
+                FetchError::Reset(ResetKind::Rewound)
+            }
+            error => error,
+        }
+    }
+
+    fn answer(&mut self, exchange: Exchange, now_ms: u64) -> Step {
         if self.handle.fills_retired() {
             return Step::Done(Err(FetchError::Retired));
         }
@@ -241,7 +265,8 @@ impl Fill {
             };
             // The history changed: the HEAD decides between a history that inherits this one and
             // a rewind.
-            if other_token.is_some_and(|token| token != self.token) {
+            if let Some(token) = other_token.filter(|token| *token != self.token) {
+                self.unresolved = Some(token);
                 return self.recheck(false, now_ms);
             }
             match &mut self.stage {
@@ -276,6 +301,7 @@ impl Fill {
                             }
                             self.token = head.incarnation();
                         }
+                        self.unresolved = None;
                         self.limit = head.max_request_bytes().max(1);
                         let snapshot = match head.snapshot().filter(|s| {
                             crate::lazy::qualifies(self.base.offset, s.offset, self.acknowledged)
