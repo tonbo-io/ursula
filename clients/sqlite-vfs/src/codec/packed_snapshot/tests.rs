@@ -53,11 +53,11 @@ fn every_prefix_and_header_bit_is_checked() {
         }
     }
     for cut in 0..bytes.len() {
-        assert!(Index::decode(&bytes[..cut]).is_err());
+        Index::decode(&bytes[..cut]).unwrap_err();
     }
     let mut extra = bytes.clone();
     extra.push(0);
-    assert!(Index::decode(&extra).is_err());
+    Index::decode(&extra).unwrap_err();
     assert_eq!(
         crate::codec::snapshot::read_prefix(&bytes[..56])
             .unwrap()
@@ -65,7 +65,7 @@ fn every_prefix_and_header_bit_is_checked() {
             .fields,
         sample(65).fields
     );
-    assert!(crate::codec::snapshot::read_header(&bytes).is_err());
+    crate::codec::snapshot::read_header(&bytes).unwrap_err();
 }
 
 fn fix_checksums(bytes: &mut [u8]) {
@@ -94,10 +94,10 @@ fn malformed_fields_fail_even_with_valid_checksums() {
     }
     let mut bad = sample(65);
     bad.segments[1].pages = 2;
-    assert!(bad.encode().is_err());
+    bad.encode().unwrap_err();
     bad = sample(65);
     bad.segments.pop();
-    assert!(bad.encode().is_err());
+    bad.encode().unwrap_err();
 }
 
 proptest! {

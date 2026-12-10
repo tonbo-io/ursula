@@ -19,7 +19,7 @@ use crate::ids::Position;
 
 pub(crate) fn sample(pages: u32, reference: bool) -> PageMap {
     let mut present = vec![0xff; pages.div_ceil(8) as usize];
-    if pages % 8 != 0 {
+    if !pages.is_multiple_of(8) {
         *present.last_mut().unwrap() = (1 << (pages % 8)) - 1;
     }
     PageMap {
@@ -54,11 +54,11 @@ fn every_header_and_body_bit_is_checked() {
         }
     }
     for cut in 0..bytes.len() {
-        assert!(PageMap::decode(&bytes[..cut]).is_err());
+        PageMap::decode(&bytes[..cut]).unwrap_err();
     }
     let mut extra = bytes;
     extra.push(0);
-    assert!(PageMap::decode(&extra).is_err());
+    PageMap::decode(&extra).unwrap_err();
 }
 
 #[test]
@@ -78,19 +78,19 @@ fn invalid_counts_flags_and_padding_are_refused() {
     }
     let mut map = sample(65, false);
     map.present[8] = 3;
-    assert!(map.encode().is_err());
+    map.encode().unwrap_err();
     map = sample(65, false);
     map.fetch_limit = 64;
     map.present[8] = 0;
-    assert!(map.encode().is_err());
+    map.encode().unwrap_err();
     map = sample(65, false);
     map.last_written.pop();
-    assert!(map.encode().is_err());
+    map.encode().unwrap_err();
     let mut bytes = sample(65, false).encode().unwrap();
     bytes[61] = 1;
     let crc = crc32c::crc32c(&bytes[..125]);
     bytes[125..129].copy_from_slice(&crc.to_le_bytes());
-    assert!(PageMap::decode(&bytes).is_err());
+    PageMap::decode(&bytes).unwrap_err();
 }
 
 #[test]
@@ -109,7 +109,7 @@ fn atomic_replace_publishes_the_whole_map() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     let mut invalid = sample(1, false);
     invalid.fetch_limit = 2;
-    assert!(invalid.write_atomic(&path).is_err());
+    invalid.write_atomic(&path).unwrap_err();
     assert_eq!(
         PageMap::decode(&std::fs::read(&path).unwrap()).unwrap(),
         second
