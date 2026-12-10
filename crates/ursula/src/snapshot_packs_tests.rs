@@ -163,6 +163,15 @@ async fn packed_flow(
             MAX_PACKED_SNAPSHOT_BYTES
         })
     );
+    // A client sizes its pending packs from these two, so a HEAD without them is unusable.
+    assert_eq!(
+        head.max_pending_packs(),
+        Some(ursula_headers::MAX_PENDING_PACKS)
+    );
+    assert_eq!(
+        head.max_pending_pack_bytes(),
+        Some(MAX_PACKED_SNAPSHOT_BYTES)
+    );
     let token = head.incarnation();
 
     let first = stage(&app, b"hello ").await;
