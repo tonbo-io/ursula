@@ -13,9 +13,11 @@
 //   epoch start_ms and end_ms for the runner samples (test/large-sample.py).
 // - `owner`: opens like `cold`, then measures commits: SMALL_COMMITS small commits each followed by
 //   `synced()` (`small`), then rewrites the churn row, each commit followed by `synced()`, until the
-//   snapshot is due by the extension's own rule, `log_bytes` past `due_bytes` (`due`, the last such
-//   crossing), then makes a small commit every 250 ms until the snapshot's offset moves
-//   (`published`, its time from the crossing, observed to within one commit and 250 ms).
+//   snapshot is due by the extension's own rule, `log_bytes` past `due_bytes`, then makes a small
+//   commit every 250 ms until the snapshot's offset moves. `due` and `published` report timing
+//   bounds between status polls: a commit can hide the crossing, and the published log count and
+//   offset are not updated atomically. `during` counts only small commits followed by a poll that
+//   still sees the old offset; a publish with no observed crossing has no such samples.
 import { randomBytes } from "node:crypto";
 import { readFileSync, rmSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -96,35 +98,65 @@ async function owner() {
 	}
 	say({ event: "small", local: summary(local), synced: summary(synced) });
 	const before = db.status().snapshot;
-	// Churns until the snapshot is due by the extension's rule, then makes small commits until it is
-	// published. The rule's `due_bytes` starts at 8 MiB and moves to the database's size once the
-	// snapshot thread wakes, so a crossing it later withdraws resumes the churn.
 	const churn = [];
 	const during = [];
 	const t = performance.now();
+	// Times are relative to t. A status read is itself an interval, not an atomic view of the
+	// snapshot thread and driver. Keep the last lower bound even if a commit hides publication.
+	let notDue = 0;
+	let unpublished = 0;
 	let due = null;
 	let status = before;
+	let pending = null;
+	let published;
+	let publishing = false;
 	for (;;) {
+		const started = performance.now() - t;
+		const previous = status;
 		status = db.status().snapshot;
+		const observed = performance.now() - t;
 		if (status.error !== null) throw new Error(`snapshot failed: ${JSON.stringify(status)}`);
-		if (status.offset !== before.offset && status.offset !== null) break;
-		if (status.log_bytes <= status.due_bytes) {
-			if (due !== null) during.length = 0;
+		// The initial 8 MiB threshold is provisional. A higher threshold can invalidate the
+		// observed crossing, including in a read that also sees publication. Discard its samples.
+		if (due !== null && status.due_bytes > due.status.due_bytes && due.status.log_bytes <= status.due_bytes) {
 			due = null;
+			during.length = 0;
+			pending = null;
+		}
+		if (status.offset !== before.offset && status.offset !== null) {
+			published = observed;
+			break;
+		}
+		unpublished = started;
+		if (observed > LIMIT_MS) throw new Error(`no snapshot after ${LIMIT_MS} ms: ${JSON.stringify(status)}`);
+		// attempt() subtracts the covered log bytes after publish(), before run() records the new
+		// offset. That fall preserves the crossing and its samples. Wait for the offset rather than
+		// adding a churn commit in the gap. Status can also combine an old log count with a new offset.
+		const logFell = status.log_bytes < previous.log_bytes;
+		if (pending !== null) during.push(pending);
+		pending = null;
+		publishing ||= logFell;
+		if (publishing) {
+			await new Promise((r) => setTimeout(r, 10));
+			continue;
+		}
+		if (due === null && status.log_bytes <= status.due_bytes) {
+			notDue = started;
 			if (churn.length > 10_000) throw new Error(`no snapshot due after ${churn.length} churn commits: ${JSON.stringify(status)}`);
 			churn.push((await commit(db, "UPDATE churn SET b = ? WHERE i = 1", randomBytes(CHURN_BYTES))).synced);
 			continue;
 		}
 		if (due === null) {
-			due = performance.now();
-			say({ event: "due", ms: since(t), commits: churn.length, synced: summary(churn), status });
+			due = { min: notDue, max: observed, status };
 		}
-		if (performance.now() - due > LIMIT_MS) throw new Error(`no snapshot after ${LIMIT_MS} ms: ${JSON.stringify(status)}`);
-		during.push((await commit(db, "INSERT INTO small(v) VALUES (?)", randomBytes(64))).synced);
+		pending = (await commit(db, "INSERT INTO small(v) VALUES (?)", randomBytes(64))).synced;
 		await new Promise((r) => setTimeout(r, 250));
 	}
-	if (due === null) throw new Error(`published before due: ${JSON.stringify(status)}`);
-	say({ event: "published", ms: since(due), during: summary(during), status });
+	// No observed crossing means it lies somewhere after the last below-threshold poll and before
+	// the changed offset. Do not invent an instant or latency samples for that unobserved window.
+	const crossing = due ?? { min: notDue, max: published, status: null };
+	say({ event: "due", ms: null, ms_bounds: { min: crossing.min, max: crossing.max }, observed: due !== null, commits: churn.length, synced: summary(churn), status: crossing.status });
+	say({ event: "published", ms: null, ms_bounds: { min: Math.max(0, unpublished - crossing.max), max: published - crossing.min }, during: summary(during), status });
 	db.close();
 }
 

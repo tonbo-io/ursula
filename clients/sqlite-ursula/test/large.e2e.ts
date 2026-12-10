@@ -30,7 +30,8 @@ async function run(url: string, dir: string, args: string[]): Promise<Events> {
 		events[String(line.event)] = line;
 		if (line.event === "done") break;
 	}
-	await child.exit;
+	const exit = await child.exit;
+	if (exit.code !== 0 || exit.signal !== null) throw new Error(`${args[0]}: the child failed after done: ${JSON.stringify(exit)}`);
 	return (name) => {
 		const event = events[name];
 		if (event === undefined) throw new Error(`${args[0]}: no ${name} event`);
@@ -51,8 +52,12 @@ async function snapshot(path: string): Promise<{ offset: number; bytes: number }
 
 const mib = (bytes: number): string => `${(bytes / (1 << 20)).toFixed(0)} MiB`;
 const p = (s: unknown): string => {
-	const { p50, p99 } = s as { p50: number; p99: number };
-	return `${p50} / ${p99}`;
+	const { n, p50, p99 } = s as { n: number; p50: number | null; p99: number | null };
+	return n === 0 ? "not observed (0 samples)" : `${p50} / ${p99} ms (${n} samples)`;
+};
+const bounds = (event: Record<string, unknown>): string => {
+	const { min, max } = event.ms_bounds as { min: number; max: number };
+	return `${Math.floor(min)}–${Math.ceil(max)} ms`;
 };
 
 describe.runIf(sizes.length > 0 && !onModel())("a large database on a real Ursula (LARGE_SIZES)", () => {
@@ -96,11 +101,12 @@ describe.runIf(sizes.length > 0 && !onModel())("a large database on a real Ursul
 							`| import (first snapshot published) | ${imported.ms} ms |`,
 							`| cold open in an empty root, after import | ${cold1.ms} ms |`,
 							`| owner open in an empty root | ${owner.opened.ms} ms |`,
-							`| small commit, local p50 / p99 | ${p(owner.small.local)} ms |`,
-							`| small commit + synced(), p50 / p99 | ${p(owner.small.synced)} ms |`,
-							`| 3.5 MiB churn commit + synced(), p50 / p99 (${(owner.due.synced as { n: number }).n} until due) | ${p(owner.due.synced)} ms |`,
-							`| snapshot publish, due to offset moved | ${owner.published.ms} ms |`,
-							`| small commit + synced() during publish, p50 / p99 | ${p(owner.published.during)} ms |`,
+							`| small commit, local p50 / p99 | ${p(owner.small.local)} |`,
+							`| small commit + synced(), p50 / p99 | ${p(owner.small.synced)} |`,
+							`| 3.5 MiB churn commit + synced(), p50 / p99 | ${p(owner.due.synced)} |`,
+							`| snapshot due, bounds from churn start | ${bounds(owner.due)} (${owner.due.observed ? "crossing observed" : "crossing not observed"}) |`,
+							`| snapshot publish, bounds from due to offset moved | ${bounds(owner.published)} |`,
+							`| small commit + synced() after observed due, before a poll still sees the old offset, p50 / p99 | ${p(owner.published.during)} |`,
 							`| cold open in an empty root, after publish | ${cold2.ms} ms |`,
 							"",
 						].join("\n"),
