@@ -65,7 +65,6 @@ fn every_prefix_and_header_bit_is_checked() {
             .fields,
         sample(65).fields
     );
-    crate::codec::snapshot::read_header(&bytes).unwrap_err();
 }
 
 fn fix_checksums(bytes: &mut [u8]) {
@@ -109,4 +108,14 @@ proptest! {
         for segment in &mut index.segments { segment.crc = crc; }
         prop_assert_eq!(Index::decode(&index.encode().unwrap()).unwrap(), index);
     }
+}
+
+#[test]
+fn the_reconcile_prefix_refuses_uss3_in_the_012_line() {
+    let mut prefix = sample(1).encode().unwrap();
+    prefix[..4].copy_from_slice(b"USS3");
+    assert!(matches!(
+        crate::codec::snapshot::read_prefix(&prefix),
+        Err(crate::codec::snapshot::SnapshotError::Magic { .. })
+    ));
 }

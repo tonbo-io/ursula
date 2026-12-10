@@ -20,7 +20,7 @@
 //!    answer (I5). Its receipt must start at offset 0: no byte came before it. Its end is `W`,
 //!    above 0 (I3), since builds skip a snapshot at offset 0, and the first open then claims above
 //!    epoch 1;
-//! 4. the `USS3` body of the copy at `W`, epoch 1, a fresh lineage and position 0;
+//! 4. the `USS4` index and packs of the copy at `W`, epoch 1, a fresh lineage and position 0;
 //! 5. a HEAD naming the tail `W` and no snapshot, then the snapshotter's publish (one `PUT`, or
 //!    parts with a cold store, otherwise refused naming the limit), then a HEAD again. The import
 //!    is done only on a `204` naming `(W, digest)` and a HEAD naming that snapshot with the tail
@@ -88,14 +88,11 @@ use crate::replicator::answer::ClaimDecision;
 use crate::replicator::answer::Common;
 use crate::replicator::answer::decide_claim;
 use crate::snapshotter::Outcome;
-use crate::snapshotter::Publish;
 use crate::snapshotter::Remote;
 use crate::snapshotter::Snapper;
 use crate::snapshotter::SnapshotFailure;
 use crate::snapshotter::Until;
-use crate::snapshotter::publish;
 use crate::snapshotter::transient;
-use crate::snapshotter::write_snapshot;
 use crate::transport::Transport;
 use crate::wire::Answer;
 use crate::wire::Exchange;
@@ -256,7 +253,7 @@ pub(crate) struct Imported {
     pub(crate) offset: Offset,
     pub(crate) digest: SnapshotDigest,
     pub(crate) pages: u32,
-    /// The `USS3` body's length.
+    /// The stored index and pack bytes.
     pub(crate) bytes: u64,
 }
 
@@ -721,10 +718,7 @@ fn steps(
             position: Position(0),
         },
     };
-    let mut image = File::open(&staged.image).map_err(io("open", &staged.image))?;
-    let body = staged.dir.0.join("body");
-    let (len, digest) = write_snapshot(&fields, &mut image, &body).map_err(ImportError::Publish)?;
-    drop(image);
+    let image = File::open(&staged.image).map_err(io("open", &staged.image))?;
     let remote = Remote {
         transport,
         snapper,
@@ -737,15 +731,30 @@ fn steps(
     };
     let before = remote.head().map_err(fail)?;
     check_after(&before, w, None).map_err(ImportError::NotNew)?;
-    let published = publish(&Publish {
-        remote: Remote { ..remote },
-        request_limit: crate::config::max_request_bytes().unwrap_or(u64::MAX),
-        offset: w,
-        digest,
-        body: &body,
-        len,
-    })
+    let publication = crate::snapshotter::packed::publish(
+        &remote,
+        &staged.dir.0,
+        fields,
+        staged.pages,
+        None,
+        crate::config::max_request_bytes().unwrap_or(u64::MAX),
+        |first, count| {
+            let mut bytes = vec![0; (count as usize).saturating_mul(crate::codec::PAGE)];
+            image
+                .read_exact_at(
+                    &mut bytes,
+                    u64::from(first).saturating_mul(crate::codec::PAGE as u64),
+                )
+                .map_err(crate::snapshotter::io("read", &staged.image))?;
+            Ok(bytes)
+        },
+        || Ok(()),
+        |_snapshot| Ok(()),
+    )
     .map_err(fail)?;
+    let digest = publication.snapshot.digest;
+    let len = publication.bytes;
+    let published = publication.outcome;
     match published {
         Outcome::Published { offset } if offset == w => {}
         Outcome::Published { offset } | Outcome::Superseded { offset } => {

@@ -9,7 +9,7 @@
 //! - [`segment`]: `USL1` local log segments, a header and a chain of records.
 //! - [`marker`]: the page-1 marker a generation's db file holds on disk in place of SQLite's
 //!   magic.
-//! - [`snapshot`]: `USS3` snapshot bodies, streamed between readers and writers.
+//! - [`snapshot`]: the checksummed 56-byte prefix of a `USS4` snapshot index.
 //! - [`digest`]: the producer digest of an append body and the server's snapshot digest.
 //! - [`stream`]: `USQ2` frames read out of a stream range, read by read.
 

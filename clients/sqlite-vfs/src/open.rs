@@ -55,10 +55,8 @@ pub(crate) mod table;
 
 use std::fs::File;
 use std::io::BufReader;
-use std::io::BufWriter;
 use std::io::Seek;
 use std::io::SeekFrom;
-use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -90,7 +88,6 @@ use self::table::LocalSummary;
 use self::table::OpenRow;
 use self::table::Superseded;
 use self::table::UnreachableRow;
-use crate::applier::stamp_page_one;
 use crate::codec::frame::CONTENT_TYPE;
 use crate::codec::frame::Frame;
 use crate::codec::frame::FrameError;
@@ -98,8 +95,6 @@ use crate::codec::marker;
 use crate::codec::segment::RecordBody;
 use crate::codec::segment::SegmentHeader;
 use crate::codec::snapshot::SnapshotError;
-use crate::codec::snapshot::check_file;
-use crate::codec::snapshot::read_image;
 use crate::codec::stream::FrameStream;
 use crate::codec::stream::StreamError;
 use crate::driver::Attach;
@@ -630,9 +625,8 @@ impl Fetch {
 /// server that ignored `Range`. A read after one that got no
 /// definite answer stays unsplit and waits as long as the whole body takes. A `404` sends the
 /// HEAD again, and so does a `416`, after the open's backoff and counted as a recheck. The whole
-/// file is then checked as it streams (the digest the stream names, the `USS3` header's checksum
-/// and offset) and only then installed into the db file, whose image's checksum [`read_image`]
-/// checks; an ACK record then names the
+/// file is then checked as it streams (the digest the stream names, the `USS4` header's checksum
+/// and offset) and only then installed into the db file, whose segment checksums are checked; an ACK record then names the
 /// snapshot's offset as acknowledged at the position before the log's first (the base the header
 /// names). The tail is read from there, or from the stream's start without a snapshot. Each read's
 /// frames are logged as COMMIT records with an ACK and fsynced before they are applied
@@ -1364,7 +1358,7 @@ impl Build {
     }
 
     /// Checks the downloaded snapshot body as it streams from `snapshot.body` (the digest the
-    /// HEAD named, the `USS3` header's checksum and offset) and only then installs its image into
+    /// HEAD named, the `USS4` header's checksum and offset) and only then installs its image into
     /// the db file, then names its offset acknowledged in an ACK record, so the tail is read from
     /// there. The body file is deleted once installed.
     fn install(&mut self) -> Result<(), OpenError> {
@@ -1413,28 +1407,9 @@ impl Build {
             self.building.remove_snapshot_body().map_err(local)?;
             return Ok(());
         }
-        let (header, at) = check_file(CONTENT_TYPE, &mut body, snapshot.offset, &snapshot.digest)
-            .map_err(OpenError::Snapshot)?;
-        self.timing.checked = Some(Instant::now());
-        body.seek(SeekFrom::Start(u64::try_from(at).unwrap_or(u64::MAX)))
-            .map_err(|e| OpenError::Snapshot(SnapshotError::Read(e)))?;
-        let db_path = self.building.db_path();
-        let mut out = BufWriter::new(&self.building.db);
-        read_image(&header, &mut body, &mut out).map_err(OpenError::Snapshot)?;
-        out.flush().map_err(|source| {
-            local(LocalError::Io {
-                op: "write",
-                path: db_path.clone(),
-                source,
-            })
-        })?;
-        drop(out);
-        drop(body);
-        self.timing.imaged = Some(Instant::now());
-        self.building.remove_snapshot_body().map_err(local)?;
-        stamp_page_one(&self.building.db, &db_path, self.header.lineage)
-            .map_err(|e| local(LocalError::from(e)))?;
-        self.installed_snapshot(snapshot, header.fields.epoch)
+        Err(OpenError::Snapshot(SnapshotError::Magic {
+            found: magic.to_vec(),
+        }))
     }
 
     fn installed_snapshot(&mut self, snapshot: SnapshotRef, epoch: Epoch) -> Result<(), OpenError> {

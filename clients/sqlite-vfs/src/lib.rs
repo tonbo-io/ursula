@@ -89,16 +89,17 @@
 //! Forks).
 //!
 //! Each binding opened by a host of the SQL functions has a snapshot thread: past
-//! `max(db size, 8 MiB)` of acknowledged frame bytes that thread publishes a `USS3` snapshot keyed
-//! by its stream offset and digest, and moves retention one snapshot behind. A drain's binding has
-//! none. Builds install the latest snapshot, then read the tail.
+//! `max(8 MiB, min(new, 64 MiB))` of acknowledged frame bytes, `new` the estimated dirty segment
+//! bytes, that thread publishes a packed `USS4` snapshot keyed by its stream offset and digest,
+//! and moves retention one snapshot behind. A drain's binding has none. Builds install the latest
+//! snapshot, then read the tail.
 //!
 //! Comments cite `design: <Heading>` for a heading of `docs/architecture/sqlite-vfs.md` and
 //! `extensions: <Heading>` for a heading of the extensions specification.
 //!
 //! Module map:
 //!
-//! - [`codec`]: the formats (`USQ2` frames, `USL1` log segments, `USS3` snapshot bodies, the
+//! - [`codec`]: the formats (`USQ2` frames, `USL1` log segments, `USS4` snapshot indexes, the
 //!   page-1 marker) and the digests the server checks.
 //! - `applier`: applies commits to a db file in batches of final page images, page 1 marked.
 //! - `auth`: the bearer token every request carries: the token set, or the token file.

@@ -96,14 +96,11 @@ impl Index {
             rest.extend_from_slice(&segment.crc.to_le_bytes());
         }
         rest.extend_from_slice(&self.packs.render());
-        let mut out = snapshot::encode_prefix(
-            &SnapshotHeader {
-                fields: self.fields,
-                pages: self.pages,
-                crc: crc32c::crc32c(&rest),
-            },
-            b"USS4",
-        );
+        let mut out = snapshot::encode_prefix(&SnapshotHeader {
+            fields: self.fields,
+            pages: self.pages,
+            crc: crc32c::crc32c(&rest),
+        });
         out.extend_from_slice(&rest);
         Ok(out)
     }
@@ -112,7 +109,7 @@ impl Index {
         if body.len() as u64 > ursula_headers::MAX_SNAPSHOT_BYTES {
             return Err(IndexError::Length);
         }
-        let (prefix, at) = snapshot::read_prefix_magic(body, b"USS4")?;
+        let (prefix, at) = snapshot::read_prefix(body)?;
         let rest = body.get(at..).ok_or(IndexError::Length)?;
         let found = crc32c::crc32c(rest);
         if found != prefix.crc {

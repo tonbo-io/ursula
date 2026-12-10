@@ -163,6 +163,21 @@ async fn packed_flow(
             MAX_PACKED_SNAPSHOT_BYTES
         })
     );
+    // A client sizes its pending packs from these two, so a HEAD without them is unusable.
+    assert_eq!(
+        head.max_pending_packs(),
+        Some(ursula_headers::MAX_PENDING_PACKS)
+    );
+    // Pending bytes are bounded like the snapshot: inline on a node without a cold store, as the
+    // pack state machine and its `413` have them.
+    assert_eq!(
+        head.max_pending_pack_bytes(),
+        Some(if recovery.is_some() {
+            ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES
+        } else {
+            ursula_stream::MAX_PENDING_PACK_BYTES
+        })
+    );
     let token = head.incarnation();
 
     let first = stage(&app, b"hello ").await;

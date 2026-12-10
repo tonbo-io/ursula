@@ -58,21 +58,32 @@ async function retention(path: string): Promise<{ snapshot: number | null; retai
 	return { snapshot: snapshot === null ? null : Number(snapshot), retained: Number(r.headers.get("stream-retained-offset") ?? "0") };
 }
 
-/** The length of the latest snapshot's body, from the `Content-Range` of a one-byte ranged read. */
-async function snapshotLength(path: string): Promise<number> {
+/**
+ * The latest snapshot's `USS4` index: its length, and the compressed length of each of its segments of 64 pages, as the
+ * index names them (after the 56-byte prefix, a u16 of pages per segment and a u32 segment count, then 21 bytes per
+ * segment: u32 pack, u64 offset, u32 length, u8 pages, u32 crc, little-endian).
+ */
+async function snapshotIndex(path: string): Promise<{ length: number; segments: number[] }> {
 	const head = await fetch(`${directUrl()}${path}`, { method: "HEAD" });
 	const offset = head.headers.get("stream-snapshot-offset");
 	if (offset === null) throw new Error("no snapshot");
-	const r = await fetch(`${directUrl()}${path}/snapshot/${offset}`, { headers: { range: "bytes=0-0" } });
-	await r.arrayBuffer();
+	const first = await fetch(`${directUrl()}${path}/snapshot/${offset}`, { headers: { range: "bytes=0-0" } });
+	await first.arrayBuffer();
+	expect(first.status).toBe(206);
+	const length = Number((first.headers.get("content-range") ?? "").split("/")[1]);
+	const r = await fetch(`${directUrl()}${path}/snapshot/${offset}`, { headers: { range: `bytes=0-${length - 1}` } });
+	const body = Buffer.from(await r.arrayBuffer());
 	expect(r.status).toBe(206);
-	return Number((r.headers.get("content-range") ?? "").split("/")[1]);
+	expect(body.subarray(0, 4).toString("latin1")).toBe("USS4");
+	const count = body.readUInt32LE(58);
+	const segments = Array.from({ length: count }, (_, i) => body.readUInt32LE(62 + i * 21 + 12));
+	return { length, segments };
 }
 
-/** The largest snapshot the stream's node assembles from parts, as its HEAD advertises `Ursula-Max-Snapshot-Bytes`: 1 GiB with a cold store, 32 MiB inline without one. */
-async function snapshotBound(path: string): Promise<number> {
+/** The most pack bytes a packed snapshot of the stream holds, as its HEAD advertises `Ursula-Max-Packed-Snapshot-Bytes`: 24 GiB with a cold store, 32 MiB inline without one. */
+async function packedBound(path: string): Promise<number> {
 	const r = await fetch(`${directUrl()}${path}`, { method: "HEAD" });
-	return Number(r.headers.get("ursula-max-snapshot-bytes") ?? 0);
+	return Number(r.headers.get("ursula-max-packed-snapshot-bytes") ?? 0);
 }
 
 /** Sets the model's limits: its request limit, and its snapshot limit (`cold` for a cold store's 1 GiB, `none` for no cold store). */
@@ -405,20 +416,31 @@ describe("the 0.8 core on node:sqlite", () => {
 		const second = await waitStatus(owner, (st) => (st.snapshot.offset ?? 0) > (first.snapshot.offset ?? 0) && st.snapshot.log_bytes === 0);
 		// Retention trails one snapshot behind.
 		expect(await retention(s.path)).toEqual({ snapshot: second.snapshot.offset, retained: first.snapshot.offset });
+		if (onModel()) {
+			// 120 MiB of zero pages, which compress to almost nothing, in two commits each well below the 128 MiB commit
+			// limit: a snapshot index of 480 segments and more, above 8 KiB.
+			await owner.exec("CREATE TABLE z(b); INSERT INTO z VALUES (zeroblob(62914560))");
+			await owner.exec("INSERT INTO z VALUES (zeroblob(62914560))");
+			expect((await owner.send({ synced: 60_000 })).synced).toMatchObject({ synced: true });
+			await waitStatus(owner, (st) => (st.snapshot.offset ?? 0) > (second.snapshot.offset ?? 0) && st.snapshot.log_bytes === 0, 60_000);
+		}
 		const rows = await owner.rows("SELECT x, hex(pad) AS pad FROM t ORDER BY x");
 		await owner.stop();
 		// Below retention, only the snapshot and the tail after it can build a fresh directory.
 		expect(await fromStream(s.url, "SELECT x, hex(pad) AS pad FROM t ORDER BY x")).toEqual(rows);
 		expect(await fromStream(s.url, "PRAGMA integrity_check")).toEqual([{ integrity_check: "ok" }]);
 		if (onModel()) {
-			// Under a node's 64 KiB request limit, which alone sizes the chunks, a build reads the snapshot in ranged chunks: at
-			// least two. (On the real node, the 40 MiB snapshot below reads in two chunks of its 32 MiB limit.)
-			expect(await snapshotLength(s.path)).toBeGreaterThan(65_536);
-			await modelLimits(65_536, "none");
+			// Under the model's 4 KiB request limit, the least a build reads at once, a fresh build reads the index, above 8 KiB,
+			// in three ranged reads or more, and t's segment, whose random pads do not compress, in ranged pack reads.
+			const index = await snapshotIndex(s.path);
+			expect(index.length).toBeGreaterThan(2 * 4096);
+			expect(Math.max(...index.segments)).toBeGreaterThan(4096);
+			await modelLimits(4096, "none");
 			try {
 				expect(await fromStream(s.url, "SELECT x, hex(pad) AS pad FROM t ORDER BY x")).toEqual(rows);
 				expect(await fromStream(s.url, "PRAGMA integrity_check")).toEqual([{ integrity_check: "ok" }]);
-				// A layer that strips `Range`: the build's first GET, its first snapshot read, gets the whole body as `200`.
+				// A layer that strips `Range`: the build's first GET, its first index read, gets the whole index as `200`, and the
+				// build still finishes. Only index reads have this fallback; a pack read needs its range.
 				await fault("ignore-range", 1, "GET");
 				expect(await fromStream(s.url, "SELECT x, hex(pad) AS pad FROM t ORDER BY x")).toEqual(rows);
 				await fault("ignore-range", 1, "GET");
@@ -427,7 +449,7 @@ describe("the 0.8 core on node:sqlite", () => {
 				await modelLimits(32 << 20, "none");
 			}
 		}
-	});
+	}, 240_000);
 
 	/**
 	 * An owner under a 32 KiB request limit whose snapshot body is above it, after `before` ran on the opened owner: the
@@ -441,27 +463,36 @@ describe("the 0.8 core on node:sqlite", () => {
 		await owner.exec("CREATE TABLE t(x, pad)");
 		for (let i = 1; i <= 40; i++) await owner.exec(`INSERT INTO t VALUES (${i}, randomblob(3000))`);
 		expect((await owner.send({ synced: 10_000 })).synced).toMatchObject({ synced: true });
-		// Published, with no other snapshot due after it.
-		const st = await waitStatus(owner, (st) => st.snapshot.offset !== null && st.snapshot.log_bytes <= st.snapshot.due_bytes);
+		// Published, the snapshot HEAD names, with no other snapshot due after it, as conformance.e2e.ts waits. The
+		// status reads its offset and its log bytes apart: just after a publish it can pair the old offset with the bytes
+		// after the new snapshot, so HEAD decides.
+		let st = (await owner.send({ status: true })).status as Status;
+		let named = (await retention(s.path)).snapshot;
+		for (const deadline = Date.now() + 20_000; !(st.snapshot.offset !== null && st.snapshot.offset === named && st.snapshot.log_bytes <= st.snapshot.due_bytes); ) {
+			if (Date.now() >= deadline) throw new Error(`no snapshot settled within 20 s: status ${JSON.stringify(st.snapshot)}, HEAD names ${named}`);
+			await new Promise((r) => setTimeout(r, 50));
+			st = (await owner.send({ status: true })).status as Status;
+			named = (await retention(s.path)).snapshot;
+		}
 		expect(st.reset).toBeNull();
 		return { owner, s, st };
 	}
 
-	/** It publishes in parts of the request limit, inline without a cold store or in the cold store: HEAD names it, and a fresh directory builds from it. */
+	/** It publishes its packs in batches of the request limit, inline without a cold store or in the cold store: HEAD names it, and a fresh directory builds from it. */
 	async function publishedInParts(label: string, before?: () => Promise<void>): Promise<void> {
 		const { owner, s, st } = await oversized(label, before);
 		expect(st.snapshot.error).toBeNull();
 		// An earlier snapshot may have published during the writes, retention one behind.
 		expect((await retention(s.path)).snapshot).toBe(st.snapshot.offset);
-		// Above the 32 KiB limit, so it went up in parts.
-		expect(await snapshotLength(s.path)).toBeGreaterThan(32_768);
+		// Pack bytes above the 32 KiB limit, so they went up in several batches.
+		expect((await snapshotIndex(s.path)).segments.reduce((a, b) => a + b, 0)).toBeGreaterThan(32_768);
 		const rows = await owner.rows("SELECT x, hex(pad) AS pad FROM t ORDER BY x");
 		await owner.stop();
 		expect(await fromStream(s.url, "SELECT x, hex(pad) AS pad FROM t ORDER BY x")).toEqual(rows);
 		expect(await fromStream(s.url, "PRAGMA integrity_check")).toEqual([{ integrity_check: "ok" }]);
 	}
 
-	it("publishes a snapshot body above the request limit in parts, inline without a cold store and in one with it", async () => {
+	it("publishes pack bytes above the request limit in several batches, inline without a cold store and in one with it", async () => {
 		if (!onModel()) {
 			await publishedInParts("oversized-parts");
 			return;
@@ -485,13 +516,13 @@ describe("the 0.8 core on node:sqlite", () => {
 		}
 	});
 
-	it.runIf(!onModel())("publishes a snapshot above the node's 32 MiB request limit in parts, and a fresh directory builds from it", async () => {
+	it.runIf(!onModel())("publishes pack bytes above the node's 32 MiB request limit in several batches, and a fresh directory builds from it", async () => {
 		const s = stream("large-snapshot");
 		// Due past 36 MiB of acknowledged frames: one snapshot, of a database above 32 MiB.
 		const owner = new Child(s.url, freshDir(), { URSULA_VFS_SNAPSHOT_DUE_BYTES: String(36 << 20) });
 		await owner.opened();
-		// Without a cold store the node assembles at most 32 MiB inline, below this snapshot.
-		if ((await snapshotBound(s.path)) <= 36 << 20) {
+		// Without a cold store the node holds at most 32 MiB of packs inline, below this snapshot.
+		if ((await packedBound(s.path)) <= 36 << 20) {
 			await owner.stop();
 			return;
 		}
@@ -503,15 +534,14 @@ describe("the 0.8 core on node:sqlite", () => {
 		expect(st.snapshot.error).toBeNull();
 		expect(st.reset).toBeNull();
 		expect((await retention(s.path)).snapshot).toBe(st.snapshot.offset);
-		// Above the node's 32 MiB request limit, so above the smallest request limit on the path on every
-		// leg (the node's, or a gateway's lower one): at least two parts.
-		expect(await snapshotLength(s.path)).toBeGreaterThan(32 << 20);
+		// Pack bytes above the node's 32 MiB request limit, so above the smallest request limit on the path on every leg (the
+		// node's, or a gateway's lower one): at least two batches.
+		expect((await snapshotIndex(s.path)).segments.reduce((a, b) => a + b, 0)).toBeGreaterThan(32 << 20);
 		const sql = "SELECT x, length(b) AS n, hex(substr(b, 1, 16)) AS head, hex(substr(b, -16)) AS tail FROM t ORDER BY x";
 		const rows = await owner.rows(sql);
 		expect(rows).toHaveLength(40);
 		await owner.stop();
-		// The fresh build reads the snapshot in ranges of the smallest request limit on the path, so in
-		// at least two.
+		// The fresh build reads each segment in ranges of the smallest request limit on the path.
 		expect(await fromStream(s.url, sql)).toEqual(rows);
 		expect(await fromStream(s.url, "PRAGMA integrity_check")).toEqual([{ integrity_check: "ok" }]);
 	});
