@@ -65,8 +65,8 @@ pub(crate) struct ReaderReady {
     pub(crate) cluster_id: String,
     /// The stream's token, the same way.
     pub(crate) incarnation: Incarnation,
-    /// The token the open's HEAD inherited from, if any: a HEAD after a later history event with
-    /// no write between names it again.
+    /// The token the open's HEAD inherited from, if nothing was written since that event: a HEAD
+    /// after a later history event with no write between names it again.
     pub(crate) previous_incarnation: Option<Incarnation>,
     /// The HEAD the open read named the stream closed: a reader reads a closed stream.
     pub(crate) closed: bool,
@@ -352,10 +352,15 @@ impl Opening {
     }
 }
 
-/// The token `head` names and the one its history inherited from, for a reader bound from it.
+/// The token `head` names, and the one its history inherited from while nothing was written
+/// since that event, for a reader bound from it. The reader caught up to `head`'s next offset, so
+/// with a write since, it holds bytes only the current history has, above the inherited offset: a
+/// later history of the token from before (a restore) may differ there.
 pub(super) fn tokens(head: &StreamHead) -> (Incarnation, Option<Incarnation>) {
     (
         head.incarnation(),
-        head.inherited().map(|i| i.previous_incarnation),
+        head.inherited()
+            .filter(|i| head.next_offset() <= i.offset)
+            .map(|i| i.previous_incarnation),
     )
 }

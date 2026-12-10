@@ -178,12 +178,15 @@ pub(crate) struct BindingHandle {
     pub(crate) cluster_id: String,
     /// The stream's token: the one it bound with, then the one of each re-key (design: History).
     incarnation: Mutex<Incarnation>,
-    /// A token a HEAD may still name as the one the stream was last written under although the
-    /// binding's own token is another: two history events with no write between them name the
-    /// token from before both (extensions: Snapshot Metadata on HEAD and Stream Incarnation). An
-    /// owner's is its replicator's [`crate::replicator::answer::HeadCheck::previous`], from a
-    /// re-key until a claim under the new token applies; a reader's is the one its open's HEAD
-    /// inherited from, since a reader writes nothing under its token.
+    /// A token a HEAD may still name as the one the stream was last written under, other than
+    /// the binding's own: two history events with no write between them name the token from
+    /// before both (extensions: Snapshot Metadata on HEAD and Stream Incarnation). Each holds only
+    /// while the generation's acknowledged offset is at or below what the history inherited from
+    /// it. An owner's is its replicator's [`crate::replicator::answer::HeadCheck::previous`], from
+    /// a re-key (whose HEAD test checked that offset) until a claim under the new token applies
+    /// and before anything is acknowledged under it. A reader's is the one its open's HEAD
+    /// inherited from, only when nothing was written since that event, so the reader caught up
+    /// to no byte above the inherited offset.
     previous_incarnation: Mutex<Option<Incarnation>>,
     log: Mutex<Log>,
     pending_bytes: AtomicU64,
