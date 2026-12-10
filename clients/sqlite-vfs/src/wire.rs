@@ -128,15 +128,9 @@ pub(crate) enum Target {
     SnapshotParts { offset: Offset },
     /// Every part staged under the stream's current token, discarded (`DELETE`).
     StagedParts,
-    #[cfg_attr(
-        not(any(test, feature = "model")),
-        expect(dead_code, reason = "packed client consumer arrives in PRs 10 and 12")
-    )]
+    /// Commits staged parts into pending packs.
     PackBatch,
-    #[cfg_attr(
-        not(any(test, feature = "model")),
-        expect(dead_code, reason = "packed client consumer arrives in PRs 10 and 12")
-    )]
+    /// A ranged pack read of the latest snapshot.
     Pack { offset: Offset, pack: Box<PackId> },
     #[cfg_attr(
         not(any(test, feature = "model")),

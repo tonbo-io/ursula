@@ -207,6 +207,10 @@ fn handle(root: Arc<Root>, published: Published, token: Incarnation) -> Arc<Bind
     ))
 }
 
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "the deterministic test driver panics on an unexpected state, and returns the production fill result"
+)]
 fn fill(
     server: &mut ModelServer,
     handle: &Arc<BindingHandle>,
@@ -456,7 +460,7 @@ fn corrupt_segments_and_failed_disk_writes_never_mark_pages_present() {
     let mut corrupt = bytes.clone();
     let last = corrupt.len() - 1;
     corrupt[last] ^= 1;
-    assert!(crate::lazy::decode_segment(&entry, &corrupt).is_err());
+    crate::lazy::decode_segment(&entry, &corrupt).unwrap_err();
     let changed_crc = Segment {
         crc: crc32c::crc32c(&corrupt),
         ..entry

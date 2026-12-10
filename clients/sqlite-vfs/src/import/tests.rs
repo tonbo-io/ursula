@@ -100,7 +100,10 @@ fn snapshot_image(server: &Arc<Mutex<ModelServer>>) -> (Offset, Vec<u8>) {
         let request = Request {
             range: Some(ursula_headers::ByteRange::Bounded {
                 first: segment.offset,
-                last: segment.offset + u64::from(segment.length) - 1,
+                last: segment
+                    .offset
+                    .saturating_add(u64::from(segment.length))
+                    .saturating_sub(1),
             }),
             ..Request::new(Method::Get, Target::Pack {
                 offset: snapshot.offset,

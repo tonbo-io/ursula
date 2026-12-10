@@ -533,10 +533,6 @@ pub(crate) fn publish(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the fixed read boundary, independent pack cache and confirmation callback have distinct ownership"
-)]
 pub(crate) fn publish_cached(
     remote: &Remote<'_>,
     fields: SnapshotFields,
@@ -567,10 +563,6 @@ pub(crate) fn publish_cached(
     result
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "same publication context as publish_cached, with callbacks borrowed for one attempt"
-)]
 fn publish_inner(
     remote: &Remote<'_>,
     fields: SnapshotFields,
