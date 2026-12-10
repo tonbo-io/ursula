@@ -152,6 +152,8 @@ jobs:
           export LARGE_OUT="$E2E_LOG_DIR/large.jsonl"
           mkdir -p "$E2E_LOG_DIR"
           cd clients/sqlite-ursula
+          # A run step's default shell has no pipefail: without it the tee below hides a failure.
+          set -o pipefail
           # The runner's CPU, memory, disk, network and processes once a second, and the VFS's
           # `built` lines (stderr) in vitest.log, which the summary splits per open.
           python3 test/large-sample.py sample "$E2E_LOG_DIR/samples.jsonl" &
