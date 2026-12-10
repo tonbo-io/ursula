@@ -1070,3 +1070,112 @@ fn a_checkpoint_preserves_the_low_water_of_coalesced_size_changes() {
     assert!((65..=130).all(|p| map.is_present(p)));
     assert_eq!(map.last_written[1], Position(11));
 }
+
+#[test]
+fn tail_pages_stay_present_after_catch_up_or_materialize_and_restart() {
+    use crate::driver::disk::DiskDone;
+    use crate::driver::disk::DiskJob;
+
+    for replay_from_log in [false, true] {
+        let (mut server, original, offset) = source(130, 6);
+        publish(&mut server, &original, offset, 1, None);
+        let dir = TempDir::new("tail-presence-restart");
+        let (root, lazy) = build(&mut server, &dir);
+        let mut m = lazy.m;
+        let generation = m.generation.clone();
+        let initial = crate::lazy::load_map(&generation.db(), LINEAGE)
+            .unwrap()
+            .unwrap();
+        assert!(!initial.is_present(65));
+        assert!(!initial.is_present(66));
+
+        let tail = Box::new([233; PAGE]);
+        let bytes = encode_commit(
+            CommitId {
+                lineage: LINEAGE,
+                position: Position(2),
+            },
+            &CommitRecord {
+                db_pages_after: 130,
+                pages: vec![(65, tail.clone())],
+            },
+        )
+        .unwrap();
+        let end = server.foreign_append(PATH, &bytes).unwrap();
+        if replay_from_log {
+            let position = m.log.append(&RecordBody::Commit { frame: bytes }).unwrap();
+            m.log
+                .append(&RecordBody::Ack {
+                    acked: position,
+                    acked_offset: end,
+                    log_bytes: 0,
+                })
+                .unwrap();
+            m.log.sync().unwrap();
+            drop(m);
+            m = Box::new(materialize(&generation).unwrap());
+        } else {
+            let crate::codec::frame::Decoded::Frame { frame, .. } =
+                crate::codec::frame::decode(&bytes, bytes.len() as u64).unwrap()
+            else {
+                panic!("whole tail commit");
+            };
+            let done = DiskJob::CatchUp {
+                m,
+                frames: vec![ForeignFrame {
+                    frame,
+                    end_offset: end,
+                }],
+                root: Arc::clone(&root),
+            }
+            .run();
+            let DiskDone::CaughtUp {
+                m: applied,
+                outcome,
+            } = done
+            else {
+                panic!("catch-up completion");
+            };
+            outcome.unwrap();
+            m = applied;
+        }
+        // Inspect the durable map, not the in-memory binding cache, before restarting.
+        let persisted = crate::lazy::load_map(&generation.db(), LINEAGE)
+            .unwrap()
+            .unwrap();
+        assert!(persisted.is_present(65));
+        assert!(
+            !persisted.is_present(66),
+            "an adjacent hole must still require a real fill"
+        );
+        drop(m);
+        drop(root);
+
+        let root = Arc::new(
+            Root::lock(
+                dir.path(),
+                &canonical_path("http://model/v1/stream/db").unwrap(),
+            )
+            .unwrap(),
+        );
+        let restarted = materialize(&root.current().unwrap().unwrap()).unwrap();
+        let cache = rebound(root, restarted, server.token(PATH).unwrap());
+        fill(&mut server, &cache, 1, false).unwrap();
+        let found = fs::read(cache.generation.db()).unwrap();
+        assert_eq!(&found[64 * PAGE..65 * PAGE], tail.as_slice());
+        assert_eq!(
+            &found[65 * PAGE..66 * PAGE],
+            &original[65 * PAGE..66 * PAGE]
+        );
+        assert!(
+            cache
+                .fill
+                .lock()
+                .unwrap()
+                .map
+                .as_ref()
+                .unwrap()
+                .is_present(66)
+        );
+    }
+}
