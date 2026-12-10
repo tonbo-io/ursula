@@ -119,6 +119,7 @@ pub use snapshot::BackupSnapshotError;
 pub use snapshot::StreamSnapshot;
 pub use snapshot::StreamSnapshotEntry;
 pub use snapshot::StreamSnapshotError;
+pub use snapshot::backup_snapshot_format;
 pub use snapshot::decode_backup_snapshot;
 pub use state_machine::COMMITTED_WRITE_UNIT_BYTES;
 pub use state_machine::CONSUMED_BATCH_RING;

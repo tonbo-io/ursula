@@ -85,8 +85,7 @@ pub enum BackupSnapshotError {
 /// ([`crate::restores_backup_format`]). The import route, its cold check,
 /// `ursulactl` and the simulation share this one check.
 pub fn decode_backup_snapshot(bytes: &[u8]) -> Result<StreamSnapshot, BackupSnapshotError> {
-    let BackupFormatProbe(found) =
-        crate::msgpack::decode(bytes).map_err(BackupSnapshotError::Undecodable)?;
+    let found = backup_snapshot_format(bytes).map_err(BackupSnapshotError::Undecodable)?;
     if found == Some(crate::format::RESTORED_OLDER_BACKUP_FORMAT) {
         return crate::snapshot_v5::decode(bytes).map_err(BackupSnapshotError::Undecodable);
     }
@@ -94,10 +93,18 @@ pub fn decode_backup_snapshot(bytes: &[u8]) -> Result<StreamSnapshot, BackupSnap
     crate::msgpack::decode(bytes).map_err(BackupSnapshotError::Undecodable)
 }
 
-/// The backup format of a group object of any backup format: the first
-/// element of the array of backup format 5 and later, the `format_epoch`
-/// entry of the map of backup formats up to 4, `None` for a map without
-/// one (Ursula 0.5.x). It skips the rest of the document unread.
+/// The backup format a group object of any backup format declares: the
+/// first element of the array of backup format 5 and later, the
+/// `format_epoch` entry of the map of backup formats up to 4, `None` for a
+/// map without one (Ursula 0.5.x). It reads that one field and skips the
+/// rest of the document unread. `ursulactl` compares it with the manifest's
+/// `format_version`, which a format-5 group decoded into this format no
+/// longer shows.
+pub fn backup_snapshot_format(bytes: &[u8]) -> Result<Option<u32>, crate::msgpack::DecodeError> {
+    let BackupFormatProbe(found) = crate::msgpack::decode(bytes)?;
+    Ok(found)
+}
+
 struct BackupFormatProbe(Option<u32>);
 
 impl<'de> Deserialize<'de> for BackupFormatProbe {
