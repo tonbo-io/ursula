@@ -67,7 +67,11 @@ impl Transport for HttpTransport {
     fn send(&self, request: &Request, attempt: Attempt) -> Exchange {
         let url = format!("{}{}", self.url, request.target.suffix());
         let agent = match request.target {
-            Target::Snapshot { .. } | Target::SnapshotParts { .. } => bulk_agent(),
+            Target::Snapshot { .. }
+            | Target::SnapshotParts { .. }
+            | Target::PackBatch
+            | Target::Pack { .. }
+            | Target::ImmutablePack(_) => bulk_agent(),
             Target::Stream
             | Target::Read { .. }
             | Target::Retention { .. }

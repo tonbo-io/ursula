@@ -1,4 +1,4 @@
-//! A model of the Ursula 0.8 server, written from the text of the base protocol and the Ursula
+//! A model of the Ursula 0.12 server, written from the text of the base protocol and the Ursula
 //! extensions: an oracle for the client, independent of the server's code. It shares only
 //! `ursula_headers`, so header syntax cannot drift between the two, while the evaluation of every
 //! row is this model's own reading of the contract.
@@ -15,7 +15,7 @@
 //! `429` bound per stream id, `DELETE {stream}/snapshot/parts`, and the `503` of a second commit or
 //! discard of one stream incarnation, scripted), monotonic retention, every refusal with the
 //! server's error body and its code (extensions: Error Bodies), and scripted faults, which answer
-//! as the layer they stand for. Out of scope: immutable reads, the timing of answers before the
+//! as the layer they stand for. Packed snapshots, pending-pack expiry and immutable pack reads follow Section 2.6. Out of scope: immutable stream reads, the timing of answers before the
 //! body, the producer cap, SSE and JSON streams.
 //!
 //! Requests come in through [`ModelServer::exchange`] (with faults) or [`ModelServer::handle`]
@@ -31,6 +31,7 @@
 
 pub(crate) mod faults;
 pub mod http;
+mod packs;
 pub(crate) mod producer;
 pub(crate) mod stream;
 
@@ -251,6 +252,7 @@ pub(crate) struct ModelServer {
     parts: BTreeMap<String, StagedPart>,
     /// The parts staged so far: every id is minted once.
     minted: u64,
+    released: Vec<packs::Released>,
     /// Snapshot `PUT`s held by the HTTP front (`/__model/hold`).
     hold: Hold,
 }
@@ -290,6 +292,7 @@ impl ModelServer {
             faults: Faults::default(),
             parts: BTreeMap::new(),
             minted: 0,
+            released: Vec::new(),
             hold: Hold::Off,
         };
         server.history = server.draw_history();
@@ -317,6 +320,7 @@ impl ModelServer {
     /// Moves the clock forward.
     pub(crate) fn advance(&mut self, ms: u64) {
         self.clock_ms = self.clock_ms.saturating_add(ms);
+        self.sweep_packs();
     }
 
     pub(crate) fn limits(&self) -> Limits {
@@ -476,9 +480,31 @@ impl ModelServer {
     /// Deletes the stream. A create at its path later starts a new incarnation.
     /// Its staged parts go with it: the model knows every incarnation it staged parts for.
     pub(crate) fn delete(&mut self, path: &str) -> Result<(), ModelError> {
-        self.streams
+        let stream = self
+            .streams
             .remove(path)
             .ok_or_else(|| ModelError::NoStream(path.to_owned()))?;
+        let delete_at_ms = self
+            .clock_ms
+            .saturating_add(ursula_headers::SNAPSHOT_RELEASE_GRACE_MS);
+        if let Some(snapshot) = stream.snapshot {
+            self.released.extend(
+                snapshot
+                    .packs
+                    .into_values()
+                    .map(|body| packs::Released { body, delete_at_ms }),
+            );
+        }
+        self.released.extend(
+            stream
+                .packs
+                .pending
+                .into_values()
+                .map(|pack| packs::Released {
+                    body: pack.body,
+                    delete_at_ms,
+                }),
+        );
         self.parts.retain(|_, part| part.path != path);
         Ok(())
     }
@@ -557,11 +583,24 @@ impl ModelServer {
         if request.method.has_body() && len > self.limits.max_request_bytes {
             return self.too_large();
         }
-        match (request.method, request.target) {
+        self.sweep_packs();
+        match (request.method, request.target.clone()) {
             (Method::Head, Target::Stream) => self.head(path),
             (Method::Put, Target::Stream) => self.create(path, request),
             (Method::Post, Target::Stream) => self.append(path, request),
             (Method::Get, Target::Read { from, .. }) => self.read(path, request, from),
+            (Method::Put, Target::PackBatch) => self.pack_batch(path, request),
+            (
+                Method::Get | Method::Head,
+                target @ (Target::Pack { .. } | Target::ImmutablePack(_)),
+            ) => self.pack_read(path, request, &target, ranges),
+            (Method::Put, Target::Snapshot { offset }) if request.packed.is_some() => self
+                .packed_commit(
+                    path,
+                    request,
+                    offset,
+                    *request.packed.as_deref().expect("guard checked"),
+                ),
             (Method::Put, Target::Snapshot { offset }) => match request.parts.as_deref() {
                 Some(commit) => self.commit_parts(path, request, offset, *commit),
                 None => self.publish(path, request, offset),
@@ -613,14 +652,11 @@ impl ModelServer {
         .with_closed(stream.closed)
         .with_snapshot(stream.snapshot.as_ref().map(|s| s.snapshot))
         .expect("a published snapshot is at most the tail")
-        .with_max_snapshot_bytes(Some(
-            self.limits
-                .max_snapshot_bytes
-                .unwrap_or(ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES),
-        ))
+        .with_max_snapshot_bytes(Some(self.batch_limit()))
         .with_inherited(stream.inherited(self.history))
         .expect("the inherited offset is at most the tail, under another token");
-        head.render(answer.emit());
+        head.with_max_packed_snapshot_bytes(Some(self.packed_limit()))
+            .render(answer.emit());
         answer.header(CONTENT_TYPE, stream.content_type.clone());
         answer
     }
@@ -806,6 +842,7 @@ impl ModelServer {
     /// After the model's own checks of the body, in the server's order: `410` below retention,
     /// `409` beyond the tail, then the latest snapshot, each naming `Stream-Next-Offset`.
     fn publish(&mut self, path: &str, request: &Request, offset: Offset) -> RawAnswer {
+        let now = self.clock_ms;
         let history = self.history;
         let stream = match self.stream(path, request) {
             Ok(stream) => stream,
@@ -828,6 +865,7 @@ impl ModelServer {
             return refused;
         }
         let published = SnapshotRef { offset, digest };
+        let mut released = Vec::new();
         let answer = match &stream.snapshot {
             Some(latest)
                 if latest.snapshot.offset > offset
@@ -841,11 +879,16 @@ impl ModelServer {
             }
             _ => {
                 if stream.snapshot.as_ref().map(|s| s.snapshot) != Some(published) {
-                    stream.snapshot = Some(Snapshot {
-                        snapshot: published,
-                        content_type: content_type.clone(),
-                        body: Arc::clone(&request.body),
-                    });
+                    released = packs::replace_snapshot(
+                        stream,
+                        Snapshot {
+                            snapshot: published,
+                            content_type: content_type.clone(),
+                            body: Arc::clone(&request.body),
+                            packs: BTreeMap::new(),
+                        },
+                        now,
+                    );
                 }
                 SnapshotPublishAnswer::Published {
                     snapshot: published,
@@ -853,6 +896,7 @@ impl ModelServer {
                 }
             }
         };
+        self.released.extend(released);
         publish_answer(&answer)
     }
 
@@ -878,17 +922,15 @@ impl ModelServer {
             },
         );
         let len = u64::try_from(request.body.len()).unwrap_or(u64::MAX);
-        let staged_limit = if self.limits.max_snapshot_bytes.is_none() {
-            self.limits
-                .max_staged_bytes
-                .min(ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES)
-        } else {
+        let staged_bound = if self.limits.max_snapshot_bytes.is_some() {
             self.limits.max_staged_bytes
+        } else {
+            self.limits.max_staged_bytes.min(self.packed_limit())
         };
         let over = if count >= self.limits.max_staged_parts {
             Some(StagedPartsLimit::Parts(self.limits.max_staged_parts))
-        } else if bytes.saturating_add(len) > staged_limit {
-            Some(StagedPartsLimit::Bytes(staged_limit))
+        } else if bytes.saturating_add(len) > staged_bound {
+            Some(StagedPartsLimit::Bytes(staged_bound))
         } else {
             None
         };
@@ -963,10 +1005,7 @@ impl ModelServer {
         offset: Offset,
         commit: PartsCommit,
     ) -> RawAnswer {
-        let max_snapshot = self
-            .limits
-            .max_snapshot_bytes
-            .unwrap_or(ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES);
+        let max_snapshot = self.batch_limit();
         self.sweep_parts();
         let history = self.history;
         let ours = SnapshotRef {
@@ -1032,11 +1071,16 @@ impl ModelServer {
         let Some(stream) = self.streams.get_mut(path) else {
             return refusal(404, ErrorCode::StreamNotFound);
         };
-        stream.snapshot = Some(Snapshot {
-            snapshot: ours,
-            content_type,
-            body: assembled,
-        });
+        self.released.extend(packs::replace_snapshot(
+            stream,
+            Snapshot {
+                snapshot: ours,
+                content_type,
+                body: assembled,
+                packs: BTreeMap::new(),
+            },
+            self.clock_ms,
+        ));
         publish_answer(&SnapshotPublishAnswer::Published {
             snapshot: ours,
             incarnation: token,
@@ -1103,6 +1147,12 @@ impl ModelServer {
             up_to_date: offset == stream.tail(),
         }
         .render(answer.emit());
+        if !snapshot.packs.is_empty() {
+            answer.header(
+                names::STREAM_SNAPSHOT_PACKS,
+                snapshot.packs.len().to_string(),
+            );
+        }
         answer.header(CONTENT_TYPE, snapshot.content_type.clone());
         answer.body = body.to_vec();
         answer

@@ -1894,7 +1894,7 @@ fn inline_parts_are_swept_after_a_day() {
     world.server().advance(super::PART_GRACE_MS - 1);
     assert_eq!(world.server().staged_parts(), 1);
     world.server().advance(1);
-    let swept = world.send(&commit(token, 64, &[part], digest_of(b"x")));
+    let swept = world.send(&commit(token, 65, &[part], digest_of(b"x")));
     assert_eq!(swept.status, 400, "swept");
     assert_eq!(world.server().staged_parts(), 0);
     for (refusal, code, outcome) in [

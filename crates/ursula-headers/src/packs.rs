@@ -36,6 +36,15 @@ use crate::value::parse_decimal;
 /// of `Stream-Snapshot-Packs`.
 pub const MAX_SNAPSHOT_PACKS: u32 = 4096;
 
+/// Pending packs expire one day after their batch (extensions Section 2.6).
+pub const PENDING_PACK_TTL_MS: u64 = 86_400_000;
+/// Consumed keys retained before folding their times into the admission floor.
+pub const CONSUMED_BATCH_RING: usize = 1024;
+/// New parts must be strictly newer than the forgotten-key floor plus this margin.
+pub const PACK_BATCH_FLOOR_MARGIN_MS: u64 = 300_000;
+/// Released snapshot objects stay available to already planned reads for this long.
+pub const SNAPSHOT_RELEASE_GRACE_MS: u64 = 300_000;
+
 /// The longest pack id, in bytes.
 pub const PACK_ID_MAX_BYTES: usize = 64;
 
