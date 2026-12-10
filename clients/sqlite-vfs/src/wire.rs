@@ -243,6 +243,8 @@ pub(crate) struct Request {
     /// `Range` of a snapshot read: a server answers these bytes (`206`), or the whole body
     /// (`200`) when it ignores `Range`.
     pub(crate) range: Option<ByteRange>,
+    /// Fetch a snapshot range in sub-ranges of this size. Transport-local, never sent.
+    pub(crate) split: Option<u64>,
 }
 
 /// Which part of a snapshot a read asks for.
@@ -292,6 +294,7 @@ impl Request {
             body: Arc::from(Vec::new()),
             answer_bytes: 0,
             range: None,
+            split: None,
         }
     }
 
@@ -316,7 +319,7 @@ impl Request {
     }
 
     /// A read of `part` of the snapshot at `offset`, under the precondition `incarnation`: the
-    /// one request every snapshot read sends.
+    /// machine request of a snapshot read, optionally split by the transport after ranges are proven.
     pub(crate) fn snapshot_read(
         offset: Offset,
         incarnation: Incarnation,
@@ -404,6 +407,7 @@ impl Request {
             body: Arc::from(body),
             answer_bytes: 0,
             range,
+            split: None,
         })
     }
 }
@@ -477,6 +481,8 @@ pub(crate) struct Answer {
     pub(crate) retry_after: Option<Duration>,
     pub(crate) location: Option<String>,
     pub(crate) content_type: Option<String>,
+    /// The resource validator, retained when split snapshot answers are compared.
+    pub(crate) etag: Option<String>,
     pub(crate) body: Vec<u8>,
 }
 
@@ -584,6 +590,7 @@ where
             .map(Duration::from_secs),
         location: plain(LOCATION).map(str::to_owned),
         content_type: plain(CONTENT_TYPE).map(str::to_owned),
+        etag: plain("etag").map(str::to_owned),
         body,
     }
 }

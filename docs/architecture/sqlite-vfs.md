@@ -577,8 +577,7 @@ of the durable acknowledged position the `410` rule compares with.
   when the body is too large. An attempt a `401` failed starts again at once when the bearer token
   changes ([Transport](#transport)). Requests carry the binding's current token, so snapshots go on
   after a re-key.
-- **Builds** read a snapshot in byte ranges sized from HEAD's limit, and a chunk that does not
-  continue the download restarts the build.
+- **Builds** read the first snapshot range at HEAD's request limit, clamped between 4 KiB and 32 MiB. After an answer proves ranges and names the total, each next machine read covers up to 32 MiB, fetched as request-limit-sized sub-ranges with at most four in flight. The machine keeps one read in flight and writes each chunk before requesting the next. Sub-answers merge only when every answer is a contiguous `206` naming the same total, snapshot offset and digest, stream incarnation and ETag; the merged body covers their union and keeps the first answer's other headers. Otherwise the first non-conforming answer goes back unchanged, or the attempt is lost if any sub-request got no answer (`NotSent` only when all were unsent). A retry stays a single request sized from HEAD's limit and waits for a whole snapshot body, so a server that strips `Range` still works. A chunk that does not continue the download restarts the build; the streamed digest check is unchanged.
 
 Tests:
 
@@ -600,16 +599,14 @@ Tests:
 - Backoff: `snapshotter.rs` `failures_double_the_wait_up_to_their_kinds_limit`,
   `a_failure_holds_the_next_attempt_back_until_its_wait_ends_or_the_database_shrinks`,
   `a_token_change_brings_an_attempt_a_401_failed_forward`.
-- Ranged builds: `driver/tests.rs` `a_build_reads_the_snapshot_in_chunks_of_the_request_limit`,
-  `a_chunk_that_does_not_continue_the_download_restarts_the_build`,
-  `a_whole_body_answer_to_a_ranged_read_installs_it`,
-  `a_416_on_every_chunk_ends_the_build_after_its_rechecks`.
+- Ranged builds: `driver/tests.rs` `split_and_unsplit_snapshot_downloads_install_the_same_database`, `a_nonconforming_split_answer_restarts_the_build`, `a_whole_body_answer_to_a_ranged_read_installs_it`, `a_lost_snapshot_read_retries_unsplit_with_the_whole_body_allowance` and `a_416_on_every_chunk_ends_the_build_after_its_rechecks`.
 - The body: `codec/snapshot/tests.rs` `every_header_bit_flip_is_refused`,
   `a_streamed_body_checks_its_digest_header_and_offset`, and `codec/vectors/mod.rs`
   `the_snapshot_header_is_frozen`.
 
 ### Transport
 
+- The driver routes every machine request through `transport::send`, which expands split snapshot reads for both HTTP and model transports. The shared `send_all` helper sends independent `(Request, Attempt)` pairs on at most four scoped threads and returns their exchanges in input order. These threads call the transport directly, without using or waiting on the driver's lane queues; the model holds its server mutex only for an exchange. Each sub-range has its own size-based answer allowance and time limits. The open keeps only one machine chunk outstanding, at most 32 MiB of requested snapshot bytes.
 - One attempt of a request is a blocking HTTP/1.1 request through ureq with rustls
   (`transport/http.rs`). Appends, claims, reads and HEADs share one agent that keeps a connection
   90 s after its last request (`URSULA_VFS_IDLE_MS`), snapshot transfers use another. Both keep up
