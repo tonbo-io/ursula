@@ -286,7 +286,7 @@ impl World {
             let Delivered::Answered { answer, .. } = delivered else {
                 panic!("the other deployment answers");
             };
-            return Exchange::Answered(Box::new(answer.parse(request)));
+            return answer.received(request);
         }
         let delivered = self.server.exchange(PATH, request);
         if request.method == Method::Head {
@@ -304,7 +304,7 @@ impl World {
                 if let Some(rewrite) = &mut self.rewrite {
                     rewrite(request, &mut answer);
                 }
-                Exchange::Answered(Box::new(answer.parse(request)))
+                answer.received(request)
             }
             Delivered::Unreachable => Exchange::NoAnswer(NoAnswer::NotSent {
                 reason: "unreachable".to_owned(),
@@ -2220,9 +2220,9 @@ fn split_and_unsplit_snapshot_downloads_install_the_same_database() {
 }
 
 // A sub-answer that names another range, snapshot, incarnation or validator cannot be merged:
-// the original sub-answer restarts the build through the existing download-broke path.
+// an invalid range retries unsplit without reading its body; another identity restarts the build.
 #[test]
-fn a_nonconforming_split_answer_restarts_the_build() {
+fn a_nonconforming_split_answer_uses_retry_or_restart() {
     for changed in [
         "content-range",
         "stream-snapshot-digest",
@@ -2290,7 +2290,7 @@ fn a_nonconforming_split_answer_restarts_the_build() {
         assert_eq!(&starts[..3], &[0, 4096, 8192], "{changed}: {starts:?}");
         assert_eq!(
             starts.iter().filter(|&&at| at == 0).count(),
-            2,
+            if changed == "content-range" { 1 } else { 2 },
             "{changed}: {starts:?}"
         );
         let heads = w
@@ -2299,64 +2299,124 @@ fn a_nonconforming_split_answer_restarts_the_build() {
             .filter(|s| s.core == c && s.request.method == Method::Head)
             .count();
         assert_eq!(
-            heads, 3,
-            "{changed}: the open's HEAD, the build's and the restarted build's"
+            heads,
+            if changed == "content-range" { 2 } else { 3 },
+            "{changed}: an invalid range retries unsplit; another identity restarts"
         );
     }
 }
 
-// A server that ignores `Range` answers `200` with the whole body: the build installs it at
-// once, at the first read or after chunks were downloaded.
+// An unsplit read can install a whole body. If a layer starts ignoring Range after support was
+// proved, several oversized sub-answers remain bounded and Lost, then one unsplit retry installs
+// the whole body. A lying 206 with excess bytes is also bounded before the split can merge.
 #[test]
 fn a_whole_body_answer_to_a_ranged_read_installs_it() {
-    for after_chunks in [0, 1] {
+    for (after_first, partial_status) in [(false, 200), (true, 200), (true, 206)] {
         let dir = TempDir::new("driver-chunk-ignored");
         let owner = TempDir::new("driver-chunk-ignored-owner");
         let mut w = World::new();
         let expected = chunked_snapshot(&mut w, owner.path());
+        let spec = chunked_spec(&mut w, dir.path());
+        let mut limits = w.server.limits();
+        limits.max_snapshot_bytes = Some(1 << 30);
+        w.server.set_limits(limits);
+        let oversized = Rc::new(Cell::new(0));
+        let observed = Rc::clone(&oversized);
+        w.rewrite = Some(Box::new(move |request, raw| {
+            let Some(limit) = request.answer_limit else {
+                return;
+            };
+            assert_eq!(
+                raw.status, 200,
+                "every split sub-request gets the whole body"
+            );
+            assert!(raw.body.len() as u64 > limit);
+            if partial_status == 206 {
+                raw.status = 206;
+                let Some(ursula_headers::ByteRange::Bounded { first, last }) = request.range else {
+                    panic!("the split has a bounded range");
+                };
+                raw.header(
+                    "content-range",
+                    format!("bytes {first}-{last}/{}", raw.body.len()),
+                );
+            }
+            // This is the reader used by both transports. A 200 consumes no body; a matching
+            // 206 reads its limit plus one stack byte, never buffering the rest of the snapshot.
+            let head = crate::wire::parse_answer(
+                request,
+                raw.status,
+                raw.headers
+                    .iter()
+                    .map(|(name, value)| (*name, value.as_bytes())),
+                Vec::new(),
+            );
+            let mut body = std::io::Cursor::new(raw.body.as_slice());
+            let received = crate::transport::read_split_answer(request, head, limit, &mut body);
+            assert!(matches!(
+                received,
+                Exchange::NoAnswer(NoAnswer::Lost { .. })
+            ));
+            assert_eq!(
+                body.position(),
+                if partial_status == 200 { 0 } else { limit + 1 }
+            );
+            observed.set(observed.get() + 1);
+        }));
         let c = w.core();
         let open = OpenId(w.id());
-        if after_chunks == 0 {
-            w.server.inject(Scripted {
-                method: Some(Method::Get),
-                fault: Fault::IgnoreRange,
-                times: 1,
-            });
-            let now = w.now;
-            let spec = chunked_spec(&mut w, dir.path());
-            let ios = w.c(c).open(open, spec, now);
-            w.queue_ios(c, ios);
-        } else {
+        if after_first {
             w.hold = Some(|job| matches!(job, DiskJob::Download { .. }));
-            let now = w.now;
-            let spec = chunked_spec(&mut w, dir.path());
-            let ios = w.c(c).open(open, spec, now);
-            w.queue_ios(c, ios);
-            // Each chunk's disk job runs alone, so the fault meets the read after the last.
-            for _ in 0..after_chunks {
-                w.deliver();
-                let (core, DiskIo { id, job }) = w.held.pop().unwrap();
-                let done = job.run();
-                let now = w.now;
-                let ios = w.c(core).disk_done(id, done, now);
-                w.queue_ios(core, ios);
-            }
-            w.hold = None;
+        } else {
             w.server.inject(Scripted {
                 method: Some(Method::Get),
                 fault: Fault::IgnoreRange,
-                times: 1,
+                times: u32::MAX,
             });
+        }
+        let now = w.now;
+        let ios = w.c(c).open(open, spec, now);
+        w.queue_ios(c, ios);
+        if after_first {
             w.deliver();
+            assert_eq!(w.held.len(), 1, "the first answer proved ranges");
+            w.server.inject(Scripted {
+                method: Some(Method::Get),
+                fault: Fault::IgnoreRange,
+                times: u32::MAX,
+            });
+            w.release_held();
         }
         w.run_for(1_000);
         let bound = w.c(c).take_opened(open).unwrap().unwrap();
         assert_eq!(
-            std::fs::read(bound.handle.generation.db()).unwrap(),
+            db_bytes(&bound),
             on_disk(bound.handle.generation.lineage, expected)
         );
-        let ranges = snapshot_ranges(&w, c);
-        assert_eq!(ranges.len() == 1, after_chunks == 0, "{ranges:?}");
+        let reads: Vec<_> = w
+            .sent
+            .iter()
+            .filter(|s| s.core == c && matches!(s.request.target, Target::Snapshot { .. }))
+            .map(|s| &s.request)
+            .collect();
+        if after_first {
+            assert!(
+                oversized.get() >= 4,
+                "several sub-requests were refused before buffering whole bodies"
+            );
+            let retries: Vec<_> = reads.iter().filter(|r| r.answer_bytes == 1 << 30).collect();
+            assert_eq!(
+                retries.len(),
+                1,
+                "one whole-body retry completes the download"
+            );
+            assert_eq!(retries[0].answer_limit, None);
+            assert_eq!(retries[0].split, None);
+            assert!(reads.iter().filter_map(|r| r.answer_limit).sum::<u64>() <= 32 << 20);
+        } else {
+            assert_eq!(oversized.get(), 0);
+            assert_eq!(reads.len(), 1);
+        }
     }
 }
 

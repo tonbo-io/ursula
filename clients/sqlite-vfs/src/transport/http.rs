@@ -108,8 +108,26 @@ impl Transport for HttpTransport {
         };
         // A header read of a server that ignores `Range` (`200`, the whole body) keeps the header
         // alone and reads no more: the connection, its body unread, is dropped rather than pooled.
-        // A `206` body is read whole.
+        // Split sub-answers instead require their exact range and cap buffering at its length;
+        // a 200 or overflow is Lost, and only the subsequent unsplit retry can read a whole body.
         let status = response.status().as_u16();
+        if let Some(limit) = request.answer_limit {
+            let answer = parse_answer(
+                request,
+                status,
+                response
+                    .headers()
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_bytes())),
+                Vec::new(),
+            );
+            return crate::transport::read_split_answer(
+                request,
+                answer,
+                limit,
+                response.body_mut().as_reader(),
+            );
+        }
         let read = match request.whole_answer_cut().filter(|_| status == 200) {
             Some(n) => {
                 let mut head = Vec::new();

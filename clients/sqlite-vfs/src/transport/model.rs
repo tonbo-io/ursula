@@ -46,9 +46,7 @@ impl Transport for ModelTransport {
             .unwrap_or_else(PoisonError::into_inner)
             .exchange(&self.path, request);
         match delivered {
-            Delivered::Answered { answer, .. } => {
-                Exchange::Answered(Box::new(answer.parse(request)))
-            }
+            Delivered::Answered { answer, .. } => answer.received(request),
             Delivered::Unreachable => Exchange::NoAnswer(NoAnswer::NotSent {
                 reason: "unreachable (scripted)".to_owned(),
             }),

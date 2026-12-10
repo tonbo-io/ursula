@@ -623,7 +623,9 @@ impl Fetch {
 /// read starts. Every `206` must continue where the file ends, name the same total length and
 /// name the snapshot the HEAD named; anything else deletes the `.tmp` and starts over from the
 /// HEAD. The transport merges sub-answers only when their snapshot, incarnation and ETag match.
-/// A `200` is the whole body, from a server that ignored `Range`. A read after one that got no
+/// A split sub-answer buffers at most its range length: a whole-body `200`, invalid range or
+/// overflowing body is lost, so only an unsplit read can receive a whole-body `200` from a
+/// server that ignored `Range`. A read after one that got no
 /// definite answer stays unsplit and waits as long as the whole body takes. A `404` sends the
 /// HEAD again, and so does a `416`, after the open's backoff and counted as a recheck. The whole
 /// file is then checked as it streams (the digest the stream names, the `USS3` header's checksum

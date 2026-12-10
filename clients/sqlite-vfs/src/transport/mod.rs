@@ -6,6 +6,8 @@
 //! sub-ranges on at most four scoped threads and keeps their exchanges in input order. Only
 //! contiguous `206` answers naming the same snapshot, incarnation, total and ETag merge; otherwise
 //! the machine sees the first non-conforming answer, or a lost attempt if any answer is missing.
+//! Each sub-answer has a hard buffer bound equal to its range: a whole body or an invalid range
+//! is lost before reading its body, and excess bytes lose the attempt after a one-byte probe.
 //!
 //! Module map:
 //!
@@ -17,9 +19,12 @@ pub(crate) mod http;
 #[cfg(any(test, feature = "model"))]
 pub(crate) mod model;
 
+use std::io::Read;
+
 use ursula_headers::ByteRange;
 use ursula_headers::ByteSpan;
 
+use crate::wire::Answer;
 use crate::wire::Exchange;
 use crate::wire::Method;
 use crate::wire::NoAnswer;
@@ -154,6 +159,7 @@ pub(crate) fn split_requests(
             last: end,
         });
         part.answer_bytes = end.saturating_sub(at).saturating_add(1);
+        part.answer_limit = Some(part.answer_bytes);
         part.split = None;
         requests.push((part, attempt));
         let Some(next) = end.checked_add(1) else {
@@ -162,6 +168,48 @@ pub(crate) fn split_requests(
         at = next;
     }
     Some(requests)
+}
+
+/// Reads a split sub-answer at the transport boundary. A whole-body answer or a `206` for
+/// another range is lost without reading its body. A matching range buffers at most `limit`
+/// bytes, then probes for overflow with one stack byte. Only an unsplit retry can read a whole
+/// snapshot, so fan-out cannot multiply its memory use when a layer starts ignoring `Range`.
+/// HTTP and the model use this same reader; receiving a response never proves NotSent.
+pub(crate) fn read_split_answer(
+    request: &Request,
+    mut answer: Answer,
+    limit: u64,
+    mut body: impl Read,
+) -> Exchange {
+    let matches_range = matches!(&answer.typed,
+        Ok(Typed::SnapshotRead { range: Some(span), .. })
+            if request.range == Some(ByteRange::Bounded { first: span.first(), last: span.last() })
+                && span.len() == limit
+    );
+    if answer.status != 206 || !matches_range {
+        return lost();
+    }
+    let Ok(capacity) = usize::try_from(limit) else {
+        return lost();
+    };
+    let mut bytes = Vec::with_capacity(capacity);
+    let read = body.by_ref().take(limit).read_to_end(&mut bytes);
+    if let Err(error) = read {
+        return Exchange::NoAnswer(NoAnswer::Lost {
+            reason: format!("the split answer's body broke off: {error}"),
+        });
+    }
+    let mut extra = [0_u8; 1];
+    match body.read(&mut extra) {
+        Ok(0) => {
+            answer.body = bytes;
+            Exchange::Answered(Box::new(answer))
+        }
+        Ok(_) => lost(),
+        Err(error) => Exchange::NoAnswer(NoAnswer::Lost {
+            reason: format!("the split answer's body broke off: {error}"),
+        }),
+    }
 }
 
 /// Coalesces only exact, contiguous partial answers of the same snapshot, incarnation and
