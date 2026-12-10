@@ -1653,6 +1653,85 @@ fn an_owner_closed_with_a_fill_disk_job_out_reopens_at_once() {
     assert!(reopened.handle.holds_root());
 }
 
+/// A demand read of a segment whose earlier demand timed out while its disk job was out (a
+/// tombstone) waits for that job, sending nothing of its own, and is served by its result: the
+/// read gets no error for a condition that clears when the job returns.
+#[test]
+fn a_demand_behind_a_tombstone_is_served_when_its_disk_job_returns() {
+    use crate::driver::BindingId;
+    use crate::driver::Io;
+    use crate::driver::core::Core;
+    use crate::driver::disk::DiskDone;
+
+    let (mut server, image, offset) = source(65, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("demand-behind-tombstone");
+    let (root, lazy) = build(&mut server, &dir);
+    let handle = handle(root, lazy, server.token(PATH).unwrap());
+    let binding = BindingId(1);
+    let mut core = Core::new([1; 32]);
+    core.adopt_reader(binding, Arc::clone(&handle));
+    let (send, recv) = std::sync::mpsc::channel();
+    let mut ios = core.fetch_page(
+        binding,
+        Arc::clone(&handle),
+        Arc::from("http://model/v1/stream/db"),
+        1,
+        send,
+        0,
+    );
+    let disk = loop {
+        let io = ios.pop().expect("demand fill work");
+        match io {
+            Io::Http(http) => ios.extend(core.completed(
+                http.id,
+                server.handle(PATH, &http.request).received(&http.request),
+                0,
+            )),
+            Io::Disk(disk) => break disk,
+        }
+    };
+    assert!(core.tick(30_000).is_empty());
+    assert!(matches!(
+        recv.recv().unwrap(),
+        Err(FetchError::Unavailable(_))
+    ));
+    let (send, recv) = std::sync::mpsc::channel();
+    assert!(
+        core.fetch_page(
+            binding,
+            Arc::clone(&handle),
+            Arc::from("http://model/v1/stream/db"),
+            1,
+            send,
+            30_001
+        )
+        .is_empty(),
+        "the demand sends nothing while the tombstone's job is out"
+    );
+    assert!(recv.try_recv().is_err(), "it waits for the job");
+    let done = disk.job.run();
+    assert!(matches!(&done, DiskDone::Filled(Ok(()))));
+    assert!(
+        core.disk_done(disk.id, done, 30_002).is_empty(),
+        "the job's result answers the demand"
+    );
+    assert_eq!(recv.recv().unwrap(), Ok(()));
+    assert!(
+        handle
+            .fill
+            .lock()
+            .unwrap()
+            .map
+            .as_ref()
+            .unwrap()
+            .is_present(65)
+    );
+    let found = fs::read(handle.generation.db()).unwrap();
+    assert_eq!(&found[64 * PAGE..65 * PAGE], &image[64 * PAGE..65 * PAGE]);
+    assert_eq!(core.next_deadline(), None, "no Fill remains");
+}
+
 /// V4 also covers a disk job whose demand Fill no longer exists: the deadline drops the Fill,
 /// the disk tombstone survives cancellation, and once retired the job refuses to write.
 #[test]
