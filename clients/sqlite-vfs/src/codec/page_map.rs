@@ -256,7 +256,13 @@ impl PageMap {
     /// Temp file in the target directory, fsync, atomic replace, then directory fsync.
     /// The caller serializes map writers for this generation.
     pub fn write_atomic(&self, path: &Path) -> Result<(), PageMapError> {
-        let bytes = self.encode()?;
+        Self::write_encoded(&self.encode()?, path)
+    }
+
+    /// Writes `bytes`, an [`encode`](Self::encode)d map, to `path` atomically: a synced temp file
+    /// renamed over it, then the directory synced. Callers encode under the lock that guards the
+    /// map and write without it.
+    pub fn write_encoded(bytes: &[u8], path: &Path) -> Result<(), PageMapError> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -268,7 +274,7 @@ impl PageMap {
             .create_new(true)
             .open(&temp)?;
         let result = (|| -> io::Result<()> {
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
             std::fs::rename(&temp, path)?;
             crate::config::abort_at(crate::config::Step::MapRenamed);

@@ -876,6 +876,12 @@ unsafe fn x_write(
             Some(bytes) => fwd!(file, xWrite, bytes.as_ptr().cast::<c_void>(), amt, off),
             None => fwd!(file, xWrite, buf, amt, off),
         };
+        // Recorded at `c.confirmed`: c.confirmed >= every commit whose frames a checkpoint can copy.
+        // SQLite sends PHASETWO from pager_end_transaction after sqlite3WalEndWriteTransaction but
+        // before pager_unlock/sqlite3WalEndReadTransaction, so the committing connection's read mark
+        // stays at or below the pre-commit mxFrame until PHASETWO has raised `c.confirmed`, and no
+        // checkpoint backfills the frames of a commit before that. publication.rs relies on the same
+        // order. Do not move PHASETWO handling past the read-lock release.
         if rc == OK
             && let Some(map) = &mut cache.map
         {
@@ -989,23 +995,21 @@ fn forward(file: *mut ffi::sqlite3_file, b: &Binding, data: &[u8], off: i64) -> 
 /// commit, before the WAL starts a new generation or is truncated to nothing. A failure resets
 /// `local_damage`.
 ///
+/// The fsync runs under the commit lock `c` alone, so readers and fills are not held for it: a
+/// fill fdatasyncs its pages before it sets their bits, and writers take `c` before the fill lock.
+/// The fill lock is taken after the fsync only to encode the map; the write of the encoding runs
+/// under `c`, which every writer of a bound generation's map holds.
+///
 /// # Safety
 ///
 /// `c.writer` and `c.exclusive` name open main db handles of `b`, or are 0.
 unsafe fn base(b: &Binding, c: &mut Commit, before: &'static str) -> c_int {
-    let mut cache = b
-        .handle
-        .fill
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.checkpointed(c.confirmed);
     abort_at(Step::BaseStart);
     let rc = match [c.writer, c.exclusive].into_iter().find(|&h| h != 0) {
         Some(h) => fwd!(handle_at(h), xSync, ffi::SQLITE_SYNC_NORMAL),
         None => ffi::SQLITE_IOERR_FSYNC,
     };
     if rc != OK {
-        drop(cache);
         b.reset(
             ResetKind::LocalDamage,
             &format_args!("the db file's fsync before {before} failed ({rc})"),
@@ -1013,12 +1017,20 @@ unsafe fn base(b: &Binding, c: &mut Commit, before: &'static str) -> c_int {
         return rc;
     }
     abort_at(Step::BaseSynced);
-    let persisted = match (&cache.map, &cache.invalid) {
-        (_, Some(_)) => Err(crate::codec::page_map::PageMapError::Invalid),
-        (Some(map), None) => map.write_atomic(&crate::lazy::map_path(&b.handle.generation.db())),
-        (None, None) => Ok(()),
-    };
-    drop(cache);
+    let encoded = b
+        .handle
+        .fill
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .checkpointed_encoding(c.confirmed);
+    let persisted = encoded.and_then(|bytes| {
+        bytes.map_or(Ok(()), |bytes| {
+            crate::codec::page_map::PageMap::write_encoded(
+                &bytes,
+                &crate::lazy::map_path(&b.handle.generation.db()),
+            )
+        })
+    });
     if let Err(e) = persisted {
         b.reset(ResetKind::LocalDamage, &e);
         return ffi::SQLITE_IOERR_FSYNC;
@@ -1263,6 +1275,8 @@ unsafe fn x_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3_int64) -> 
             return ffi::SQLITE_IOERR_TRUNCATE;
         }
         let rc = fwd!(file, xTruncate, size);
+        // Recorded at `c.confirmed`: c.confirmed >= every commit whose frames a checkpoint can copy;
+        // see the checkpoint xWrite above for the order this rests on.
         if rc == OK
             && let Some(map) = &mut cache.map
         {

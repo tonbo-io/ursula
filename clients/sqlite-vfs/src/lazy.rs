@@ -125,6 +125,20 @@ impl Cache {
         self.size_changes.retain(|(p, _)| *p > through);
     }
 
+    /// [`checkpointed`](Self::checkpointed) through `through`, then the map encoded for a write
+    /// outside the fill lock: `None` without a map, an error for a damaged one.
+    pub(crate) fn checkpointed_encoding(
+        &mut self,
+        through: Position,
+    ) -> Result<Option<Vec<u8>>, crate::codec::page_map::PageMapError> {
+        self.checkpointed(through);
+        match (&self.map, &self.invalid) {
+            (_, Some(_)) => Err(crate::codec::page_map::PageMapError::Invalid),
+            (Some(map), None) => map.encode().map(Some),
+            (None, None) => Ok(None),
+        }
+    }
+
     pub(crate) fn load(g: &Generation) -> Self {
         let result = match std::fs::read(g.dir.join("db-upm")) {
             Ok(bytes) => PageMap::decode(&bytes).map(Some).map_err(|e| e.to_string()),

@@ -852,27 +852,26 @@ fn base(b: &Binding, k: Position, conn: &Private) -> Result<(), SnapshotFailure>
     if c.based >= k {
         return Ok(());
     }
-    let persisted = {
-        let mut cache = b
-            .handle
-            .fill
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Err(e) = conn.sync_db() {
-            drop(cache);
-            drop(c);
-            b.reset(ResetKind::LocalDamage, &e);
-            return Err(SnapshotFailure::Reset);
-        }
-        cache.checkpointed(k);
-        match (&cache.map, &cache.invalid) {
-            (_, Some(_)) => Err(crate::codec::page_map::PageMapError::Invalid),
-            (Some(map), None) => {
-                map.write_atomic(&crate::lazy::map_path(&b.handle.generation.db()))
-            }
-            (None, None) => Ok(()),
-        }
-    };
+    // As in `vfs::base`: the fsync under `c` alone, the fill lock only to encode the map.
+    if let Err(e) = conn.sync_db() {
+        drop(c);
+        b.reset(ResetKind::LocalDamage, &e);
+        return Err(SnapshotFailure::Reset);
+    }
+    let encoded = b
+        .handle
+        .fill
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .checkpointed_encoding(k);
+    let persisted = encoded.and_then(|bytes| {
+        bytes.map_or(Ok(()), |bytes| {
+            crate::codec::page_map::PageMap::write_encoded(
+                &bytes,
+                &crate::lazy::map_path(&b.handle.generation.db()),
+            )
+        })
+    });
     if let Err(e) = persisted {
         drop(c);
         b.reset(ResetKind::LocalDamage, &e);
