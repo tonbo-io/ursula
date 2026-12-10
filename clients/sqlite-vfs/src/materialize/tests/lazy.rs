@@ -3450,7 +3450,7 @@ fn a_0_11_uss3_snapshot_opens_whole_and_the_next_snapshot_is_packed() {
     assert_eq!(db.len(), image.len());
     assert_eq!(&db[PAGE..], &image[PAGE..]);
     assert!(marker::is_marked(
-        &db[..PAGE],
+        &db[..marker::LEN],
         bound.handle.generation.lineage
     ));
 
