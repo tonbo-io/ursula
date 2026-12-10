@@ -24,6 +24,7 @@ pub(crate) struct Fill {
     map: PageMap,
     /// The old generation's token, from its MANIFEST: the only token whose history the salvage
     /// trusts beyond its exact base.
+    #[expect(dead_code, reason = "mutant of c8a08d808")]
     anchor: Incarnation,
     /// The token its reads carry: the anchor, or the one a HEAD naming the exact base adopted.
     token: Incarnation,
@@ -147,9 +148,10 @@ impl Fill {
             }
             // Measured from the anchor on every HEAD, never from a token an exact-base match
             // adopted: that token's later snapshots may hold a diverged history.
-            let inherited = head.incarnation() == self.anchor
+            // MUTANT (DO NOT MERGE): inheritance measured from the adopted token, as before c8a08d808.
+            let inherited = head.incarnation() == self.token
                 || head.inherited().is_some_and(|h| {
-                    h.previous_incarnation == self.anchor && h.offset >= self.acknowledged
+                    h.previous_incarnation == self.token && h.offset >= self.acknowledged
                 });
             let Some(snapshot) = head.snapshot().filter(|s| {
                 *s == self.map.base
