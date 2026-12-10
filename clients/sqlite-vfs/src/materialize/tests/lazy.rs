@@ -534,6 +534,8 @@ fn background_fill_matches_the_full_image_and_obeys_its_byte_budget() {
     let mut first_segments = Vec::new();
     let mut heads = 0;
     let mut indexes = 0;
+    let mut index_bytes = 0;
+    let mut index_total = None;
     for _ in 0..10000 {
         if let Some(io) = ios.pop() {
             let next = match io {
@@ -547,11 +549,17 @@ fn background_fill_matches_the_full_image_and_obeys_its_byte_budget() {
                         u128::from(bytes) * 1000 <= u128::from(now) * u128::from(rate),
                         "ranges are paced before dispatch"
                     );
-                    core.completed(
-                        io.id,
-                        server.handle(PATH, &io.request).received(&io.request),
-                        now,
-                    )
+                    let answer = server.handle(PATH, &io.request);
+                    if matches!(io.request.target, Target::Snapshot { .. }) {
+                        index_bytes += answer.body.len() as u64;
+                        if let Ok(crate::wire::Typed::SnapshotRead {
+                            range: Some(span), ..
+                        }) = answer.parse(&io.request).typed
+                        {
+                            index_total = Some(span.total());
+                        }
+                    }
+                    core.completed(io.id, answer.received(&io.request), now)
                 }
                 Io::Disk(io) => {
                     let before = handle.fill.lock().unwrap().absent_pages();
@@ -575,6 +583,11 @@ fn background_fill_matches_the_full_image_and_obeys_its_byte_budget() {
     assert_eq!(
         indexes, 1,
         "later background segments reuse the verified index"
+    );
+    assert_eq!(
+        Some(index_bytes),
+        index_total,
+        "the prefix plus rest is one index download"
     );
     assert_eq!(first_segments.iter().sum::<u32>(), 258 - 64);
     let mut expected = image;
@@ -739,7 +752,31 @@ fn a_sparse_generation_is_hydrated_before_salvage_or_kept_incomplete_on_failure(
         let (mut server, image, offset) = source(65, 1);
         publish(&mut server, &image, offset, 1, None);
         let dir = TempDir::new("sparse-salvage");
-        let (root, lazy) = build(&mut server, &dir);
+        let (root, mut lazy) = build(&mut server, &dir);
+        // A pending local commit makes this a production salvage case after the history event.
+        // It writes an already-present page to its current bytes, leaving page 65 absent.
+        let mut page = Box::new([0; PAGE]);
+        page.copy_from_slice(&image[PAGE..2 * PAGE]);
+        let frame = encode_commit(
+            CommitId {
+                lineage: LINEAGE,
+                position: lazy.m.log.next_position(),
+            },
+            &CommitRecord {
+                db_pages_after: 65,
+                pages: vec![(2, page)],
+            },
+        )
+        .unwrap();
+        lazy.m.log.append(&RecordBody::Commit { frame }).unwrap();
+        lazy.m.log.sync().unwrap();
+        lazy.m = Box::new(materialize(&lazy.m.generation).unwrap());
+        assert!(crate::materialize::holds_data(&lazy.m));
+        let old_token = server.token(PATH).unwrap();
+        server
+            .history_event(crate::model::HistoryEvent::NewHistory)
+            .unwrap();
+        assert_ne!(server.token(PATH).unwrap(), old_token);
         let manifest = crate::open::salvage_manifest(
             &lazy.m,
             crate::salvage::Reason::HistoryChanged,
@@ -747,11 +784,6 @@ fn a_sparse_generation_is_hydrated_before_salvage_or_kept_incomplete_on_failure(
         );
         assert!(!manifest.plain);
         assert_eq!(manifest.absent_pages, 1);
-        let old_token = server.token(PATH).unwrap();
-        server
-            .history_event(crate::model::HistoryEvent::NewHistory)
-            .unwrap();
-        assert_ne!(server.token(PATH).unwrap(), old_token);
         drop(lazy);
         let mut rebuilding = crate::open::new_build(NewBuild {
             root: Arc::clone(&root),
@@ -928,8 +960,7 @@ fn a_fill_of_a_deleted_stream_backs_off_and_gives_up() {
     handle
         .page_fetch_ms
         .store(u64::MAX / 4, std::sync::atomic::Ordering::Release);
-    let delete = Request::new(Method::Delete, Target::Stream);
-    assert!((200..300).contains(&server.handle(PATH, &delete).status));
+    server.delete(PATH).unwrap();
     let (result, sent) = fill_traced(&mut server, &handle, 1, false);
     let heads = sent
         .iter()

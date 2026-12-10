@@ -1543,6 +1543,14 @@ impl Core {
             handle.snapshots.snapper.stop();
         }
         self.cancel_fills(binding);
+        // Once fenced, the binding is a tombstone until its fill disks finish. Late network
+        // answers must not restart its replicator or take a reset path that releases the root.
+        if let Some(b) = self.bindings.get_mut(&binding) {
+            drop(b.replicator.on(Event::Stop, now_ms));
+            b.wake_at = None;
+            b.acks.flush_at = None;
+            b.unconnected = Unconnected::default();
+        }
         if self.fill_disks_pending(binding) {
             return;
         }
@@ -1766,12 +1774,16 @@ impl Core {
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .failed(error.clone());
-                            self.background_failed(key.0, key.1, now_ms);
                         }
                     } else if let Some(bg) = self.background.get_mut(&key.0) {
                         bg.retry = crate::replicator::backoff::Policy::default();
                         bg.retry_at = now_ms;
                     }
+                }
+                // A demand takeover that fails still leaves this segment for the background
+                // cursor; retry it later without counting the demand error in this layer.
+                if matches!(&result, Err(error) if *error != crate::lazy::FetchError::Retired) {
+                    self.background_failed(key.0, key.1, now_ms);
                 }
                 // A `stale` reader resets too: reviving it would fail every absent read again.
                 if let Some(kind) = result

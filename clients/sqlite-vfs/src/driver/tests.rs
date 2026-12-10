@@ -2300,7 +2300,13 @@ fn a_nonconforming_split_answer_uses_retry_or_restart() {
             .count();
         assert_eq!(
             heads,
-            if changed == "content-range" { 2 } else { 3 },
+            match changed {
+                "content-range" => 2,
+                // The explicit incarnation refusal rechecks the token as well as restarting
+                // the build; it no longer masquerades as a lost split response.
+                "stream-incarnation" => 4,
+                _ => 3,
+            },
             "{changed}: an invalid range retries unsplit; another identity restarts"
         );
     }
