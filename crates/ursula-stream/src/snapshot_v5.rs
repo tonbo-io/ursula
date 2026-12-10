@@ -143,10 +143,12 @@ mod tests {
     use super::StreamSnapshotV5;
     use super::StreamVisibleSnapshotV5;
     use crate::StreamCommand;
-    use crate::StreamResponse;
     use crate::StreamSnapshot;
     use crate::StreamStateMachine;
     use crate::decode_backup_snapshot;
+    use crate::model::ColdChunkRef;
+    use crate::model::ProducerRequest;
+    use crate::model::StreamStatus;
     use crate::msgpack;
 
     /// The group object Ursula 0.11 wrote as its backup format 5 fixture: its
@@ -254,35 +256,187 @@ mod tests {
         }
     }
 
-    /// A consistent group as 0.11 would back it up (a bucket and a stream
-    /// with data, no packs and no staged parts), written in backup format 5,
-    /// restores on this release into the same state: the restored group's
-    /// snapshot equals the one it was taken from.
-    #[test]
-    fn a_consistent_format_5_group_restores_into_the_same_state() {
-        let mut machine = StreamStateMachine::with_genesis(std::num::NonZeroU64::MIN);
-        machine.apply(StreamCommand::CreateBucket {
-            bucket_id: "tenant".to_owned(),
-        });
-        assert!(matches!(
-            machine.apply(StreamCommand::CreateStream {
-                stream_id: BucketStreamId::new("tenant", "orders"),
-                content_type: "application/octet-stream".to_owned(),
-                initial_payload: Bytes::from_static(b"0.11 bytes"),
+    /// Applies `command` and checks the response is `expected`.
+    fn apply(machine: &mut StreamStateMachine, command: StreamCommand, expected: &str) {
+        let response = machine.apply(command);
+        assert!(
+            format!("{response:?}").starts_with(expected),
+            "expected {expected}, got {response:?}"
+        );
+    }
+
+    fn create(machine: &mut StreamStateMachine, name: &str, initial: &'static [u8]) {
+        apply(
+            machine,
+            StreamCommand::CreateStream {
+                stream_id: BucketStreamId::new("tenant", name),
+                content_type: OCTET.to_owned(),
+                initial_payload: Bytes::from_static(initial),
                 close_after: false,
                 stream_seq: None,
                 stream_ttl_seconds: None,
                 stream_expires_at_ms: None,
                 now_ms: 1,
-            }),
-            StreamResponse::Created { .. }
-        ));
-        let snapshot = machine.snapshot();
-        let bytes = msgpack::encode(&as_format_5(&snapshot)).expect("format 5 encodes");
+            },
+            "Created",
+        );
+    }
 
+    /// Flushes `[start, end)` cold: into an object of its own, which the cold
+    /// index records, or into a shared object, which the stream's state keeps
+    /// as a cold chunk ref.
+    fn flush(machine: &mut StreamStateMachine, name: &str, start: u64, end: u64, shared: bool) {
+        let stream_id = BucketStreamId::new("tenant", name);
+        let cold_generation = machine
+            .cold_index_generation(&stream_id)
+            .unwrap_or_default();
+        apply(
+            machine,
+            StreamCommand::FlushCold {
+                stream_id,
+                chunk: ColdChunkRef {
+                    start_offset: start,
+                    end_offset: end,
+                    s3_path: format!("tenant/cold/{name}-{start}"),
+                    object_size: end.saturating_sub(start),
+                    object_offset: 0,
+                    shared_object: shared,
+                    payload_digest: String::new(),
+                },
+                cold_generation,
+            },
+            "ColdFlushed",
+        );
+    }
+
+    const OCTET: &str = "application/octet-stream";
+
+    /// A consistent group as 0.11 would back it up, written in backup
+    /// format 5, restores on this release into the same state: the restored
+    /// group's snapshot and its bucket usage equal the ones it was taken
+    /// from. The group holds what a 0.11 cell holds: a stream with data both
+    /// cold and hot, a visible snapshot and a producer's state, a closed
+    /// stream, a stream trimmed by retention, and non-zero usage counters.
+    #[test]
+    fn a_consistent_format_5_group_restores_into_the_same_state() {
+        let mut machine = StreamStateMachine::with_genesis(std::num::NonZeroU64::MIN);
+        apply(
+            &mut machine,
+            StreamCommand::CreateBucket {
+                bucket_id: "tenant".to_owned(),
+            },
+            "BucketCreated",
+        );
+
+        // Data across cold and hot refs, a visible snapshot, a producer.
+        create(&mut machine, "orders", b"0.11 bytes");
+        apply(
+            &mut machine,
+            StreamCommand::Append {
+                stream_id: BucketStreamId::new("tenant", "orders"),
+                content_type: Some(OCTET.to_owned()),
+                payload: Bytes::from_static(b"from a producer"),
+                close_after: false,
+                stream_seq: None,
+                producer: Some(ProducerRequest {
+                    producer_id: "writer".to_owned(),
+                    producer_epoch: 1,
+                    producer_seq: 0,
+                    digest: None,
+                    ..Default::default()
+                }),
+                now_ms: 2,
+            },
+            "Appended",
+        );
+        flush(&mut machine, "orders", 0, 10, true);
+        apply(
+            &mut machine,
+            StreamCommand::PublishSnapshot {
+                stream_id: BucketStreamId::new("tenant", "orders"),
+                snapshot_offset: 10,
+                content_type: OCTET.to_owned(),
+                payload: Bytes::from_static(b"state at 10"),
+                now_ms: 3,
+                expected_incarnation: None,
+            },
+            "SnapshotPublished",
+        );
+
+        // A closed stream.
+        create(&mut machine, "done", b"last bytes");
+        apply(
+            &mut machine,
+            StreamCommand::Close {
+                stream_id: BucketStreamId::new("tenant", "done"),
+                stream_seq: None,
+                producer: None,
+                now_ms: 4,
+            },
+            "Closed",
+        );
+
+        // A stream trimmed by retention, its cold bytes in an object of its own.
+        create(&mut machine, "trimmed", b"aaaabbbbcccc");
+        flush(&mut machine, "trimmed", 0, 8, false);
+        apply(
+            &mut machine,
+            StreamCommand::PublishSnapshot {
+                stream_id: BucketStreamId::new("tenant", "trimmed"),
+                snapshot_offset: 8,
+                content_type: OCTET.to_owned(),
+                payload: Bytes::from_static(b"state at 8"),
+                now_ms: 5,
+                expected_incarnation: None,
+            },
+            "SnapshotPublished",
+        );
+        let incarnation = machine.stream_incarnation(&BucketStreamId::new("tenant", "trimmed"));
+        apply(
+            &mut machine,
+            StreamCommand::AdvanceRetention {
+                stream_id: BucketStreamId::new("tenant", "trimmed"),
+                retained_offset: 8,
+                now_ms: 6,
+                expected_incarnation: incarnation,
+            },
+            "RetentionAdvanced",
+        );
+
+        let snapshot = machine.snapshot();
+        let orders = snapshot
+            .streams
+            .iter()
+            .find(|s| s.metadata.stream_id.stream_id == "orders")
+            .expect("orders");
+        assert!(!orders.cold_chunks.is_empty() && !orders.payload.is_empty());
+        assert!(orders.visible_snapshot.is_some());
+        assert!(!orders.producer_states.is_empty());
+        assert!(
+            snapshot
+                .streams
+                .iter()
+                .any(|s| matches!(s.metadata.status, StreamStatus::Closed))
+        );
+        let trimmed = snapshot
+            .streams
+            .iter()
+            .find(|s| s.metadata.stream_id.stream_id == "trimmed")
+            .expect("trimmed");
+        assert_eq!(trimmed.retained_offset, 8);
+        let usage = machine.bucket_usage_report();
+        assert!(
+            usage.iter().any(|row| row.usage.committed_append_bytes > 0
+                && row.usage.committed_records > 0
+                && row.usage.stream_count == 3),
+            "{usage:?}"
+        );
+
+        let bytes = msgpack::encode(&as_format_5(&snapshot)).expect("format 5 encodes");
         let restored = decode_backup_snapshot(&bytes).expect("backup format 5 restores");
         assert_eq!(restored, snapshot);
-        let machine = StreamStateMachine::restore(restored).expect("the group restores");
-        assert_eq!(machine.snapshot(), snapshot);
+        let restored = StreamStateMachine::restore(restored).expect("the group restores");
+        assert_eq!(restored.snapshot(), snapshot);
+        assert_eq!(restored.bucket_usage_report(), usage);
     }
 }

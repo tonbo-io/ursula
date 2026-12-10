@@ -115,6 +115,17 @@ pub enum BackupError {
         manifest_buckets: u64,
         manifest_streams: u64,
     },
+    /// A group object of another backup format than its manifest names,
+    /// such as one copied in from another backup with its manifest entry.
+    #[error(
+        "group {raft_group_id}: snapshot declares backup format {found:?}, manifest says \
+         {manifest}"
+    )]
+    GroupFormat {
+        raft_group_id: u32,
+        found: Option<u32>,
+        manifest: u32,
+    },
     #[error("group {raft_group_id} snapshot does not decode")]
     DecodeSnapshot {
         raft_group_id: u32,
@@ -507,8 +518,27 @@ async fn status_error(url: url::Url, response: reqwest::Response) -> BackupError
     }
 }
 
-/// Decodes and deeply validates one exported snapshot, returning its shape.
-fn validate_snapshot(raft_group_id: u32, bytes: &[u8]) -> Result<(u64, u64), BackupError> {
+/// Decodes and deeply validates one group object, which must be of backup
+/// format `format` (the manifest's when verifying, this binary's when
+/// creating), returning its bucket and stream counts.
+fn validate_snapshot(
+    raft_group_id: u32,
+    format: u32,
+    bytes: &[u8],
+) -> Result<(u64, u64), BackupError> {
+    let found = ursula_stream::backup_snapshot_format(bytes).map_err(|source| {
+        BackupError::DecodeSnapshot {
+            raft_group_id,
+            source,
+        }
+    })?;
+    if found != Some(format) {
+        return Err(BackupError::GroupFormat {
+            raft_group_id,
+            found,
+            manifest: format,
+        });
+    }
     let snapshot = ursula_stream::decode_backup_snapshot(bytes).map_err(|error| match error {
         BackupSnapshotError::Undecodable(source) => BackupError::DecodeSnapshot {
             raft_group_id,
@@ -538,7 +568,7 @@ pub async fn create(
     let mut groups = Vec::with_capacity(info.raft_group_count as usize);
     for raft_group_id in 0..info.raft_group_count {
         let (body, group_commit_index) = client.export_group(raft_group_id).await?;
-        let (buckets, streams) = validate_snapshot(raft_group_id, &body)?;
+        let (buckets, streams) = validate_snapshot(raft_group_id, BACKUP_FORMAT_VERSION, &body)?;
         let object = group_object_name(raft_group_id);
         let checksum = blake3::hash(&body).to_hex().to_string();
         let bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
@@ -645,7 +675,8 @@ pub async fn verify(store: &BackupStore) -> Result<VerifyReport, BackupError> {
                 expected: group.blake3.clone(),
             });
         }
-        let (snapshot_buckets, snapshot_streams) = validate_snapshot(group.raft_group_id, &body)?;
+        let (snapshot_buckets, snapshot_streams) =
+            validate_snapshot(group.raft_group_id, manifest.format_version, &body)?;
         if snapshot_buckets != group.buckets || snapshot_streams != group.streams {
             return Err(BackupError::ShapeMismatch {
                 raft_group_id: group.raft_group_id,
@@ -734,7 +765,15 @@ mod tests {
     use super::*;
 
     fn snapshot_bytes(buckets: Vec<String>) -> Vec<u8> {
+        format_bytes(BACKUP_FORMAT_VERSION, buckets)
+    }
+
+    /// A group object of backup format `format` with these buckets and no
+    /// streams. Formats 5 and 8 differ only inside stream entries, so a
+    /// group without streams encodes alike in both but for the format.
+    fn format_bytes(format: u32, buckets: Vec<String>) -> Vec<u8> {
         let snapshot = StreamSnapshot {
+            format_version: format,
             buckets,
             ..StreamSnapshot::default()
         };
@@ -858,12 +897,50 @@ mod tests {
             .await
             .expect_err("other backup format rejected");
         assert!(
-            matches!(err, BackupError::InvalidSnapshot {
+            matches!(err, BackupError::GroupFormat {
                 raft_group_id: 0,
-                source: StreamSnapshotError::BackupFormat { .. },
-            }),
+                found: Some(found),
+                manifest: BACKUP_FORMAT_VERSION,
+            } if found == BACKUP_FORMAT_VERSION + 1),
             "{err}"
         );
+    }
+
+    /// A group object of backup format 5 under a manifest of format 8, or
+    /// the other way round, is refused before it decodes: each group must be
+    /// of the format its manifest names, though both formats restore.
+    #[tokio::test]
+    async fn verify_refuses_a_group_of_another_format_than_its_manifest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_in(dir.path()).await;
+        for (group, manifest) in [
+            (RESTORED_OLDER_BACKUP_FORMAT, BACKUP_FORMAT_VERSION),
+            (BACKUP_FORMAT_VERSION, RESTORED_OLDER_BACKUP_FORMAT),
+        ] {
+            let body = format_bytes(group, vec!["tenant-a".to_owned()]);
+            store
+                .write(&group_object_name(0), body.clone())
+                .await
+                .expect("write group");
+            let mut listed = manifest_for(&[(0, &body)]);
+            listed.format_version = manifest;
+            store
+                .write(
+                    MANIFEST_OBJECT,
+                    serde_json::to_vec(&listed).expect("encode"),
+                )
+                .await
+                .expect("write manifest");
+            let err = verify(&store).await.expect_err("mismatched format refused");
+            assert!(
+                matches!(err, BackupError::GroupFormat {
+                    raft_group_id: 0,
+                    found: Some(found),
+                    manifest: named,
+                } if found == group && named == manifest),
+                "{err}"
+            );
+        }
     }
 
     /// E9: restore checks the target's format before the first import, so
@@ -1171,6 +1248,118 @@ mod tests {
                 already: false,
             },
         ]);
+        server.abort();
+    }
+
+    /// A 0.11 backup (manifest and group of backup format 5) verifies and
+    /// restores into a cluster of backup format 8: the target receives the
+    /// group object as the backup holds it and decodes it itself.
+    #[tokio::test]
+    async fn a_format_5_backup_verifies_and_restores() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+
+        use axum::Json;
+        use axum::Router;
+        use axum::body::Bytes;
+        use axum::routing::get;
+        use axum::routing::post;
+        use ursula_proto::admin::BackupImportResponse;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_in(dir.path()).await;
+        let body = format_bytes(RESTORED_OLDER_BACKUP_FORMAT, vec!["tenant-a".to_owned()]);
+        store
+            .write(&group_object_name(0), body.clone())
+            .await
+            .expect("write group");
+        let mut manifest = manifest_for(&[(0, &body)]);
+        manifest.format_version = RESTORED_OLDER_BACKUP_FORMAT;
+        store
+            .write(
+                MANIFEST_OBJECT,
+                serde_json::to_vec(&manifest).expect("encode"),
+            )
+            .await
+            .expect("write manifest");
+
+        let report = verify(&store).await.expect("a format-5 backup verifies");
+        assert_eq!((report.groups, report.buckets, report.streams), (1, 1, 0));
+
+        let imported = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let received = imported.clone();
+        let app = Router::new()
+            .route(
+                "/__ursula/backup/info",
+                get(|| async {
+                    Json(BackupInfo {
+                        format_version: BACKUP_FORMAT_VERSION,
+                        raft_group_count: 1,
+                    })
+                }),
+            )
+            .route(
+                "/__ursula/metrics",
+                get(|| async {
+                    Json(crate::metrics::test_metrics(
+                        1,
+                        Some(crate::metrics::test_incarnation(1)),
+                    ))
+                }),
+            )
+            .route(
+                "/__ursula/backup/group/{group}/import",
+                post(move |body: Bytes| {
+                    let received = received.clone();
+                    async move {
+                        received.lock().expect("lock").push(body.to_vec());
+                        Json(BackupImportResponse {
+                            buckets: 1,
+                            streams: 0,
+                            group_commit_index: 3,
+                            history: ursula_proto::admin::HistoryId::new(
+                                std::num::NonZeroU64::new(40).expect("non-zero"),
+                            ),
+                            already: false,
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/__ursula/backup/group/{group}/cold-check",
+                post(
+                    |axum::extract::Path(group): axum::extract::Path<u32>| async move {
+                        Json(BackupColdCheck {
+                            raft_group_id: group,
+                            referenced_objects: 0,
+                            missing_objects: 0,
+                            missing_sample: Vec::new(),
+                        })
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = BackupClient::new(
+            MetricsClient::new(std::time::Duration::from_secs(1)).unwrap(),
+            vec![NodeInfo {
+                id: 1,
+                admin_url: format!("http://{address}").parse().unwrap(),
+                host: address.to_string(),
+                http_url: None,
+                metrics_url: None,
+                client_url: None,
+            }],
+        )
+        .unwrap();
+        let report = restore(&client, &store)
+            .await
+            .expect("a format-5 backup restores");
+        assert_eq!((report.groups, report.buckets, report.streams), (1, 1, 0));
+        assert_eq!(*imported.lock().expect("lock"), vec![body]);
         server.abort();
     }
 
