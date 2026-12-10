@@ -675,20 +675,26 @@ pub(crate) async fn release_pending_packs(
     {
         return crate::answer_before_body(answer, version, &headers, body).await;
     }
+    let malformed = |err: HeaderError| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidRequest,
+            format!("malformed pack release: {err}"),
+        )
+    };
     let release = match axum::body::to_bytes(body, MAX_PACK_RELEASE_BYTES).await {
         Ok(body) => match PackRelease::parse(&body) {
             Ok(release) => release,
-            Err(err) => return PartsRefusal::Malformed(err).into_response(),
+            Err(err) => return malformed(err),
         },
         Err(err) => {
             let over_limit = std::error::Error::source(&err)
                 .is_some_and(|source| source.is::<http_body_util::LengthLimitError>());
             return if over_limit {
-                PartsRefusal::Malformed(HeaderError::InvalidPackReleaseCount)
+                malformed(HeaderError::InvalidPackReleaseCount)
             } else {
-                PartsRefusal::Body(err)
-            }
-            .into_response();
+                PartsRefusal::Body(err).into_response()
+            };
         }
     };
     let incarnation = match state

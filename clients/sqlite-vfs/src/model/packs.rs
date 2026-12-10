@@ -8,8 +8,10 @@ use ursula_headers::IndexManifest;
 use ursula_headers::PackBatchConsumed;
 use ursula_headers::PackBatchManifest;
 use ursula_headers::PackId;
+use ursula_headers::PackRelease;
 use ursula_headers::PackTrailer;
 use ursula_headers::PackedCommit;
+use ursula_headers::PacksReleased;
 use ursula_headers::PacksStaged;
 use ursula_headers::PendingPacksLimit;
 use ursula_headers::SnapshotRef;
@@ -220,6 +222,41 @@ impl ModelServer {
             self.parts.remove(id.as_str());
         }
         staged(token, ids)
+    }
+
+    /// `DELETE {stream}/snapshot/packs`: releases the named packs that are pending, as their
+    /// expiry would, skips every other id, and answers only how many of each.
+    pub(super) fn pack_release(&mut self, path: &str, request: &Request) -> RawAnswer {
+        let history = self.history;
+        let now = self.clock_ms;
+        let Ok(release) = PackRelease::parse(&request.body) else {
+            return refusal(400, ErrorCode::InvalidRequest);
+        };
+        let stream = match self.stream(path, request) {
+            Ok(s) => s,
+            Err(answer) => return answer,
+        };
+        let token = stream.token_in(history);
+        let mut released = Vec::new();
+        for id in release.packs() {
+            if let Some(pack) = stream.packs.pending.remove(id) {
+                released.push(Released {
+                    body: pack.body,
+                    delete_at_ms: now.saturating_add(ursula_headers::SNAPSHOT_RELEASE_GRACE_MS),
+                });
+            }
+        }
+        stream.packs.consume_empty(now);
+        let counts = PacksReleased {
+            released: released.len() as u64,
+            skipped: release.packs().len().saturating_sub(released.len()) as u64,
+        };
+        self.released.extend(released);
+        let mut answer = RawAnswer::new(200);
+        answer.header(names::STREAM_INCARNATION, token.to_string());
+        answer.header(CONTENT_TYPE, "text/plain".to_owned());
+        answer.body = counts.render().into_bytes();
+        answer
     }
 
     pub(super) fn packed_commit(

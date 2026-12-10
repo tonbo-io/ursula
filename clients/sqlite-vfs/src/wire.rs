@@ -351,6 +351,7 @@ impl Request {
             // A snapshot publish or a parts commit.
             (Method::Put, Target::Snapshot { .. }) => Some(WriteKind::Publish),
             (Method::Put, Target::PackBatch) => Some(WriteKind::PackBatch),
+            (Method::Delete, Target::PackBatch) => Some(WriteKind::PackRelease),
             (Method::Post, Target::SnapshotParts { .. }) => Some(WriteKind::PartStage),
             (Method::Delete, Target::StagedParts) => Some(WriteKind::PartsDiscard),
             (Method::Put, Target::Retention { .. }) => Some(WriteKind::Retention),
@@ -492,7 +493,7 @@ impl Request {
         // A commit's digest travels in its `PartsCommit`.
         let parts = PartsCommit::parse(headers.clone())?.map(Box::new);
         let packed = PackedCommit::parse(headers.clone())?.map(Box::new);
-        let pack_batch = if target == Target::PackBatch {
+        let pack_batch = if method == Method::Put && target == Target::PackBatch {
             Some(Box::new(PackBatchKey::parse(headers.clone())?))
         } else {
             None
@@ -1022,6 +1023,15 @@ mod tests {
                 Some(WriteKind::PartsDiscard),
             ),
             (
+                "pack release",
+                Request {
+                    keys: precondition(),
+                    body: Arc::from(b"p1\n".to_vec()),
+                    ..Request::new(Method::Delete, Target::PackBatch)
+                },
+                Some(WriteKind::PackRelease),
+            ),
+            (
                 "retention move",
                 Request {
                     keys: precondition(),
@@ -1078,6 +1088,7 @@ mod tests {
             (Method::Get, Target::Snapshot { offset }),
             (Method::Post, Target::SnapshotParts { offset }),
             (Method::Delete, Target::StagedParts),
+            (Method::Delete, Target::PackBatch),
             (Method::Put, Target::Retention { offset }),
         ] {
             let path = format!("/v1/stream/b/s{}", target.suffix());

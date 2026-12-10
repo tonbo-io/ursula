@@ -811,6 +811,7 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
     let published = packed::publish_cached(
         &remote,
         dir,
+        &packed::Minted::new(dir, &b.url, remote.incarnation),
         fields,
         pages,
         Some(&map),

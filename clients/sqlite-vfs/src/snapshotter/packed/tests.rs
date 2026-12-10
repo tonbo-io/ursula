@@ -17,6 +17,7 @@ use ursula_headers::PackTrailer;
 
 use super::Error;
 use super::Index;
+use super::Minted;
 use super::PACK_BYTES;
 use super::PageMap;
 use super::Published;
@@ -457,7 +458,7 @@ fn a_lost_batch_receipt_repeats_its_key_and_all_bodies_fit_head() {
     assert!(requests.iter().all(|r| r.body.len() <= 64 << 10));
     let batches: Vec<_> = requests
         .iter()
-        .filter(|r| r.target == Target::PackBatch)
+        .filter(|r| r.method == Method::Put && r.target == Target::PackBatch)
         .collect();
     assert_eq!(batches.len(), 2);
     assert_eq!(batches[0], batches[1]);
@@ -688,4 +689,189 @@ fn a_publish_behind_a_later_snapshot_is_superseded() {
         "a superseded publish confirms nothing"
     );
     assert_eq!(retention(&world), (0, Some(5)));
+}
+
+/// Records every request; refuses every packed commit (`403`) while `refuse_commits`, and gets
+/// no answer to a pack release while `drop_releases`.
+struct Faulty<'a> {
+    inner: &'a dyn Transport,
+    refuse_commits: bool,
+    drop_releases: bool,
+    requests: Mutex<Vec<Request>>,
+}
+
+impl<'a> Faulty<'a> {
+    fn new(inner: &'a dyn Transport, refuse_commits: bool, drop_releases: bool) -> Self {
+        Self {
+            inner,
+            refuse_commits,
+            drop_releases,
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Transport for Faulty<'_> {
+    fn send(&self, request: &Request, attempt: Attempt) -> Exchange {
+        self.requests.lock().unwrap().push(request.clone());
+        if self.refuse_commits
+            && request.method == Method::Put
+            && matches!(request.target, Target::Snapshot { .. })
+        {
+            return RawAnswer::new(403).received(request);
+        }
+        if self.drop_releases && is_release(request) {
+            return Exchange::NoAnswer(NoAnswer::Lost {
+                reason: "release reply lost".into(),
+            });
+        }
+        self.inner.send(request, attempt)
+    }
+}
+
+fn is_release(request: &Request) -> bool {
+    request.method == Method::Delete && request.target == Target::PackBatch
+}
+
+fn releases(requests: &Mutex<Vec<Request>>) -> usize {
+    requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| is_release(r))
+        .count()
+}
+
+fn publish_through(
+    world: &World,
+    transport: &dyn Transport,
+    source: &[u8],
+) -> Result<Published, SnapshotFailure> {
+    publish(
+        &world.remote(transport),
+        world.dir.path(),
+        fields(1, 1),
+        (source.len() / PAGE) as u32,
+        None,
+        u64::MAX,
+        |first, count| Ok(source[first as usize * PAGE..(first + count) as usize * PAGE].to_vec()),
+        || Ok(()),
+        |_snapshot| Ok(()),
+    )
+}
+
+/// A failed attempt whose release got no answer: its packs pending, its ids in the file.
+fn leftover(world: &World) -> (usize, Vec<u8>) {
+    let refused = Faulty::new(&world.transport, true, true);
+    let source = vec![5; 128 * PAGE];
+    publish_through(world, &refused, &source).unwrap_err();
+    let pending = world.server.lock().unwrap().pending_packs(PATH);
+    assert!(pending > 0);
+    let file = std::fs::read(world.dir.path().join(super::minted::MINTED)).unwrap();
+    assert_eq!(file.iter().filter(|b| **b == b'\n').count(), pending);
+    (pending, file)
+}
+
+/// A failed attempt gives its pending packs back at once; a publish names none of the packs it
+/// releases, and a successful one releases nothing.
+#[test]
+fn a_failed_attempt_releases_its_pending_packs() {
+    let world = World::new(64 << 10);
+    let refused = Faulty::new(&world.transport, true, false);
+    let source = vec![7; 128 * PAGE];
+    publish_through(&world, &refused, &source).unwrap_err();
+    assert_eq!(releases(&refused.requests), 1);
+    assert_eq!(world.server.lock().unwrap().pending_packs(PATH), 0);
+    assert!(!world.dir.path().join(super::minted::MINTED).exists());
+
+    let recorder = Faulty::new(&world.transport, false, false);
+    let published = publish_through(&world, &recorder, &source).unwrap();
+    assert_eq!(world.image(published.index.as_ref().unwrap()), source);
+    assert_eq!(releases(&recorder.requests), 0);
+    assert!(!world.dir.path().join(super::minted::MINTED).exists());
+}
+
+/// The file changes only after an answer. An unanswered release keeps the ids, the
+/// next one releases them, and one sent again after a crash before the rewrite is skipped.
+#[test]
+fn an_unanswered_release_keeps_its_ids_and_a_repeat_is_harmless() {
+    let world = World::new(64 << 10);
+    let (_pending, file) = leftover(&world);
+    let path = world.dir.path().join(super::minted::MINTED);
+    let minted = Minted::new(world.dir.path(), "", world.token);
+    minted
+        .release(&world.remote(&world.transport), &BTreeSet::new())
+        .unwrap();
+    assert_eq!(world.server.lock().unwrap().pending_packs(PATH), 0);
+    assert!(!path.exists());
+    // A crash after the answer and before the rewrite: the ids go out again and are skipped.
+    std::fs::write(&path, &file).unwrap();
+    let recorder = Faulty::new(&world.transport, false, false);
+    minted
+        .release(&world.remote(&recorder), &BTreeSet::new())
+        .unwrap();
+    assert_eq!(releases(&recorder.requests), 1);
+    assert!(!path.exists());
+}
+
+/// State found by name: the same file name holding ids of another incarnation or stream releases
+/// nothing and is not sent again.
+#[test]
+fn minted_ids_of_another_incarnation_or_stream_release_nothing() {
+    let world = World::new(64 << 10);
+    let (pending, file) = leftover(&world);
+    let path = world.dir.path().join(super::minted::MINTED);
+    let text = String::from_utf8(file).unwrap();
+    let other = Incarnation::try_from(world.token.get() + 1).unwrap();
+    let foreign = text
+        .lines()
+        .flat_map(|line| {
+            let (token, rest) = line.split_once(' ').unwrap();
+            assert_eq!(token, world.token.to_string());
+            let (id, _stream) = rest.split_once(' ').unwrap();
+            [
+                format!("{other} {id} \n"),
+                format!("{token} {id} /b/another\n"),
+                format!("{token} {id}\n"),
+            ]
+        })
+        .collect::<String>();
+    std::fs::write(&path, foreign).unwrap();
+    let recorder = Faulty::new(&world.transport, false, false);
+    let minted = Minted::new(world.dir.path(), "", world.token);
+    for _ in 0..2 {
+        minted
+            .release(&world.remote(&recorder), &BTreeSet::new())
+            .unwrap();
+    }
+    assert_eq!(releases(&recorder.requests), 0);
+    assert_eq!(world.server.lock().unwrap().pending_packs(PATH), pending);
+    assert!(!path.exists());
+}
+
+/// A release refused because the incarnation moved (`412`) drops its ids: they are not sent
+/// again.
+#[test]
+fn a_release_after_the_incarnation_moved_drops_its_ids() {
+    let world = World::new(64 << 10);
+    leftover(&world);
+    {
+        let mut server = world.server.lock().unwrap();
+        server.delete(PATH).unwrap();
+        let create = Request {
+            content_type: Some(CONTENT_TYPE.into()),
+            ..Request::new(Method::Put, Target::Stream)
+        };
+        assert_eq!(server.handle(PATH, &create).status, 201);
+        assert_ne!(server.token(PATH), Some(world.token));
+    }
+    let recorder = Faulty::new(&world.transport, false, false);
+    let minted = Minted::new(world.dir.path(), "", world.token);
+    for _ in 0..2 {
+        minted
+            .release(&world.remote(&recorder), &BTreeSet::new())
+            .unwrap();
+    }
+    assert_eq!(releases(&recorder.requests), 1);
+    assert!(!world.dir.path().join(super::minted::MINTED).exists());
 }

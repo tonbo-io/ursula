@@ -46,6 +46,10 @@ use crate::wire::SnapshotPart;
 use crate::wire::Target;
 use crate::wire::Typed;
 
+mod minted;
+
+pub(crate) use minted::Minted;
+
 const PACK_BYTES: u64 = 8 << 20;
 
 /// The encoded segments of one publish, in the directory it is given.
@@ -534,6 +538,7 @@ pub(crate) fn publish(
     publish_cached(
         remote,
         spool,
+        &Minted::new(spool, "", remote.incarnation),
         fields,
         pages,
         map,
@@ -545,9 +550,13 @@ pub(crate) fn publish(
     )
 }
 
+/// [`publish`], with the pack sizes `known` from earlier attempts and the ids attempts minted
+/// in `minted`. It releases the ids earlier attempts left first, and after the attempt every
+/// id no published snapshot names.
 pub(crate) fn publish_cached(
     remote: &Remote<'_>,
     spool: &Path,
+    minted: &Minted<'_>,
     fields: SnapshotFields,
     pages: u32,
     map: Option<&PageMap>,
@@ -557,10 +566,13 @@ pub(crate) fn publish_cached(
     encoded: impl FnOnce() -> Result<(), SnapshotFailure>,
     mut confirmed: impl FnMut(SnapshotRef) -> Result<(), SnapshotFailure>,
 ) -> Result<Published, SnapshotFailure> {
+    // An earlier attempt that ended without its own release (a crash) left its ids.
+    minted.release(remote, &BTreeSet::new())?;
     let mut release = Some(encoded);
     let result = publish_inner(
         remote,
         spool,
+        minted,
         fields,
         pages,
         map,
@@ -573,11 +585,24 @@ pub(crate) fn publish_cached(
     if result.is_err() {
         discard_staged(remote);
     }
-    result
+    // The packs a published index names are visible; the server skips them anyway.
+    let visible = match &result {
+        Ok(published) => published
+            .index
+            .as_ref()
+            .map(|index| index.packs.packs().iter().cloned().collect())
+            .unwrap_or_default(),
+        Err(_failed) => BTreeSet::new(),
+    };
+    let released = minted.release(remote, &visible);
+    let published = result?;
+    released?;
+    Ok(published)
 }
 
 /// Discards the parts this attempt staged and no commit consumed (`DELETE {stream}/snapshot/parts`),
-/// once. Pending packs a pack batch already made are not parts: they wait for their TTL sweep.
+/// once. Pending packs a pack batch already made are not parts: [`Minted::release`] gives them
+/// back.
 fn discard_staged(remote: &Remote<'_>) {
     let request = Request {
         keys: remote.keys(),
@@ -589,6 +614,7 @@ fn discard_staged(remote: &Remote<'_>) {
 fn publish_inner(
     remote: &Remote<'_>,
     spool_dir: &Path,
+    minted_ids: &Minted<'_>,
     fields: SnapshotFields,
     pages: u32,
     map: Option<&PageMap>,
@@ -765,6 +791,7 @@ fn publish_inner(
                 ));
             }
             let id = upload_pack(remote, &fields, pack, &limits)?;
+            minted_ids.record(&id)?;
             if packs.contains(&id) || !minted.insert(id.clone()) {
                 return Err(SnapshotFailure::Malformed {
                     what: "reused pack id",
@@ -898,6 +925,8 @@ fn publish_inner(
         return Err(SnapshotFailure::TokenChanged);
     }
     if answer.status == 410 {
+        // The commit consumed nothing: the parts of its index go.
+        discard_staged(remote);
         let latest = remote.head()?.snapshot();
         if let Some(latest) = latest.filter(|s| s.offset > fields.offset) {
             return Ok(Published {
@@ -944,7 +973,7 @@ fn publish_inner(
             }
             confirmed(latest)?;
             // This attempt's commit was refused: the parts it staged for its index go. Its
-            // pending packs, which the earlier index names none of, wait for their TTL sweep.
+            // pending packs, which the earlier index names none of, are released after it.
             discard_staged(remote);
             known.retain(|id, _size| earlier.packs.packs().contains(id));
             return Ok(Published {

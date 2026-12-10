@@ -1116,7 +1116,7 @@ mod tests {
             .map(|n| format!("{n:064}\n"))
             .collect::<String>();
         assert_eq!(most.len(), super::MAX_PACK_RELEASE_BYTES);
-        assert!(PackRelease::parse(most.as_bytes()).is_ok());
+        PackRelease::parse(most.as_bytes()).unwrap();
         assert_eq!(
             PackRelease::parse(format!("{most}x\n").as_bytes()),
             Err(HeaderError::InvalidPackReleaseCount)
