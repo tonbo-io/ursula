@@ -267,8 +267,10 @@ fn fill_traced(
 
 fn source(pages: u32, salt: u8) -> (ModelServer, Vec<u8>, Offset) {
     let mut server = ModelServer::new(ClusterId::new("cluster").unwrap(), 1);
-    server.limits.max_request_bytes = 4096;
-    server.limits.max_snapshot_bytes = Some(ursula_headers::MAX_SNAPSHOT_BYTES);
+    let mut limits = server.limits();
+    limits.max_request_bytes = 4096;
+    limits.max_snapshot_bytes = Some(ursula_headers::MAX_SNAPSHOT_BYTES);
+    server.set_limits(limits);
     let create = Request {
         content_type: Some(CONTENT_TYPE.into()),
         ..Request::new(Method::Put, Target::Stream)
@@ -595,8 +597,7 @@ fn a_fill_of_a_deleted_stream_backs_off_and_gives_up() {
     handle
         .page_fetch_ms
         .store(u64::MAX / 4, std::sync::atomic::Ordering::Release);
-    let delete = Request::new(Method::Delete, Target::Stream);
-    assert!((200..300).contains(&server.handle(PATH, &delete).status));
+    server.delete(PATH).unwrap();
     let (result, sent) = fill_traced(&mut server, &handle, 1, false);
     let heads = sent
         .iter()
