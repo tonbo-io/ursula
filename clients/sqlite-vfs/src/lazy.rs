@@ -37,6 +37,8 @@ pub(crate) enum FetchError {
         "the reader's absent pages no longer have a snapshot at its acknowledged offset; reopen"
     )]
     Stale,
+    #[error("the binding retired")]
+    Retired,
     #[error("page fetch unavailable: {0}")]
     Unavailable(String),
     #[error("the binding reset ({0:?})")]
@@ -47,7 +49,7 @@ impl FetchError {
     pub(crate) fn kind(&self) -> ErrorKind {
         match self {
             Self::Stale => ErrorKind::Reset(ResetKind::Stale),
-            Self::Unavailable(_) => ErrorKind::Unavailable,
+            Self::Unavailable(_) | Self::Retired => ErrorKind::Unavailable,
             Self::Reset(kind) => ErrorKind::Reset(*kind),
         }
     }
@@ -57,7 +59,7 @@ impl FetchError {
     pub(crate) fn resets(&self) -> Option<ResetKind> {
         match self {
             Self::Stale => Some(ResetKind::Stale),
-            Self::Unavailable(_) => None,
+            Self::Unavailable(_) | Self::Retired => None,
             Self::Reset(kind) => Some(*kind),
         }
     }

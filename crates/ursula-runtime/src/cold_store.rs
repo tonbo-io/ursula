@@ -752,6 +752,39 @@ impl ColdStore {
         })
     }
 
+    /// Copies one whole object to a fresh attempt-owned name without routing
+    /// its bytes through the server. `None` lets a backend without native copy
+    /// use the bounded streaming assembly path instead. The source is retained.
+    pub async fn copy_object(&self, source: &str, destination: &str) -> io::Result<Option<u64>> {
+        if source.trim().is_empty() || destination.trim().is_empty() || source == destination {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "copy needs distinct nonempty object paths",
+            ));
+        }
+        if !self.operator.info().full_capability().copy {
+            return Ok(None);
+        }
+        self.maybe_apply_fault_effect(ColdStoreFaultContext {
+            operation: ColdStoreOperation::WriteChunk,
+            stream_id: None,
+            path: destination.to_owned(),
+            payload_len: None,
+            read_start_offset: None,
+            len: None,
+            object_start: None,
+            object_end: None,
+            cached: None,
+        })
+        .await?;
+        check_fence(&self.fence, "PUT", destination)?;
+        self.operator
+            .copy(source, destination)
+            .await
+            .map_err(|err| cold_store_io_error(destination, err))?;
+        self.object_size(destination).await.map(Some)
+    }
+
     /// Reads `len` bytes at `start` of a whole-object body of `size` bytes
     /// (a cold snapshot body) without the read cache: such bodies are read
     /// once, front to back, and must not evict blocks that serve stream
@@ -1931,6 +1964,29 @@ pub fn new_cold_pack_path(bucket_id: &str, raft_group_id: u32) -> String {
     )
 }
 
+/// A fresh physical snapshot-pack name, independent of its logical id.
+/// The owner prefix scopes it to a stream incarnation; the time and nonce
+/// distinguish assemblies of identical parts by concurrent leaderships.
+pub fn new_snapshot_pack_path(
+    stream_id: &BucketStreamId,
+    raft_group_id: u32,
+    incarnation: u64,
+) -> String {
+    format!(
+        "{}{}{:032x}-{:016x}.bin",
+        cold_pack_dir(&stream_id.bucket_id, raft_group_id),
+        snapshot_part_owner_prefix(stream_id, incarnation),
+        cold_object_unix_nanos(),
+        cold_object_nonce()
+    )
+}
+
+/// Group pack names: shared stream-data packs and incarnation-owned
+/// snapshot packs. Neither staged parts nor arbitrary `.bin` files qualify.
+pub fn is_cold_pack_file_name(name: &str) -> bool {
+    is_external_payload_file_name(name) || hex_fields_with_suffix(name, ".bin", &[32, 16, 32, 16])
+}
+
 /// The directory holding one Raft group's packs for one bucket.
 pub fn cold_pack_dir(bucket_id: &str, raft_group_id: u32) -> String {
     format!("{bucket_id}/_packs/{raft_group_id:08x}/")
@@ -2135,8 +2191,9 @@ impl ColdGcPathKind {
     fn accepts_file_name(&self, name: &str) -> bool {
         match self {
             Self::ExclusiveChunk { .. } => is_cold_chunk_file_name(name),
-            // A pack is named as an external payload is (`new_cold_pack_path`).
-            Self::Pack { .. } | Self::External { .. } => is_external_payload_file_name(name),
+            // Shared-data and snapshot packs share the group directory.
+            Self::Pack { .. } => is_cold_pack_file_name(name),
+            Self::External { .. } => is_external_payload_file_name(name),
         }
     }
 
@@ -2372,6 +2429,42 @@ mod tests {
                 raft_group_id: GC_GROUP
             })
         );
+    }
+
+    #[test]
+    fn snapshot_pack_names_are_unique_owned_dated_and_gc_scoped() {
+        let stream = BucketStreamId::new(GC_BUCKET, "snapshot-packs");
+        let first = super::new_snapshot_pack_path(&stream, GC_GROUP.0, 7);
+        let second = super::new_snapshot_pack_path(&stream, GC_GROUP.0, 7);
+        assert_ne!(first, second, "two assemblies never share a physical name");
+        let name = first.rsplit('/').next().expect("file name");
+        assert!(name.starts_with(&super::snapshot_part_owner_prefix(&stream, 7)));
+        assert!(super::is_cold_pack_file_name(name));
+        assert!(!super::is_external_payload_file_name(name));
+        assert_eq!(
+            gc_check(GC_BUCKET, &first),
+            Ok(ColdGcPathKind::Pack {
+                raft_group_id: GC_GROUP
+            })
+        );
+        assert!(matches!(
+            gc_check(GC_BUCKET, &super::new_snapshot_pack_path(&stream, 2, 7)),
+            Err(super::ColdGcRefusal::ForeignPath { .. })
+        ));
+        for bad in [
+            name.replace(".bin", ".part"),
+            name.replacen('-', "", 1),
+            name.replace(".bin", ".bin/other"),
+        ] {
+            assert!(!super::is_cold_pack_file_name(&bad));
+            assert!(matches!(
+                gc_check(
+                    GC_BUCKET,
+                    &format!("{}{bad}", super::cold_pack_dir(GC_BUCKET, GC_GROUP.0))
+                ),
+                Err(super::ColdGcRefusal::ForeignPath { .. })
+            ));
+        }
     }
 
     /// The nonce, the last 16 hex digits of a new cold object's name.

@@ -133,7 +133,7 @@ fn root_names_and_lock_paths_have_one_grammar() {
         "{long}-0123456789abcdef0123456789abcdef"
     )));
 
-    let lock = format!("/home/app/.cache/sqlite-ursula/0.8/{ROOT}/lock");
+    let lock = format!("/home/app/.cache/sqlite-ursula/0.12/{ROOT}/lock");
     assert_eq!(lock_path(lock.as_bytes()), LockPath::Root);
     assert_eq!(
         lock_path(format!("{lock} (deleted)").as_bytes()),
@@ -154,7 +154,7 @@ fn root_names_and_lock_paths_have_one_grammar() {
     // `reader-trash-<32 hex>` is also the root of a stream whose label is `reader-trash`: outside a
     // directory with a root's name it is a root's lock by its name.
     for root in [
-        format!("/home/app/.cache/sqlite-ursula/0.8/{trash}/lock"),
+        format!("/home/app/.cache/sqlite-ursula/0.12/{trash}/lock"),
         format!("/{trash}/lock (deleted)"),
     ] {
         assert_eq!(lock_path(root.as_bytes()), LockPath::Root, "{root}");

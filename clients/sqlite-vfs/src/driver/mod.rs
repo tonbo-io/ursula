@@ -163,6 +163,7 @@ pub(crate) enum SyncError {
 #[derive(Debug)]
 pub(crate) struct BindingHandle {
     pub(crate) fill: Mutex<crate::lazy::Cache>,
+    fill_retired: AtomicBool,
     /// Held by every writer of this generation's `db-upm` from its encoding through its rename,
     /// so an older encoding never lands over a newer one. Ordered after the commit lock and
     /// before `fill`: the BASE paths take it under the commit lock, a re-key's donor without it.
@@ -379,6 +380,7 @@ impl BindingHandle {
         let fill = Mutex::new(crate::lazy::Cache::load(&bind.generation));
         Self {
             fill,
+            fill_retired: AtomicBool::new(false),
             map_writer: Mutex::new(()),
             page_fetch_ms: AtomicU64::new(crate::lazy::DEFAULT_PAGE_FETCH_MS),
             generation: bind.generation,
@@ -556,6 +558,16 @@ impl BindingHandle {
     pub(crate) fn reset(&self) -> Option<ResetKind> {
         let n = usize::from(self.reset.load(Ordering::Acquire));
         RESETS.get(n.checked_sub(1)?).copied()
+    }
+
+    /// Fence old disk jobs before releasing a root to a new handle/lock for this generation.
+    pub(crate) fn retire_fills(&self) {
+        let _fill = self.fill.lock().unwrap_or_else(PoisonError::into_inner);
+        self.fill_retired.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn fills_retired(&self) -> bool {
+        self.fill_retired.load(Ordering::Acquire)
     }
 
     /// Records a reset: true for the first one, which stays.

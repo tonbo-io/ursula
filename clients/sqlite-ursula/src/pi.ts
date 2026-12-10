@@ -25,7 +25,7 @@ const groupedCommits = SqliteStorage.prototype.commit.length >= 3;
 
 /** {@link openUrsulaPiStorage}'s options: how to open the stream, Pi's node driver settings, and how long `close` waits. */
 export type UrsulaPiStorageOptions = Pick<NodeSqliteStorageOptions, "walAutoCheckpointPages" | "busyTimeoutMs"> &
-	Pick<OpenOptions, "dir" | "token" | "signal" | "maxPendingBytes" | "pageFetchMs" | "recreate"> & {
+	Pick<OpenOptions, "dir" | "token" | "signal" | "maxPendingBytes" | "pageFetchMs" | "fill" | "fillBytesPerSecond" | "recreate"> & {
 		/** How long the storage's `close` waits for `synced()` before it closes anyway: 10 s by default. */
 		readonly closeTimeoutMs?: number | undefined;
 	};

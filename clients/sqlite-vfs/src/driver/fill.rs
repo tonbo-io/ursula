@@ -37,6 +37,9 @@ enum Stage {
 
 #[derive(Debug)]
 pub(crate) struct Fill {
+    pub(crate) background: bool,
+    pub(crate) parked: bool,
+    pub(crate) reserved: Option<u64>,
     pub(crate) handle: Arc<BindingHandle>,
     pub(crate) url: Arc<str>,
     pub(crate) segment: u32,
@@ -75,6 +78,9 @@ impl Fill {
         segment: u32,
         now_ms: u64,
     ) -> Result<Self, FetchError> {
+        if handle.fills_retired() {
+            return Err(FetchError::Retired);
+        }
         let base = {
             let cache = handle.fill.lock().unwrap_or_else(PoisonError::into_inner);
             cache
@@ -121,6 +127,9 @@ impl Fill {
                 .load(std::sync::atomic::Ordering::Acquire),
         );
         Ok(Self {
+            background: false,
+            parked: false,
+            reserved: None,
             handle,
             url,
             segment,
@@ -140,6 +149,9 @@ impl Fill {
     }
 
     pub(crate) fn next(&self) -> Step {
+        if self.handle.fills_retired() {
+            return Step::Done(Err(FetchError::Retired));
+        }
         if let Some(kind) = self.handle.reset() {
             return Step::Done(Err(FetchError::Reset(kind)));
         }
@@ -172,7 +184,7 @@ impl Fill {
         }
         let request = match &self.stage {
             Stage::Head { .. } => Request::new(Method::Head, Target::Stream),
-            Stage::Index { download, .. } => download.request(self.token),
+            Stage::Index { download, .. } => download.index_request(self.token),
             Stage::Pack(pack) => pack.request(),
             Stage::Disk => {
                 return Step::Done(Err(FetchError::Unavailable(
@@ -191,6 +203,9 @@ impl Fill {
     }
 
     pub(crate) fn answered(&mut self, exchange: Exchange, now_ms: u64) -> Step {
+        if self.handle.fills_retired() {
+            return Step::Done(Err(FetchError::Retired));
+        }
         if self
             .handle
             .fill
@@ -361,6 +376,7 @@ impl Fill {
     pub(crate) fn disk_done(&mut self, result: Result<(), FetchError>, now_ms: u64) -> Step {
         match result {
             Ok(()) => Step::Done(Ok(())),
+            Err(FetchError::Retired) => Step::Done(Err(FetchError::Retired)),
             Err(FetchError::Reset(kind)) => Step::Done(Err(FetchError::Reset(kind))),
             Err(_) => {
                 // Corrupt pack bytes are retried from an index, with the ordinary backoff.
@@ -447,6 +463,9 @@ impl Job {
             .fill
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if self.handle.fills_retired() {
+            return Err(FetchError::Retired);
+        }
         if let Some(kind) = self.handle.reset() {
             return Err(FetchError::Reset(kind));
         }

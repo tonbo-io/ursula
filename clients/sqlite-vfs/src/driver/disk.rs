@@ -47,6 +47,9 @@ pub(crate) struct NewBuild {
     pub(crate) end: Offset,
     /// What becomes of the generation the build replaces when it publishes.
     pub(crate) fate: Fate,
+    /// The deadline of the open the build serves: a salvage's retries stop short of it and the
+    /// build publishes what it holds.
+    pub(crate) deadline_ms: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -54,6 +57,10 @@ pub(crate) enum DiskJob {
     DonorStart(super::donor::Start),
     DonorFinish(super::donor::Finish),
     Fill(super::fill::Job),
+    Salvage {
+        build: Box<Build>,
+        bytes: Vec<u8>,
+    },
     /// An open's local steps ([`prepare`]), in `root` when a reset binding of the process still
     /// holds the stream's root.
     Prepare {
@@ -127,6 +134,13 @@ impl DiskJob {
             Self::DonorStart(job) => DiskDone::DonorStarted(job.run()),
             Self::DonorFinish(job) => DiskDone::DonorFinished(job.run()),
             Self::Fill(job) => DiskDone::Filled(job.run()),
+            Self::Salvage { mut build, bytes } => {
+                build.salvage_install(&bytes);
+                DiskDone::Chunk {
+                    build,
+                    result: Ok(()),
+                }
+            }
             Self::Prepare { spec, root } => DiskDone::Prepared(prepare(&spec, root)),
             Self::NewBuild(job) => DiskDone::Built(new_build(job).map(Box::new)),
             Self::Download {

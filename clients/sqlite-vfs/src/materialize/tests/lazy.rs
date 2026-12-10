@@ -27,6 +27,7 @@ use ursula_headers::SnapshotRef;
 use super::*;
 use crate::codec::digest::SnapshotDigester;
 use crate::codec::frame::CONTENT_TYPE;
+use crate::codec::marker;
 use crate::codec::packed_snapshot::Index;
 use crate::codec::packed_snapshot::Segment;
 use crate::codec::snapshot::SnapshotFields;
@@ -45,7 +46,7 @@ use crate::wire::Method;
 use crate::wire::Request;
 use crate::wire::Target;
 
-const PATH: &str = "/v1/stream/db";
+pub(crate) const PATH: &str = "/v1/stream/db";
 
 fn part(server: &mut ModelServer, bytes: &[u8]) -> PartId {
     let request = Request {
@@ -161,6 +162,7 @@ fn build(server: &mut ModelServer, dir: &TempDir) -> (Arc<Root>, Published) {
         claim: None,
         end: Offset::ZERO,
         fate: Fate::Trash,
+        deadline_ms: None,
     })
     .unwrap();
     let mut step = build.next();
@@ -185,6 +187,15 @@ fn build(server: &mut ModelServer, dir: &TempDir) -> (Arc<Root>, Published) {
 }
 
 fn handle(root: Arc<Root>, published: Published, token: Incarnation) -> Arc<BindingHandle> {
+    handle_role(root, published, token, Role::Reader)
+}
+
+fn handle_role(
+    root: Arc<Root>,
+    published: Published,
+    token: Incarnation,
+    role: Role,
+) -> Arc<BindingHandle> {
     let m = published.m;
     let dir = m.generation.dir.parent().unwrap().to_owned();
     Arc::new(BindingHandle::new(
@@ -201,7 +212,7 @@ fn handle(root: Arc<Root>, published: Published, token: Incarnation) -> Arc<Bind
             attach: published.attach,
             provisional: false,
             dir,
-            role: Role::Reader,
+            role,
             closed: false,
         },
         root,
@@ -268,10 +279,11 @@ fn fill_traced(
 
 fn source(pages: u32, salt: u8) -> (ModelServer, Vec<u8>, Offset) {
     let mut server = ModelServer::new(ClusterId::new("cluster").unwrap(), 1);
-    let mut limits = server.limits();
-    limits.max_request_bytes = 4096;
-    limits.max_snapshot_bytes = Some(ursula_headers::MAX_SNAPSHOT_BYTES);
-    server.set_limits(limits);
+    server.set_limits(crate::model::Limits {
+        max_request_bytes: 4096,
+        max_snapshot_bytes: Some(ursula_headers::MAX_SNAPSHOT_BYTES),
+        ..server.limits()
+    });
     let create = Request {
         content_type: Some(CONTENT_TYPE.into()),
         ..Request::new(Method::Put, Target::Stream)
@@ -499,6 +511,554 @@ fn corrupt_segments_and_failed_disk_writes_never_mark_pages_present() {
     assert!(!map.is_present(1));
 }
 
+#[test]
+fn background_fill_matches_the_full_image_and_obeys_its_byte_budget() {
+    use crate::driver::BindingId;
+    use crate::driver::Io;
+    use crate::driver::core::Core;
+
+    let (mut server, image, offset) = source(258, 7);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("background-fill");
+    let (root, lazy) = build(&mut server, &dir);
+    let handle = handle(root, lazy, server.token(PATH).unwrap());
+    let mut core = Core::new([1; 32]);
+    let rate = 4096;
+    let mut now = 0;
+    let mut bytes = 0u64;
+    let mut ios = core.start_fill(
+        BindingId(1),
+        Arc::clone(&handle),
+        Arc::from("http://model/v1/stream/db"),
+        rate,
+        now,
+    );
+    let mut first_segments = Vec::new();
+    let mut heads = 0;
+    let mut indexes = 0;
+    let mut index_bytes = 0;
+    let mut index_total = None;
+    for _ in 0..10000 {
+        if let Some(io) = ios.pop() {
+            let next = match io {
+                Io::Http(io) => {
+                    heads += usize::from(io.request.method == Method::Head);
+                    indexes += usize::from(
+                        matches!(io.request.target, Target::Snapshot { .. })
+                            && matches!(
+                                io.request.range,
+                                Some(ursula_headers::ByteRange::Bounded { first: 0, .. })
+                            ),
+                    );
+                    if matches!(io.request.target, Target::Pack { .. }) {
+                        bytes += io.request.answer_bytes;
+                    }
+                    assert!(
+                        u128::from(bytes) * 1000 <= u128::from(now) * u128::from(rate),
+                        "ranges are paced before dispatch"
+                    );
+                    let answer = server.handle(PATH, &io.request);
+                    if matches!(io.request.target, Target::Snapshot { .. }) {
+                        index_bytes += answer.body.len() as u64;
+                        if let Ok(crate::wire::Typed::SnapshotRead {
+                            range: Some(span), ..
+                        }) = answer.parse(&io.request).typed
+                        {
+                            index_total = Some(span.total());
+                        }
+                    }
+                    core.completed(io.id, answer.received(&io.request), now)
+                }
+                Io::Disk(io) => {
+                    let before = handle.fill.lock().unwrap().absent_pages();
+                    let next = core.disk_done(io.id, io.job.run(), now);
+                    let after = handle.fill.lock().unwrap().absent_pages();
+                    first_segments.push(before - after);
+                    next
+                }
+            };
+            ios.extend(next);
+            assert!(ios.len() <= 2, "at most two background operations");
+        } else if handle.fill.lock().unwrap().absent_pages() == 0 {
+            break;
+        } else {
+            now = core.next_deadline().expect("background work has a wake-up");
+            ios.extend(core.tick(now));
+        }
+    }
+    assert_eq!(handle.fill.lock().unwrap().absent_pages(), 0);
+    assert_eq!(heads, 1, "one bootstrap HEAD for N background segments");
+    assert_eq!(
+        indexes, 1,
+        "later background segments reuse the verified index"
+    );
+    assert_eq!(
+        Some(index_bytes),
+        index_total,
+        "the prefix plus rest is one index download"
+    );
+    assert_eq!(first_segments.iter().sum::<u32>(), 258 - 64);
+    let mut expected = image;
+    marker::stamp(&mut expected, LINEAGE).unwrap();
+    assert_eq!(fs::read(handle.generation.db()).unwrap(), expected);
+}
+
+#[test]
+fn a_background_fill_yields_between_requests_to_a_demand_read() {
+    use crate::driver::BindingId;
+    use crate::driver::Io;
+    use crate::driver::core::Core;
+
+    let (mut server, image, offset) = source(258, 7);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("fill-priority");
+    let (root, lazy) = build(&mut server, &dir);
+    let handle = handle(root, lazy, server.token(PATH).unwrap());
+    let mut core = Core::new([1; 32]);
+    let background = core.start_fill(
+        BindingId(1),
+        Arc::clone(&handle),
+        Arc::from("http://model/v1/stream/db"),
+        4096,
+        0,
+    );
+    assert_eq!(background.len(), 1);
+    let (send, recv) = std::sync::mpsc::channel();
+    let mut demand = core.fetch_page(
+        BindingId(1),
+        Arc::clone(&handle),
+        Arc::from("http://model/v1/stream/db"),
+        4,
+        send,
+        0,
+    );
+    for io in background {
+        let Io::Http(io) = io else {
+            panic!("head");
+        };
+        assert!(
+            core.completed(
+                io.id,
+                server.handle(PATH, &io.request).received(&io.request),
+                0
+            )
+            .is_empty(),
+            "background cannot continue while a read waits"
+        );
+    }
+    while let Some(io) = demand.pop() {
+        demand.extend(match io {
+            Io::Http(io) => core.completed(
+                io.id,
+                server.handle(PATH, &io.request).received(&io.request),
+                0,
+            ),
+            Io::Disk(io) => core.disk_done(io.id, io.job.run(), 0),
+        });
+    }
+    assert_eq!(recv.recv().unwrap(), Ok(()));
+    // Once the demand is served, the parked background work has an immediate wake-up.
+    assert_eq!(core.next_deadline(), Some(0));
+    assert!(
+        core.tick(0).iter().all(
+            |io| matches!(io, Io::Http(http) if !matches!(http.request.target, Target::Pack { .. }))
+        ),
+        "only pack reads wait on their byte reservation"
+    );
+}
+
+#[test]
+fn released_pack_refusals_reach_head_and_recover_only_at_a_qualifying_offset() {
+    for role in [Role::Owner, Role::Reader] {
+        let (mut server, image, offset) = source(65, 1);
+        publish(&mut server, &image, offset, 1, None);
+        let dir = TempDir::new("released-fill");
+        let (root, lazy) = build(&mut server, &dir);
+        let handle = handle_role(root, lazy, server.token(PATH).unwrap(), role);
+        let frame = encode_commit(
+            CommitId {
+                lineage: LINEAGE,
+                position: Position(2),
+            },
+            &CommitRecord {
+                db_pages_after: 65,
+                pages: vec![(1, super::image(1, 2))],
+            },
+        )
+        .unwrap();
+        let end = server.foreign_append(PATH, &frame).unwrap();
+        if role == Role::Owner {
+            // The owner already has this identical page-one write. Its durable ACK may use
+            // the new snapshot; the open-time reader has never caught up to it.
+            let mut log = handle.log().unwrap();
+            let acked = log.append(&RecordBody::Commit { frame }).unwrap();
+            log.append(&RecordBody::Ack {
+                acked,
+                acked_offset: end,
+                log_bytes: 0,
+            })
+            .unwrap();
+        }
+        let mut fetch = Fill::new(
+            Arc::clone(&handle),
+            Arc::from("http://model/v1/stream/db"),
+            1,
+            0,
+        )
+        .unwrap();
+        let mut now = 0;
+        let mut step = fetch.next();
+        let mut released = false;
+        let mut fallback = false;
+        let mut result = None;
+        for _ in 0..1000 {
+            step = match step {
+                Step::Send(request, _) => {
+                    if matches!(request.target, Target::Pack { .. }) && !released {
+                        publish(&mut server, &image, end, 2, Some(offset));
+                        server.advance(ursula_headers::SNAPSHOT_RELEASE_GRACE_MS + 1);
+                        released = true;
+                        let answer = server.handle(PATH, &request);
+                        assert_eq!(answer.status, 404);
+                        fetch.answered(answer.received(&request), now)
+                    } else {
+                        if released && request.method == Method::Head {
+                            fallback = true;
+                        }
+                        fetch.answered(server.handle(PATH, &request).received(&request), now)
+                    }
+                }
+                Step::Disk(job) => fetch.disk_done(job.run(), now),
+                Step::Done(done) => {
+                    result = Some(done);
+                    break;
+                }
+                Step::Wait { at_ms, jitter_ms } => {
+                    now = at_ms.saturating_add(jitter_ms);
+                    fetch.next()
+                }
+            };
+        }
+        assert!(released && fallback);
+        if role == Role::Owner {
+            assert_eq!(result, Some(Ok(())));
+            assert_eq!(handle.fill.lock().unwrap().absent_pages(), 0);
+            assert_eq!(
+                &fs::read(handle.generation.db()).unwrap()[64 * PAGE..],
+                &image[64 * PAGE..]
+            );
+        } else {
+            assert_eq!(result, Some(Err(FetchError::Stale)));
+            assert_eq!(handle.fill.lock().unwrap().absent_pages(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_sparse_generation_is_hydrated_before_salvage_or_kept_incomplete_on_failure() {
+    // `blips`: one lost answer and one `401` mid-hydration, which the build's own retry policy
+    // rides out (a fresh connection, then a token reread), so the salvage still ends plain.
+    // `outage`: every salvage request is lost until the hydration's cutoff.
+    // `diverged`: the first salvage HEAD adopts the new token by its exact base; then a writer
+    // under that token publishes a snapshot with other bytes for page 65 and the base's packs go.
+    // The read's 404 sends the HEAD again, and that snapshot, which the old token's history never
+    // held, is not installed: the salvage stays incomplete.
+    for (outage, blips, diverged) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let dir = TempDir::new("sparse-salvage");
+        let (mut server, image, offset, root, lazy) = sparse_pending(&dir);
+        let old_token = server.token(PATH).unwrap();
+        server
+            .history_event(crate::model::HistoryEvent::NewHistory)
+            .unwrap();
+        assert_ne!(server.token(PATH).unwrap(), old_token);
+        let manifest = crate::open::salvage_manifest(
+            &lazy.m,
+            crate::salvage::Reason::HistoryChanged,
+            Some(server.token(PATH).unwrap()),
+        );
+        assert!(!manifest.plain);
+        assert_eq!(manifest.absent_pages, 1);
+        let mut manifest = manifest;
+        if diverged {
+            // Acknowledgments past the base, beyond where the diverged snapshot lands: an offset
+            // check alone would take it.
+            let acknowledged = manifest.acknowledged.as_mut().unwrap();
+            acknowledged.offset = Offset::from_u64(acknowledged.offset.get() + (1 << 20));
+        }
+        drop(lazy);
+        let mut rebuilding = crate::open::new_build(NewBuild {
+            root: Arc::clone(&root),
+            name: canonical_path("http://model/v1/stream/db").unwrap(),
+            lineage: Lineage([5; 16]),
+            cluster_id: ClusterId::new("cluster").unwrap(),
+            incarnation: server.token(PATH).unwrap(),
+            first: Position(100),
+            claim: None,
+            end: offset,
+            fate: Fate::Salvage(manifest),
+            deadline_ms: Some(60_000),
+        })
+        .unwrap();
+        let mut now = 0;
+        let mut step = rebuilding.next();
+        let mut salvage_requests = 0;
+        let mut flags = Vec::new();
+        let mut published = false;
+        let mut heads = 0;
+        let mut released = false;
+        for _ in 0..1000 {
+            step = match step {
+                BuildStep::Send { request, attempt } => {
+                    // As both drivers do: the first salvage request starts the cutoff.
+                    rebuilding.sending(now);
+                    if request.method == Method::Head {
+                        heads += 1;
+                    } else if diverged && heads > 1 && !released {
+                        release_under(&mut server, &image, offset);
+                        released = true;
+                    }
+                    if heads > 1 {
+                        salvage_requests += 1;
+                        flags.push((attempt.fresh_connection, attempt.refresh_token));
+                        if outage || (blips && salvage_requests == 2) {
+                            rebuilding.answered(
+                                crate::wire::Exchange::NoAnswer(crate::wire::NoAnswer::Lost {
+                                    reason: "outage during salvage".into(),
+                                }),
+                                now,
+                            )
+                        } else if blips && salvage_requests == 4 {
+                            rebuilding
+                                .answered(crate::wire::RawAnswer::new(401).received(&request), now)
+                        } else {
+                            rebuilding
+                                .answered(server.handle(PATH, &request).received(&request), now)
+                        }
+                    } else {
+                        rebuilding.answered(server.handle(PATH, &request).received(&request), now)
+                    }
+                }
+                BuildStep::Timer { at_ms, jitter_ms } => {
+                    now = now.max(at_ms + jitter_ms);
+                    rebuilding.next()
+                }
+                BuildStep::Download { chunk, bytes } => {
+                    rebuilding.download(chunk, &bytes).unwrap();
+                    rebuilding.next()
+                }
+                BuildStep::Salvage(bytes) => {
+                    rebuilding.salvage_install(&bytes);
+                    rebuilding.next()
+                }
+                BuildStep::Apply(frames) => {
+                    rebuilding.apply(&frames).unwrap();
+                    rebuilding.next()
+                }
+                BuildStep::Done => {
+                    rebuilding.publish().unwrap();
+                    published = true;
+                    break;
+                }
+                other => panic!("unexpected salvage build step {other:?}"),
+            };
+        }
+        assert!(published && salvage_requests > 0);
+        assert_eq!(released, diverged);
+        let incomplete = outage || diverged;
+        if blips {
+            assert_eq!(
+                flags[2],
+                (true, false),
+                "a fresh connection after the lost answer"
+            );
+            assert_eq!(flags[4], (false, true), "the token reread after the 401");
+        }
+        let salvages = crate::salvage::list(root.path()).unwrap();
+        let [saved] = salvages.as_slice() else {
+            panic!("one salvage");
+        };
+        assert_eq!(saved.manifest.plain, !incomplete);
+        assert_eq!(saved.manifest.absent_pages, u32::from(incomplete));
+        let bytes = fs::read(saved.dir.join("db")).unwrap();
+        if incomplete {
+            assert!(marker::is_marked(&bytes[..marker::LEN], LINEAGE));
+        } else {
+            assert_eq!(bytes, image);
+        }
+        crate::salvage::complete(&saved.dir, saved.manifest.clone()).unwrap();
+        assert_eq!(fs::read(saved.dir.join("db")).unwrap(), bytes);
+    }
+}
+
+/// The model stream of a 65-page database published as one packed snapshot, and a generation of
+/// it in `dir` built from that snapshot: sparse (page 65 absent), with a commit pending after its
+/// acknowledged position, which makes it a production salvage case after a history event. The
+/// commit writes an already-present page to its current bytes.
+pub(crate) fn sparse_pending(
+    dir: &TempDir,
+) -> (ModelServer, Vec<u8>, Offset, Arc<Root>, Published) {
+    let (mut server, image, offset) = source(65, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let (root, mut lazy) = build(&mut server, dir);
+    let mut page = Box::new([0; PAGE]);
+    page.copy_from_slice(&image[PAGE..2 * PAGE]);
+    let frame = encode_commit(
+        CommitId {
+            lineage: LINEAGE,
+            position: lazy.m.log.next_position(),
+        },
+        &CommitRecord {
+            db_pages_after: 65,
+            pages: vec![(2, page)],
+        },
+    )
+    .unwrap();
+    lazy.m.log.append(&RecordBody::Commit { frame }).unwrap();
+    lazy.m.log.sync().unwrap();
+    lazy.m = Box::new(materialize(&lazy.m.generation).unwrap());
+    assert!(crate::materialize::holds_data(&lazy.m));
+    assert_eq!(lazy.m.recovered.pending().len(), 1);
+    (server, image, offset, root, lazy)
+}
+
+/// The URL of the model stream [`sparse_pending`] serves.
+pub(crate) const URL: &str = "http://model/v1/stream/db";
+
+/// An owner's open of [`URL`] in `dir` that may take `timeout_ms`.
+pub(crate) fn owner_spec(dir: &std::path::Path, timeout_ms: u64) -> crate::open::OpenSpec {
+    crate::open::OpenSpec {
+        url: URL.to_owned(),
+        dir: dir.to_owned(),
+        activation: Activation([7; 16]),
+        max_pending_bytes: 1 << 20,
+        max_request_bytes: None,
+        max_commit_bytes: crate::capture::DEFAULT_MAX_COMMIT_BYTES,
+        timeout_ms,
+        access: crate::options::Access::Owner {
+            mode: crate::options::OwnerMode::Open { recreate: false },
+        },
+    }
+}
+
+/// Runs `core` against `server` from `ios`, `now` moving 100 ms between rounds, until `done`
+/// holds after a round. The requests `hold` matches are never sent: they come back, in order.
+pub(crate) fn run_core(
+    core: &mut crate::driver::core::Core,
+    server: &mut ModelServer,
+    mut ios: Vec<crate::driver::Io>,
+    now: &mut u64,
+    mut hold: impl FnMut(&Request) -> bool,
+    mut done: impl FnMut(&mut crate::driver::core::Core) -> bool,
+) -> Vec<crate::driver::HttpIo> {
+    use crate::driver::Io;
+    let mut held = Vec::new();
+    loop {
+        while let Some(io) = ios.pop() {
+            let next = match io {
+                Io::Http(io) if hold(&io.request) => {
+                    held.push(io);
+                    continue;
+                }
+                Io::Http(io) => core.completed(
+                    io.id,
+                    server.handle(PATH, &io.request).received(&io.request),
+                    *now,
+                ),
+                Io::Disk(io) => core.disk_done(io.id, io.job.run(), *now),
+            };
+            ios.extend(next);
+        }
+        if done(core) {
+            return held;
+        }
+        assert!(*now < 600_000, "the core never got there");
+        *now += 100;
+        ios.extend(core.tick(*now));
+    }
+}
+
+/// Holds a salvage's first request: the first HEAD after a read went out, as the build reads
+/// before its salvage does.
+pub(crate) fn salvage_head() -> impl FnMut(&Request) -> bool {
+    let mut read = false;
+    let mut held = false;
+    move |request| {
+        if request.method == Method::Get {
+            read = true;
+        }
+        let hold = !held && read && request.method == Method::Head;
+        held |= hold;
+        hold
+    }
+}
+
+// A salvage request that never answers: the hydration ends at its cutoff, halfway to the open's
+// deadline, the build publishes an incomplete salvage, and the open binds before its deadline.
+// The answer that comes later is never handed to the open.
+#[test]
+fn a_salvage_request_that_never_answers_ends_at_the_cutoff_and_the_open_binds() {
+    use crate::driver::OpenId;
+    use crate::driver::core::Core;
+
+    let dir = TempDir::new("salvage-cutoff");
+    let (mut server, _image, _offset, root, lazy) = sparse_pending(&dir);
+    let salvages = root.path().to_owned();
+    drop(lazy);
+    drop(root);
+    server
+        .history_event(crate::model::HistoryEvent::NewHistory)
+        .unwrap();
+    let deadline = 30_000;
+    let mut core = Core::new([1; 32]);
+    let mut now = 0;
+    let ios = core.open(OpenId(1), owner_spec(dir.path(), deadline), now);
+    let mut result = None;
+    let held = run_core(
+        &mut core,
+        &mut server,
+        ios,
+        &mut now,
+        salvage_head(),
+        |core| {
+            result = core.take_opened(OpenId(1));
+            result.is_some()
+        },
+    );
+    let bound = result.unwrap().expect("the open binds");
+    assert!(now < deadline, "bound at {now}");
+    assert!(now >= deadline / 2, "bound at {now}, before the cutoff");
+    let [late] = held.as_slice() else {
+        panic!("one salvage HEAD held: {held:?}");
+    };
+    let late = core.completed(
+        late.id,
+        server.handle(PATH, &late.request).received(&late.request),
+        now,
+    );
+    assert!(late.is_empty(), "{late:?}");
+    assert!(
+        matches!(bound.handle.attach, crate::driver::Attach::Built {
+            salvaged: Some(crate::salvage::Reason::HistoryChanged),
+            ..
+        }),
+        "{:?}",
+        bound.handle.attach
+    );
+    let salvages = crate::salvage::list(&salvages).unwrap();
+    let [saved] = salvages.as_slice() else {
+        panic!("one salvage: {salvages:?}");
+    };
+    assert!(!saved.manifest.plain);
+    assert_eq!(saved.manifest.absent_pages, 1);
+    let bytes = fs::read(saved.dir.join("db")).unwrap();
+    assert!(marker::is_marked(&bytes[..marker::LEN], LINEAGE));
+}
+
 /// Publishes a snapshot whose page 65 is 222s, above a reader's acknowledged offset. The older
 /// snapshot's packs, which the reader's absent page 65 needs, are released.
 fn release_under(server: &mut ModelServer, image: &[u8], offset: Offset) {
@@ -638,6 +1198,643 @@ fn later_segments_reuse_the_verified_index_without_a_head() {
         sent.iter().all(|r| matches!(r.target, Target::Pack { .. })),
         "{sent:?}"
     );
+}
+
+/// V4: retirement fences the old lock, cancels HTTP/rate waits, and releases the root without
+/// waiting for disk jobs, which refuse under the fence. Reopening the same generation and checkpointing cannot be overwritten by
+/// an old job, even when that job still holds a stale map where the new page is absent.
+#[test]
+fn retired_background_work_cannot_overwrite_a_reopened_generations_checkpoint() {
+    use crate::driver::BindingId;
+    use crate::driver::Io;
+    use crate::driver::core::Core;
+    use crate::driver::disk::DiskJob;
+
+    for phase in ["http", "rate", "disk"] {
+        let (mut server, image, offset) = source(65, 1);
+        publish(&mut server, &image, offset, 1, None);
+        let dir = TempDir::new("fill-retirement-fence");
+        let (root, lazy) = build(&mut server, &dir);
+        let old = handle(root, lazy, server.token(PATH).unwrap());
+        let mut core = Core::new([1; 32]);
+        let binding = BindingId(1);
+        core.adopt_reader(binding, Arc::clone(&old));
+        let mut now = 0;
+        let mut ios = core.start_fill(
+            binding,
+            Arc::clone(&old),
+            Arc::from("http://model/v1/stream/db"),
+            4096,
+            now,
+        );
+        let mut held = None;
+        for _ in 0..10000 {
+            if let Some(io) = ios.pop() {
+                if matches!(&io, Io::Http(http) if phase == "http" && matches!(http.request.target, Target::Pack { .. }))
+                    || (phase == "disk" && matches!(&io, Io::Disk(_)))
+                {
+                    held = Some(io);
+                    break;
+                }
+                ios.extend(match io {
+                    Io::Http(http) => core.completed(
+                        http.id,
+                        server.handle(PATH, &http.request).received(&http.request),
+                        now,
+                    ),
+                    Io::Disk(disk) => core.disk_done(disk.id, disk.job.run(), now),
+                });
+            } else {
+                let next = core.next_deadline().expect("unfinished background fill");
+                if phase == "rate" && next > now {
+                    break;
+                }
+                now = next;
+                ios.extend(core.tick(now));
+            }
+        }
+        // A second, already decoded disk job models a delayed old worker. It deliberately keeps
+        // its old handle/map across the new handle's checkpoint, pinning the fill-lock fence.
+        let mut fetch = Fill::new(
+            Arc::clone(&old),
+            Arc::from("http://model/v1/stream/db"),
+            1,
+            now,
+        )
+        .unwrap();
+        let mut step = fetch.next();
+        let late_job = loop {
+            step = match step {
+                Step::Send(request, _) => {
+                    fetch.answered(server.handle(PATH, &request).received(&request), now)
+                }
+                Step::Wait { at_ms, jitter_ms } => {
+                    now = at_ms + jitter_ms;
+                    fetch.next()
+                }
+                Step::Disk(job) => break job,
+                Step::Done(other) => panic!("missing old disk job: {other:?}"),
+            };
+        };
+        assert!(core.retire_untaken(binding, now).is_empty());
+        assert!(old.fills_retired());
+        assert!(
+            !old.holds_root(),
+            "retirement releases the root at once: an outstanding job refuses under the fence"
+        );
+        if phase == "disk" {
+            let Io::Disk(disk) = held.take().expect("disk outstanding") else {
+                panic!("disk");
+            };
+            assert!(matches!(disk.job, DiskJob::Fill(_)));
+            core.disk_done(disk.id, disk.job.run(), now);
+        }
+        let root = Arc::new(
+            Root::lock(
+                dir.path(),
+                &canonical_path("http://model/v1/stream/db").unwrap(),
+            )
+            .unwrap(),
+        );
+        let generation = root.current().unwrap().unwrap();
+        let reopened = handle(
+            root,
+            Published {
+                m: Box::new(materialize(&generation).unwrap()),
+                highest: None,
+                attach: old.attach,
+                head: None,
+            },
+            server.token(PATH).unwrap(),
+        );
+        let position = {
+            let mut log = reopened.log().unwrap();
+            let frame = encode_commit(
+                CommitId {
+                    lineage: LINEAGE,
+                    position: log.next_position(),
+                },
+                &CommitRecord {
+                    db_pages_after: 65,
+                    pages: vec![(65, Box::new([123; PAGE]))],
+                },
+            )
+            .unwrap();
+            let position = log.append(&RecordBody::Commit { frame }).unwrap();
+            log.sync().unwrap();
+            position
+        };
+        let db = File::options()
+            .read(true)
+            .write(true)
+            .open(reopened.generation.db())
+            .unwrap();
+        {
+            let mut cache = reopened.fill.lock().unwrap();
+            let mut checkpoint = crate::applier::PageBatch::default();
+            checkpoint.commit(65, [(65, Box::new([123; PAGE]))]);
+            checkpoint
+                .flush(&db, &reopened.generation.db(), LINEAGE, || Ok(()))
+                .unwrap();
+            db.sync_all().unwrap();
+            let map = cache.map.as_mut().unwrap();
+            map.record(65, [65], position);
+            map.write_atomic(&reopened.generation.dir.join("db-upm"))
+                .unwrap();
+        }
+        {
+            let mut log = reopened.log().unwrap();
+            log.append(&RecordBody::Base { position }).unwrap();
+            log.sync().unwrap();
+        }
+        assert_eq!(late_job.run(), Err(FetchError::Retired));
+        if let Some(Io::Http(http)) = held {
+            assert!(
+                core.completed(
+                    http.id,
+                    server.handle(PATH, &http.request).received(&http.request),
+                    now
+                )
+                .is_empty()
+            );
+        }
+        assert!(
+            core.tick(now + 60_000).is_empty(),
+            "cancelled rate waits do not restart"
+        );
+        let mut page = [0; PAGE];
+        db.read_exact_at(&mut page, page_offset(65)).unwrap();
+        assert_eq!(page, [123; PAGE], "{phase}");
+    }
+}
+
+/// next_deadline must not contend with a checkpoint's page-map lock while work is already out.
+#[test]
+fn background_deadlines_do_not_lock_the_page_map() {
+    use crate::driver::BindingId;
+    use crate::driver::core::Core;
+    let (mut server, image, offset) = source(65, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("fill-deadline-lock");
+    let (root, lazy) = build(&mut server, &dir);
+    let handle = handle(root, lazy, server.token(PATH).unwrap());
+    let mut core = Core::new([1; 32]);
+    core.start_fill(
+        BindingId(1),
+        Arc::clone(&handle),
+        Arc::from("http://model/v1/stream/db"),
+        4096,
+        0,
+    );
+    let guard = handle.fill.lock().unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let _sent = send.send(core.next_deadline());
+    });
+    let deadline = recv.recv_timeout(std::time::Duration::from_secs(1));
+    drop(guard);
+    thread.join().unwrap();
+    assert_eq!(deadline.unwrap(), None);
+}
+
+/// The VFS read path counts foreground failures. The core must not count them a second time.
+#[test]
+fn foreground_fill_failure_is_not_counted_by_the_background_driver() {
+    use crate::driver::BindingId;
+    use crate::driver::Io;
+    use crate::driver::core::Core;
+    let (mut server, image, offset) = source(130, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("fill-error-owner");
+    let (root, lazy) = build(&mut server, &dir);
+    let handle = handle(root, lazy, server.token(PATH).unwrap());
+    let mut core = Core::new([1; 32]);
+    let background = core.start_fill(
+        BindingId(1),
+        Arc::clone(&handle),
+        Arc::from("http://model/v1/stream/db"),
+        4096,
+        0,
+    );
+    let (send, recv) = std::sync::mpsc::channel();
+    let ios = core.fetch_page(
+        BindingId(1),
+        Arc::clone(&handle),
+        Arc::from("http://model/v1/stream/db"),
+        2,
+        send,
+        0,
+    );
+    for io in background {
+        let Io::Http(http) = io else {
+            panic!("bootstrap HEAD");
+        };
+        assert!(
+            core.completed(
+                http.id,
+                server.handle(PATH, &http.request).received(&http.request),
+                0
+            )
+            .is_empty(),
+            "background parks behind the demand read"
+        );
+    }
+    for io in ios {
+        let Io::Http(http) = io else {
+            panic!("HEAD");
+        };
+        core.completed(
+            http.id,
+            crate::wire::Exchange::NoAnswer(crate::wire::NoAnswer::Lost {
+                reason: "timeout".into(),
+            }),
+            30_000,
+        );
+    }
+    let error = recv.recv().unwrap().unwrap_err();
+    assert_eq!(handle.fill.lock().unwrap().errors, 0);
+    handle.fill.lock().unwrap().failed(error);
+    assert_eq!(handle.fill.lock().unwrap().errors, 1);
+    core.tick(30_000);
+    assert_eq!(
+        handle.fill.lock().unwrap().errors,
+        1,
+        "a parked fill does not time out with the demand read"
+    );
+}
+
+/// The owner cannot trust a snapshot above its ACK. Repeated background attempts after a release
+/// use Policy's growing jitter span, rather than a fixed one-second retry forever.
+#[test]
+fn a_background_owner_without_a_qualifying_snapshot_backs_off_between_attempts() {
+    use crate::driver::BindingId;
+    use crate::driver::Io;
+    use crate::driver::core::Core;
+    let (mut server, image, offset) = source(65, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("fill-owner-backoff");
+    let (root, lazy) = build(&mut server, &dir);
+    let handle = handle_role(root, lazy, server.token(PATH).unwrap(), Role::Owner);
+    release_under(&mut server, &image, offset);
+    let mut core = Core::new([1; 32]);
+    let mut now = 0;
+    let mut ios = core.start_fill(
+        BindingId(1),
+        Arc::clone(&handle),
+        Arc::from("http://model/v1/stream/db"),
+        4096,
+        now,
+    );
+    let mut failures = 0;
+    let mut waits = Vec::new();
+    for _ in 0..10000 {
+        if let Some(io) = ios.pop() {
+            ios.extend(match io {
+                Io::Http(http) => core.completed(
+                    http.id,
+                    server.handle(PATH, &http.request).received(&http.request),
+                    now,
+                ),
+                Io::Disk(disk) => core.disk_done(disk.id, disk.job.run(), now),
+            });
+        } else {
+            let errors = handle.fill.lock().unwrap().errors;
+            let deadline = core.next_deadline().expect("background retry");
+            if errors > failures {
+                failures = errors;
+                let wait = deadline.saturating_sub(now);
+                assert!(
+                    wait <= crate::replicator::backoff::backoff_ms(errors as u32),
+                    "Policy's jitter span"
+                );
+                waits.push(wait);
+                if failures >= 8 {
+                    break;
+                }
+            }
+            now = deadline;
+            ios.extend(core.tick(now));
+        }
+    }
+    assert_eq!(failures, 8);
+    assert!(
+        waits
+            .iter()
+            .any(|wait| *wait > crate::replicator::backoff::BACKOFF_START_MS)
+    );
+    assert_eq!(handle.fill.lock().unwrap().absent_pages(), 1);
+    assert_eq!(handle.reset(), None);
+}
+
+/// An owner closed with a fill disk job still out reopens in the same process at once: its
+/// retirement (settle, then retire) releases the root without waiting for the job, which then
+/// refuses under the fence and leaves the new binding alone.
+#[test]
+fn an_owner_closed_with_a_fill_disk_job_out_reopens_at_once() {
+    use crate::driver::DiskIo;
+    use crate::driver::DriverEvent;
+    use crate::driver::Holder;
+    use crate::driver::Io;
+    use crate::driver::OpenId;
+    use crate::driver::core::Core;
+    use crate::driver::disk::DiskDone;
+    use crate::driver::disk::DiskJob;
+
+    const URL: &str = "http://model/v1/stream/db";
+    let (mut server, image, offset) = source(65, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("owner-close-reopen");
+    let spec = || crate::open::OpenSpec {
+        url: URL.to_owned(),
+        dir: dir.path().to_owned(),
+        activation: crate::ids::Activation([1; 16]),
+        max_pending_bytes: 1 << 20,
+        max_request_bytes: None,
+        max_commit_bytes: crate::capture::DEFAULT_MAX_COMMIT_BYTES,
+        timeout_ms: 30_000,
+        access: crate::options::Access::Owner {
+            mode: crate::options::OwnerMode::Open { recreate: false },
+        },
+    };
+    // Runs the core's work against the server, keeping every fill disk job out.
+    let run = |core: &mut Core,
+               server: &mut ModelServer,
+               ios: Vec<Io>,
+               held: &mut Vec<DiskIo>,
+               now: u64| {
+        let mut ios = ios;
+        while let Some(io) = ios.pop() {
+            let next = match io {
+                Io::Http(http) => core.completed(
+                    http.id,
+                    server.handle(PATH, &http.request).received(&http.request),
+                    now,
+                ),
+                Io::Disk(disk) if matches!(disk.job, DiskJob::Fill(_)) => {
+                    held.push(disk);
+                    Vec::new()
+                }
+                Io::Disk(disk) => core.disk_done(disk.id, disk.job.run(), now),
+            };
+            ios.extend(next);
+        }
+    };
+    let open = |core: &mut Core,
+                server: &mut ModelServer,
+                held: &mut Vec<DiskIo>,
+                id: u64,
+                now: &mut u64| {
+        let ios = core.open(OpenId(id), spec(), *now);
+        run(core, server, ios, held, *now);
+        for _ in 0..1000 {
+            if let Some(result) = core.take_opened(OpenId(id)) {
+                return result;
+            }
+            *now = core.next_deadline().unwrap_or(*now + 100).max(*now + 1);
+            let ios = core.tick(*now);
+            run(core, server, ios, held, *now);
+        }
+        panic!("the open never resolved");
+    };
+
+    let mut core = Core::new([1; 32]);
+    let mut held = Vec::new();
+    let mut now = 0;
+    let bound = open(&mut core, &mut server, &mut held, 1, &mut now).unwrap();
+    assert!(bound.handle.connect(Holder::Host).is_some());
+    assert!(
+        bound.handle.fill.lock().unwrap().absent_pages() > 0,
+        "built lazily"
+    );
+    let (send, _recv) = std::sync::mpsc::channel();
+    let ios = core.fetch_page(
+        bound.binding,
+        Arc::clone(&bound.handle),
+        Arc::from(URL),
+        1,
+        send,
+        now,
+    );
+    run(&mut core, &mut server, ios, &mut held, now);
+    assert_eq!(held.len(), 1, "the fill's disk job is out");
+
+    // The last connection closes: the binding settles and retires with the job still out.
+    assert!(bound.handle.disconnect(Holder::Host), "the last connection");
+    let ios = core.retire(bound.binding, now);
+    run(&mut core, &mut server, ios, &mut held, now);
+    for _ in 0..100 {
+        if core
+            .events_since(0)
+            .0
+            .iter()
+            .any(|e| matches!(e, DriverEvent::Retired { binding } if *binding == bound.binding))
+        {
+            break;
+        }
+        now = core.next_deadline().unwrap_or(now + 100).max(now + 1);
+        let ios = core.tick(now);
+        run(&mut core, &mut server, ios, &mut held, now);
+    }
+    assert!(
+        core.events_since(0)
+            .0
+            .iter()
+            .any(|e| matches!(e, DriverEvent::Retired { binding } if *binding == bound.binding)),
+        "the binding retired with its fill disk job out"
+    );
+    assert!(!bound.handle.holds_root());
+    assert_eq!(held.len(), 1);
+
+    let reopened = open(&mut core, &mut server, &mut held, 2, &mut now)
+        .expect("a same-process reopen after a close is not in_use");
+    assert!(reopened.handle.holds_root());
+    let disk = held.remove(0);
+    let done = disk.job.run();
+    assert!(matches!(&done, DiskDone::Filled(Err(FetchError::Retired))));
+    assert!(core.disk_done(disk.id, done, now).is_empty());
+    assert_eq!(reopened.handle.reset(), None);
+    assert!(reopened.handle.holds_root());
+}
+
+/// A demand read of a segment whose earlier demand timed out while its disk job was out (a
+/// tombstone) waits for that job, sending nothing of its own, and is served by its result: the
+/// read gets no error for a condition that clears when the job returns.
+#[test]
+fn a_demand_behind_a_tombstone_is_served_when_its_disk_job_returns() {
+    use crate::driver::BindingId;
+    use crate::driver::Io;
+    use crate::driver::core::Core;
+    use crate::driver::disk::DiskDone;
+
+    let (mut server, image, offset) = source(65, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("demand-behind-tombstone");
+    let (root, lazy) = build(&mut server, &dir);
+    let handle = handle(root, lazy, server.token(PATH).unwrap());
+    let binding = BindingId(1);
+    let mut core = Core::new([1; 32]);
+    core.adopt_reader(binding, Arc::clone(&handle));
+    let (send, recv) = std::sync::mpsc::channel();
+    let mut ios = core.fetch_page(
+        binding,
+        Arc::clone(&handle),
+        Arc::from("http://model/v1/stream/db"),
+        1,
+        send,
+        0,
+    );
+    let disk = loop {
+        let io = ios.pop().expect("demand fill work");
+        match io {
+            Io::Http(http) => ios.extend(core.completed(
+                http.id,
+                server.handle(PATH, &http.request).received(&http.request),
+                0,
+            )),
+            Io::Disk(disk) => break disk,
+        }
+    };
+    assert!(core.tick(30_000).is_empty());
+    assert!(matches!(
+        recv.recv().unwrap(),
+        Err(FetchError::Unavailable(_))
+    ));
+    let (send, recv) = std::sync::mpsc::channel();
+    assert!(
+        core.fetch_page(
+            binding,
+            Arc::clone(&handle),
+            Arc::from("http://model/v1/stream/db"),
+            1,
+            send,
+            30_001
+        )
+        .is_empty(),
+        "the demand sends nothing while the tombstone's job is out"
+    );
+    assert!(recv.try_recv().is_err(), "it waits for the job");
+    let done = disk.job.run();
+    assert!(matches!(&done, DiskDone::Filled(Ok(()))));
+    assert!(
+        core.disk_done(disk.id, done, 30_002).is_empty(),
+        "the job's result answers the demand"
+    );
+    assert_eq!(recv.recv().unwrap(), Ok(()));
+    assert!(
+        handle
+            .fill
+            .lock()
+            .unwrap()
+            .map
+            .as_ref()
+            .unwrap()
+            .is_present(65)
+    );
+    let found = fs::read(handle.generation.db()).unwrap();
+    assert_eq!(&found[64 * PAGE..65 * PAGE], &image[64 * PAGE..65 * PAGE]);
+    assert_eq!(core.next_deadline(), None, "no Fill remains");
+}
+
+/// V4 also covers a disk job whose demand Fill no longer exists: the deadline drops the Fill,
+/// the disk tombstone survives cancellation, and once retired the job refuses to write.
+#[test]
+fn a_timed_out_demand_disk_job_cannot_write_after_its_binding_retires() {
+    use crate::driver::BindingId;
+    use crate::driver::Io;
+    use crate::driver::core::Core;
+    use crate::driver::disk::DiskDone;
+
+    let (mut server, image, offset) = source(65, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("demand-disk-timeout-retire");
+    let (root, lazy) = build(&mut server, &dir);
+    let handle = handle(root, lazy, server.token(PATH).unwrap());
+    let binding = BindingId(1);
+    let mut core = Core::new([1; 32]);
+    core.adopt_reader(binding, Arc::clone(&handle));
+    let (send, recv) = std::sync::mpsc::channel();
+    let mut ios = core.fetch_page(
+        binding,
+        Arc::clone(&handle),
+        Arc::from("http://model/v1/stream/db"),
+        1,
+        send,
+        0,
+    );
+    let disk = loop {
+        let io = ios.pop().expect("demand fill work");
+        match io {
+            Io::Http(http) => ios.extend(core.completed(
+                http.id,
+                server.handle(PATH, &http.request).received(&http.request),
+                0,
+            )),
+            Io::Disk(disk) => break disk,
+        }
+    };
+    let before_db = fs::read(handle.generation.db()).unwrap();
+    let before_map = fs::read(handle.generation.dir.join("db-upm")).unwrap();
+    assert!(
+        !handle
+            .fill
+            .lock()
+            .unwrap()
+            .map
+            .as_ref()
+            .unwrap()
+            .is_present(65)
+    );
+    assert_eq!(core.next_deadline(), Some(30_000));
+    assert!(core.tick(30_000).is_empty());
+    assert!(
+        matches!(recv.recv().unwrap(), Err(FetchError::Unavailable(_))),
+        "the demand Fill was dropped on its deadline while its disk job stayed out"
+    );
+    assert_eq!(
+        core.next_deadline(),
+        None,
+        "no live Fill remains to time out again"
+    );
+    // A new request waits for the old job's result, sending nothing of its own.
+    let (send, recv) = std::sync::mpsc::channel();
+    assert!(
+        core.fetch_page(
+            binding,
+            Arc::clone(&handle),
+            Arc::from("http://model/v1/stream/db"),
+            1,
+            send,
+            30_001
+        )
+        .is_empty()
+    );
+    assert!(recv.try_recv().is_err(), "it waits for the job");
+    assert_eq!(core.next_deadline(), Some(60_001), "under its own deadline");
+    assert!(core.retire_untaken(binding, 30_002).is_empty());
+    assert_eq!(recv.recv().unwrap(), Err(FetchError::Retired));
+    assert!(handle.fills_retired());
+    assert!(
+        !handle.holds_root(),
+        "retirement does not wait for the orphan disk job"
+    );
+    let done = disk.job.run();
+    assert!(matches!(&done, DiskDone::Filled(Err(FetchError::Retired))));
+    assert_eq!(fs::read(handle.generation.db()).unwrap(), before_db);
+    assert_eq!(
+        fs::read(handle.generation.dir.join("db-upm")).unwrap(),
+        before_map
+    );
+    assert!(
+        !handle
+            .fill
+            .lock()
+            .unwrap()
+            .map
+            .as_ref()
+            .unwrap()
+            .is_present(65)
+    );
+    assert!(core.disk_done(disk.id, done, 30_003).is_empty());
 }
 
 fn rebound(root: Arc<Root>, m: Materialized, token: Incarnation) -> Arc<BindingHandle> {

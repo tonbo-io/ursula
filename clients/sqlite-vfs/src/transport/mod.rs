@@ -181,6 +181,11 @@ pub(crate) fn read_split_answer(
     limit: u64,
     mut body: impl Read,
 ) -> Exchange {
+    // A bounded body read must still expose refusals to the driver's state machine. In
+    // particular a released pack's 404 triggers HEAD rather than retrying a lost answer.
+    if !(200..300).contains(&answer.status) {
+        return Exchange::Answered(Box::new(answer));
+    }
     let matches_range = matches!(&answer.typed,
         Ok(Typed::SnapshotRead { range: Some(span), .. } | Typed::PackRead { range: Some(span), .. })
             if request.range == Some(ByteRange::Bounded { first: span.first(), last: span.last() })

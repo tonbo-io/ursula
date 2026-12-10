@@ -669,6 +669,12 @@ pub(crate) struct Build {
     installed: Option<Offset>,
     /// What becomes of the generation the publish supersedes.
     fate: Fate,
+    salvage_fill: Option<crate::salvage::fill::Fill>,
+    /// The open's deadline, when an open drives the build.
+    deadline_ms: Option<u64>,
+    /// When hydration ends ([`Build::cutoff`]): halfway from its first request to the open's
+    /// deadline, so the publish and the takeover keep the other half.
+    cutoff_ms: Option<u64>,
     /// The latest HEAD the build read: a fresh build that started over after a history change
     /// takes over with its token.
     head: Option<StreamHead>,
@@ -757,6 +763,20 @@ pub(crate) struct Download {
 }
 
 impl Download {
+    /// One bounded index range. The first range reads only the mandatory USS4 prefix, then
+    /// Content-Range bounds every later range; unlike full builds, fills never fan out here.
+    pub(crate) fn index_request(&self, incarnation: Incarnation) -> Request {
+        let size = if self.total.is_none() {
+            crate::codec::packed_snapshot::PREFIX as u64
+        } else {
+            self.chunk
+        };
+        let mut request =
+            Request::snapshot_read(self.snapshot.offset, incarnation, self.part(size));
+        request.split_part = true;
+        request
+    }
+
     /// The next ranged read of the snapshot, under `incarnation`. A read after one that got no
     /// definite answer waits for an answer body as large as the whole snapshot may be: a
     /// layer that strips `Range` (and so timed the read out) answers the whole body.
@@ -869,6 +889,8 @@ pub(crate) enum BuildStep {
     Restart,
     /// Everything is read and applied: publish (a disk job: [`Build::publish`]).
     Done,
+    /// Hydrate the superseded generation before its salvage is published.
+    Salvage(Vec<u8>),
     /// A fresh build found the stream missing: it is abandoned and the open goes back through
     /// the open table (a disk job: [`Build::abandon`], then [`prepare_locked`] under the lock it
     /// held).
@@ -886,9 +908,14 @@ impl Build {
         root: Arc<Root>,
         header: SegmentHeader,
         end: Offset,
-        fate: Fate,
+        mut fate: Fate,
+        deadline_ms: Option<u64>,
     ) -> Self {
+        let salvage_fill = crate::salvage::fill::prepare(&root, &mut fate);
         Self {
+            salvage_fill,
+            deadline_ms,
+            cutoff_ms: None,
             building,
             root,
             base: Position(header.first_position.0.saturating_sub(1)),
@@ -925,7 +952,15 @@ impl Build {
                 Some(pack) => pack.request(),
                 None => return BuildStep::Fail(OpenError::Panicked),
             },
-            BuildStage::Tail if self.fetch.done() => return BuildStep::Done,
+            BuildStage::Tail if self.fetch.done() => {
+                return match self.salvage_fill.as_ref().and_then(|fill| fill.request()) {
+                    Some(request) => BuildStep::Send {
+                        request,
+                        attempt: self.attempt,
+                    },
+                    None => BuildStep::Done,
+                };
+            }
             BuildStage::Tail => self.fetch.request(),
             BuildStage::Restarting => return BuildStep::Restart,
         };
@@ -954,6 +989,23 @@ impl Build {
 
     /// The answer to the last request.
     pub(crate) fn answered(&mut self, exchange: Exchange, now_ms: u64) -> BuildStep {
+        if self.stage == BuildStage::Tail
+            && self.fetch.done()
+            && let Some(fill) = &mut self.salvage_fill
+        {
+            use crate::salvage::fill::Outcome;
+            match fill.answered(&exchange) {
+                Outcome::Continue => self.salvage_succeeded(),
+                Outcome::Install(bytes) => {
+                    self.salvage_succeeded();
+                    return BuildStep::Salvage(bytes);
+                }
+                Outcome::Again => return self.salvage_failed(Some(&exchange), now_ms),
+                Outcome::Recheck => return self.salvage_failed(None, now_ms),
+                Outcome::Failed => self.salvage_fill = None,
+            }
+            return self.next();
+        }
         let answer = match &exchange {
             Exchange::Answered(answer) => Some(answer),
             Exchange::NoAnswer(_) => None,
@@ -1164,6 +1216,93 @@ impl Build {
         }
     }
 
+    /// Whether the build hydrates the generation it salvages: its tail is read, and only salvage
+    /// requests remain.
+    fn hydrating(&self) -> bool {
+        self.stage == BuildStage::Tail && self.fetch.done() && self.salvage_fill.is_some()
+    }
+
+    /// The driver sends a request of the build at `now_ms`. The first salvage request sets the
+    /// hydration's cutoff, halfway to the open's deadline.
+    pub(crate) fn sending(&mut self, now_ms: u64) {
+        if self.hydrating()
+            && self.cutoff_ms.is_none()
+            && let Some(deadline) = self.deadline_ms
+        {
+            self.cutoff_ms = Some(now_ms.saturating_add(deadline.saturating_sub(now_ms) / 2));
+        }
+    }
+
+    /// When hydration ends, while it lasts. A salvage request may take longer than the open has
+    /// left (requests time out only at the agent's global timeout); the cutoff does not wait for
+    /// one.
+    pub(crate) fn cutoff(&self) -> Option<u64> {
+        self.cutoff_ms.filter(|_| self.hydrating())
+    }
+
+    /// At the cutoff: hydration ends, and the build publishes what it holds. The driver never
+    /// hands the build the answer to a salvage request still out.
+    pub(crate) fn end_hydration(&mut self) -> BuildStep {
+        self.salvage_fill = None;
+        self.next()
+    }
+
+    fn salvage_succeeded(&mut self) {
+        self.retry.succeeded();
+        self.attempt = Attempt::default();
+    }
+
+    /// A salvage request that decided nothing (`exchange`), or an answer under another token
+    /// (`None`). The build's own policy applies: its backoff, a fresh connection after no answer,
+    /// a token refresh after a `401`, and the HEAD again after a `404` or `412`, at most
+    /// [`MAX_BUILD_RECHECKS`] times. A wait that would reach the hydration's cutoff, or a refusal,
+    /// ends the hydration, and the build publishes what it holds. A build whose driver never
+    /// reported a send has no cutoff; the open's deadline bounds its waits instead.
+    fn salvage_failed(&mut self, exchange: Option<&Exchange>, now_ms: u64) -> BuildStep {
+        let failure = match exchange {
+            Some(exchange) => self.retry.failed(exchange, now_ms),
+            None => Failure::Restart,
+        };
+        let wait = match failure {
+            Failure::Again {
+                at_ms,
+                jitter_ms,
+                attempt,
+            } => {
+                self.attempt = attempt;
+                Some((at_ms, jitter_ms))
+            }
+            Failure::Restart if self.rechecks >= MAX_BUILD_RECHECKS => None,
+            Failure::Restart => {
+                self.rechecks = self.rechecks.saturating_add(1);
+                if let Some(fill) = &mut self.salvage_fill {
+                    fill.recheck();
+                }
+                match self.recheck.backoff(None, Attempt::default(), now_ms) {
+                    Next::Wait {
+                        at_ms, jitter_ms, ..
+                    } => Some((at_ms, jitter_ms)),
+                    Next::Resend(_) | Next::Head(_) | Next::Reset(_) => Some((now_ms, 0)),
+                }
+            }
+            Failure::Closed => None,
+        };
+        match wait {
+            Some((at_ms, jitter_ms))
+                if self
+                    .cutoff_ms
+                    .or(self.deadline_ms)
+                    .is_none_or(|cutoff| at_ms.saturating_add(jitter_ms) < cutoff) =>
+            {
+                BuildStep::Timer { at_ms, jitter_ms }
+            }
+            _ => {
+                self.salvage_fill = None;
+                self.next()
+            }
+        }
+    }
+
     /// After the open's backoff, the HEAD again, at most [`MAX_BUILD_RECHECKS`] times.
     fn recheck(&mut self, now_ms: u64) -> BuildStep {
         self.rechecks = self.rechecks.saturating_add(1);
@@ -1371,11 +1510,12 @@ impl Build {
             restarts,
             rechecks,
             fate,
+            deadline_ms,
             ceiling,
             ..
         } = self;
         building.discard().map_err(local)?;
-        let mut build = start_build(root, header, fetch.stream.end(), fate)?;
+        let mut build = start_build(root, header, fetch.stream.end(), fate, deadline_ms)?;
         if let Some(end) = ceiling {
             build.bound_to(end);
         }
@@ -1405,7 +1545,18 @@ impl Build {
     /// Disk job: publishes the complete generation by one rename (the one it supersedes is
     /// trashed or salvaged then) and materializes it. Its log is trimmed only then, once the
     /// generation it superseded is gone ([`materialize::trim_published`]).
-    pub(crate) fn publish(self) -> Result<Published, OpenError> {
+    pub(crate) fn salvage_install(&mut self, bytes: &[u8]) {
+        if let Some(fill) = &mut self.salvage_fill
+            && fill.install(bytes).is_err()
+        {
+            self.salvage_fill = None;
+        }
+    }
+
+    pub(crate) fn publish(mut self) -> Result<Published, OpenError> {
+        // Read the durable map again, including partial progress from a failed hydration.
+        // No network work occurs here: the requests completed before the publish disk job.
+        let _remaining = crate::salvage::fill::prepare(&self.root, &mut self.fate);
         let highest = self.fetch.highest_epoch;
         let salvaged = match &self.fate {
             Fate::Trash => None,
@@ -1466,6 +1617,7 @@ pub(crate) fn new_build(job: NewBuild) -> Result<Build, OpenError> {
         claim,
         end,
         fate,
+        deadline_ms,
     } = job;
     let before = Position(first.0.saturating_sub(1));
     let header = SegmentHeader {
@@ -1481,7 +1633,7 @@ pub(crate) fn new_build(job: NewBuild) -> Result<Build, OpenError> {
         log_bytes: 0,
         claim,
     };
-    start_build(root, header, end, fate)
+    start_build(root, header, end, fate, deadline_ms)
 }
 
 /// Starts building the generation `header` names, its claim (a rebuild's) logged and fsynced.
@@ -1490,6 +1642,7 @@ fn start_build(
     header: SegmentHeader,
     end: Offset,
     fate: Fate,
+    deadline_ms: Option<u64>,
 ) -> Result<Build, OpenError> {
     let mut building = root.build(header.clone()).map_err(local)?;
     if let Some((epoch, activation)) = header.claim {
@@ -1499,7 +1652,7 @@ fn start_build(
             .and_then(|_position| building.log.sync())
             .map_err(local)?;
     }
-    Ok(Build::new(building, root, header, end, fate))
+    Ok(Build::new(building, root, header, end, fate, deadline_ms))
 }
 
 /// A generation whose db file is not its own, or whose log's first segment header is unreadable:
@@ -1679,6 +1832,12 @@ pub(crate) fn salvage_manifest(
     stream: Option<Incarnation>,
 ) -> Manifest {
     let r = &m.recovered;
+    let cache = crate::lazy::Cache::load(&m.generation);
+    let absent_pages = if cache.invalid.is_some() {
+        u32::MAX
+    } else {
+        cache.absent_pages()
+    };
     Manifest {
         reason,
         state: State::Moving,
@@ -1693,7 +1852,8 @@ pub(crate) fn salvage_manifest(
             offset: r.acked_offset,
             unacknowledged: u64::try_from(r.pending().len()).unwrap_or(u64::MAX),
         }),
-        plain: true,
+        plain: absent_pages == 0,
+        absent_pages,
     }
 }
 
@@ -1885,6 +2045,38 @@ impl Opening {
         self.deadline_ms
     }
 
+    /// The open sends a request at `now_ms` ([`Build::sending`]).
+    pub(crate) fn sending(&mut self, now_ms: u64) {
+        if let Phase::Reading { build, .. } = &mut self.phase {
+            build.sending(now_ms);
+        }
+    }
+
+    /// When its build's hydration ends, while it lasts ([`Build::cutoff`]).
+    pub(crate) fn cutoff(&self) -> Option<u64> {
+        match &self.phase {
+            Phase::Reading { build, .. } => build.cutoff(),
+            _ => None,
+        }
+    }
+
+    /// At its build's hydration cutoff ([`Build::end_hydration`]): the build publishes what it
+    /// holds. The driver drops the request still out, if any.
+    pub(crate) fn end_hydration(mut self: Box<Self>) -> OpenStep {
+        let phase = std::mem::replace(&mut self.phase, Phase::Head);
+        let Phase::Reading {
+            mut build,
+            cluster_id,
+            head,
+        } = phase
+        else {
+            self.phase = phase;
+            return OpenStep::Fail(OpenError::Panicked);
+        };
+        let step = build.end_hydration();
+        self.build_step(build, step, cluster_id, head)
+    }
+
     /// The error of an open whose deadline passed.
     pub(crate) fn expired(&self) -> OpenError {
         let condition = match &self.phase {
@@ -2066,6 +2258,13 @@ impl Opening {
                 OpenStep::Disk {
                     opening: self,
                     job: DiskJob::Restart(build),
+                }
+            }
+            BuildStep::Salvage(bytes) => {
+                self.phase = Phase::Building { cluster_id, head };
+                OpenStep::Disk {
+                    opening: self,
+                    job: DiskJob::Salvage { build, bytes },
                 }
             }
             BuildStep::Apply(frames) => {
@@ -2295,6 +2494,7 @@ impl Opening {
                         stream_incarnation: stream,
                         acknowledged: None,
                         plain: replaced.plain,
+                        absent_pages: 0,
                     }),
                 };
                 self.build(lineage, cluster_id, head, fate)
@@ -2395,6 +2595,7 @@ impl Opening {
             claim: None,
             end: head.next_offset(),
             fate,
+            deadline_ms: Some(self.deadline_ms),
         });
         self.phase = Phase::Building { cluster_id, head };
         OpenStep::Disk { opening: self, job }
