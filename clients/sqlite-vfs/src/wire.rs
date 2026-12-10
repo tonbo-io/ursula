@@ -137,12 +137,12 @@ pub(crate) enum Target {
         not(any(test, feature = "model")),
         expect(dead_code, reason = "packed client consumer arrives in PRs 10 and 12")
     )]
-    Pack { offset: Offset, pack: PackId },
+    Pack { offset: Offset, pack: Box<PackId> },
     #[cfg_attr(
         not(any(test, feature = "model")),
         expect(dead_code, reason = "packed client consumer arrives in PRs 10 and 12")
     )]
-    ImmutablePack(ImmutablePack),
+    ImmutablePack(Box<ImmutablePack>),
     /// The retention boundary (`PUT`), monotonic (extensions: Publish Snapshot).
     Retention { offset: Offset },
 }
@@ -186,12 +186,15 @@ impl Target {
                 }
                 return Ok((
                     stream,
-                    Self::ImmutablePack(ImmutablePack::parse(token, pack.as_str())?),
+                    Self::ImmutablePack(Box::new(ImmutablePack::parse(token, pack.as_str())?)),
                 ));
             }
             if let Some((stream, offset)) = prefix.rsplit_once("/snapshot/") {
                 let offset = Offset::parse(names::STREAM_OFFSET, offset)?;
-                return Ok((stream, Self::Pack { offset, pack }));
+                return Ok((stream, Self::Pack {
+                    offset,
+                    pack: Box::new(pack),
+                }));
             }
         }
         if let Some(stream) = path.strip_suffix(STAGED_PARTS) {

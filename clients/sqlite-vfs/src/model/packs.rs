@@ -359,7 +359,7 @@ impl ModelServer {
         ranges: Ranges,
     ) -> RawAnswer {
         let (offset, id, immutable_token) = match target {
-            Target::Pack { offset, pack } => (Some(*offset), pack, None),
+            Target::Pack { offset, pack } => (Some(*offset), pack.as_ref(), None),
             Target::ImmutablePack(resource) => (None, &resource.pack, Some(resource.incarnation)),
             _ => return refusal(400, ErrorCode::InvalidResource),
         };
