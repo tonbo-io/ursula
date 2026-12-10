@@ -52,6 +52,10 @@ pub(crate) struct NewBuild {
 #[derive(Debug)]
 pub(crate) enum DiskJob {
     Fill(super::fill::Job),
+    Salvage {
+        build: Box<Build>,
+        bytes: Vec<u8>,
+    },
     /// An open's local steps ([`prepare`]), in `root` when a reset binding of the process still
     /// holds the stream's root.
     Prepare {
@@ -121,6 +125,13 @@ impl DiskJob {
     pub(crate) fn run(self) -> DiskDone {
         match self {
             Self::Fill(job) => DiskDone::Filled(job.run()),
+            Self::Salvage { mut build, bytes } => {
+                build.salvage_install(&bytes);
+                DiskDone::Chunk {
+                    build,
+                    result: Ok(()),
+                }
+            }
             Self::Prepare { spec, root } => DiskDone::Prepared(prepare(&spec, root)),
             Self::NewBuild(job) => DiskDone::Built(new_build(job).map(Box::new)),
             Self::Download {

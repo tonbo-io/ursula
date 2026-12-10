@@ -117,7 +117,7 @@ const MANIFEST: &str = concat!(
     r#""time":"2026-10-16T12:34:56Z","path":"/b/s","cluster_id":"c1","#,
     r#""lineage":"11111111111111111111111111111111","#,
     r#""incarnation":"4503599627370497","stream_incarnation":"4503599627370498","#,
-    r#""acknowledged_position":3,"acknowledged_offset":100,"unacknowledged":1,"plain":true}"#
+    r#""acknowledged_position":3,"acknowledged_offset":100,"unacknowledged":1,"plain":true,"absent_pages":0}"#
 );
 
 /// The host directory's record of the cache directory `/home/app/.cache/sqlite-ursula/0.8`.
@@ -391,6 +391,7 @@ fn the_salvage_manifest_is_frozen() {
             unacknowledged: 1,
         }),
         plain: true,
+        absent_pages: 0,
     });
     assert_eq!(manifest.render(), MANIFEST);
 }

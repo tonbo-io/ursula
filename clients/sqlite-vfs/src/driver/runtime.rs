@@ -72,6 +72,12 @@ pub(crate) type Transports = Arc<dyn Fn(&str) -> Arc<dyn Transport> + Send + Syn
 pub(crate) struct DriverGone;
 
 enum Command {
+    StartFill {
+        binding: BindingId,
+        handle: Arc<super::BindingHandle>,
+        url: Arc<str>,
+        rate: u64,
+    },
     FetchPage {
         binding: BindingId,
         handle: Arc<super::BindingHandle>,
@@ -487,6 +493,21 @@ impl Driver {
         self.command(Command::Snapshotted { binding, log_bytes })
     }
 
+    pub(crate) fn start_fill(
+        &self,
+        binding: BindingId,
+        handle: Arc<super::BindingHandle>,
+        url: Arc<str>,
+        rate: u64,
+    ) -> Result<(), DriverGone> {
+        self.command(Command::StartFill {
+            binding,
+            handle,
+            url,
+            rate,
+        })
+    }
+
     /// A main-db read waits on its segment; the driver deduplicates concurrent callers.
     pub(crate) fn fetch_page(
         &self,
@@ -788,6 +809,12 @@ fn watch_file(core: &Core) -> bool {
 
 fn handle(core: &mut Core, command: Command, now_ms: u64) -> Vec<Io> {
     match command {
+        Command::StartFill {
+            binding,
+            handle,
+            url,
+            rate,
+        } => core.start_fill(binding, handle, url, rate, now_ms),
         Command::FetchPage {
             binding,
             handle,

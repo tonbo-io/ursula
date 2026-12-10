@@ -33,6 +33,9 @@ enum Stage {
 
 #[derive(Debug)]
 pub(crate) struct Fill {
+    pub(crate) background: bool,
+    pub(crate) parked: bool,
+    pub(crate) reserved: Option<u64>,
     pub(crate) handle: Arc<BindingHandle>,
     pub(crate) url: Arc<str>,
     pub(crate) segment: u32,
@@ -93,6 +96,9 @@ impl Fill {
                 .load(std::sync::atomic::Ordering::Acquire),
         );
         Ok(Self {
+            background: false,
+            parked: false,
+            reserved: None,
             handle,
             url,
             segment,
@@ -129,7 +135,7 @@ impl Fill {
         }
         let request = match &self.stage {
             Stage::Head { .. } => Request::new(Method::Head, Target::Stream),
-            Stage::Index { download, .. } => download.request(self.token),
+            Stage::Index { download, .. } => download.index_request(self.token),
             Stage::Pack(pack) => pack.request(),
             Stage::Disk => {
                 return Step::Done(Err(FetchError::Unavailable(

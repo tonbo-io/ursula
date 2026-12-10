@@ -611,6 +611,7 @@ fn manifest(n: u8) -> Manifest {
         stream_incarnation: None,
         acknowledged: None,
         plain: true,
+        absent_pages: 0,
     }
 }
 

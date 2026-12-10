@@ -184,6 +184,15 @@ fn build(server: &mut ModelServer, dir: &TempDir) -> (Arc<Root>, Published) {
 }
 
 fn handle(root: Arc<Root>, published: Published, token: Incarnation) -> Arc<BindingHandle> {
+    handle_role(root, published, token, Role::Reader)
+}
+
+fn handle_role(
+    root: Arc<Root>,
+    published: Published,
+    token: Incarnation,
+    role: Role,
+) -> Arc<BindingHandle> {
     let m = published.m;
     let dir = m.generation.dir.parent().unwrap().to_owned();
     Arc::new(BindingHandle::new(
@@ -200,7 +209,7 @@ fn handle(root: Arc<Root>, published: Published, token: Incarnation) -> Arc<Bind
             attach: published.attach,
             provisional: false,
             dir,
-            role: Role::Reader,
+            role,
             closed: false,
         },
         root,
@@ -481,4 +490,306 @@ fn corrupt_segments_and_failed_disk_writes_never_mark_pages_present() {
     };
     assert!(crate::lazy::install(&mut map, &readonly, 0, &image[..PAGE]).is_err());
     assert!(!map.is_present(1));
+}
+
+#[test]
+fn background_fill_matches_the_full_image_and_obeys_its_byte_budget() {
+    use crate::driver::BindingId;
+    use crate::driver::Io;
+    use crate::driver::core::Core;
+
+    let (mut server, image, offset) = source(258, 7);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("background-fill");
+    let (root, lazy) = build(&mut server, &dir);
+    let handle = handle(root, lazy, server.token(PATH).unwrap());
+    let mut core = Core::new([1; 32]);
+    let rate = 4096;
+    let mut now = 0;
+    let mut bytes = 0u64;
+    let mut ios = core.start_fill(
+        BindingId(1),
+        Arc::clone(&handle),
+        Arc::from("http://model/v1/stream/db"),
+        rate,
+        now,
+    );
+    let mut first_segments = Vec::new();
+    for _ in 0..10000 {
+        if let Some(io) = ios.pop() {
+            let next = match io {
+                Io::Http(io) => {
+                    if io.request.range.is_some() {
+                        bytes += io.request.answer_bytes;
+                    }
+                    assert!(
+                        u128::from(bytes) * 1000 <= u128::from(now) * u128::from(rate),
+                        "ranges are paced before dispatch"
+                    );
+                    core.completed(
+                        io.id,
+                        server.handle(PATH, &io.request).received(&io.request),
+                        now,
+                    )
+                }
+                Io::Disk(io) => {
+                    let before = handle.fill.lock().unwrap().absent_pages();
+                    let next = core.disk_done(io.id, io.job.run(), now);
+                    let after = handle.fill.lock().unwrap().absent_pages();
+                    first_segments.push(before - after);
+                    next
+                }
+            };
+            ios.extend(next);
+            assert!(ios.len() <= 2, "at most two background operations");
+        } else if handle.fill.lock().unwrap().absent_pages() == 0 {
+            break;
+        } else {
+            now = core.next_deadline().expect("background work has a wake-up");
+            ios.extend(core.tick(now));
+        }
+    }
+    assert_eq!(handle.fill.lock().unwrap().absent_pages(), 0);
+    assert_eq!(first_segments.iter().sum::<u32>(), 258 - 64);
+    let mut expected = image;
+    marker::stamp(&mut expected, LINEAGE).unwrap();
+    assert_eq!(fs::read(handle.generation.db()).unwrap(), expected);
+}
+
+#[test]
+fn a_background_fill_yields_between_requests_to_a_demand_read() {
+    use crate::driver::BindingId;
+    use crate::driver::Io;
+    use crate::driver::core::Core;
+
+    let (mut server, image, offset) = source(258, 7);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("fill-priority");
+    let (root, lazy) = build(&mut server, &dir);
+    let handle = handle(root, lazy, server.token(PATH).unwrap());
+    let mut core = Core::new([1; 32]);
+    let background = core.start_fill(
+        BindingId(1),
+        Arc::clone(&handle),
+        Arc::from("http://model/v1/stream/db"),
+        4096,
+        0,
+    );
+    assert_eq!(background.len(), 2);
+    let (send, recv) = std::sync::mpsc::channel();
+    let mut demand = core.fetch_page(
+        BindingId(1),
+        Arc::clone(&handle),
+        Arc::from("http://model/v1/stream/db"),
+        4,
+        send,
+        0,
+    );
+    for io in background {
+        let Io::Http(io) = io else {
+            panic!("head");
+        };
+        assert!(
+            core.completed(
+                io.id,
+                server.handle(PATH, &io.request).received(&io.request),
+                0
+            )
+            .is_empty(),
+            "background cannot continue while a read waits"
+        );
+    }
+    while let Some(io) = demand.pop() {
+        demand.extend(match io {
+            Io::Http(io) => core.completed(
+                io.id,
+                server.handle(PATH, &io.request).received(&io.request),
+                0,
+            ),
+            Io::Disk(io) => core.disk_done(io.id, io.job.run(), 0),
+        });
+    }
+    assert_eq!(recv.recv().unwrap(), Ok(()));
+    // Once the demand is served, the parked background work has an immediate wake-up.
+    assert_eq!(core.next_deadline(), Some(0));
+    assert!(
+        core.tick(0).is_empty(),
+        "background index ranges still reserve their rate budget"
+    );
+}
+
+#[test]
+fn released_pack_refusals_reach_head_and_recover_only_at_a_qualifying_offset() {
+    for role in [Role::Owner, Role::Reader] {
+        let (mut server, image, offset) = source(65, 1);
+        publish(&mut server, &image, offset, 1, None);
+        let dir = TempDir::new("released-fill");
+        let (root, lazy) = build(&mut server, &dir);
+        let handle = handle_role(root, lazy, server.token(PATH).unwrap(), role);
+        let frame = encode_commit(
+            CommitId {
+                lineage: LINEAGE,
+                position: Position(2),
+            },
+            &CommitRecord {
+                db_pages_after: 65,
+                pages: vec![(1, super::image(1, 2))],
+            },
+        )
+        .unwrap();
+        let end = server.foreign_append(PATH, &frame).unwrap();
+        if role == Role::Owner {
+            // The owner already has this identical page-one write. Its durable ACK may use
+            // the new snapshot; the open-time reader has never caught up to it.
+            let mut log = handle.log().unwrap();
+            let acked = log.append(&RecordBody::Commit { frame }).unwrap();
+            log.append(&RecordBody::Ack {
+                acked,
+                acked_offset: end,
+                log_bytes: 0,
+            })
+            .unwrap();
+        }
+        let mut fetch = Fill::new(
+            Arc::clone(&handle),
+            Arc::from("http://model/v1/stream/db"),
+            1,
+            0,
+        )
+        .unwrap();
+        let mut step = fetch.next();
+        let mut released = false;
+        let mut fallback = false;
+        let mut result = None;
+        for _ in 0..1000 {
+            step = match step {
+                Step::Send(request, _) => {
+                    if matches!(request.target, Target::Pack { .. }) && !released {
+                        publish(&mut server, &image, end, 2, Some(offset));
+                        server.advance(ursula_headers::SNAPSHOT_RELEASE_GRACE_MS + 1);
+                        released = true;
+                        let answer = server.handle(PATH, &request);
+                        assert_eq!(answer.status, 404);
+                        fetch.answered(answer.received(&request), 0)
+                    } else {
+                        if released && request.method == Method::Head {
+                            fallback = true;
+                        }
+                        fetch.answered(server.handle(PATH, &request).received(&request), 0)
+                    }
+                }
+                Step::Disk(job) => fetch.disk_done(job.run(), 0),
+                Step::Done(done) => {
+                    result = Some(done);
+                    break;
+                }
+                Step::Wait { .. } => {
+                    panic!("404 must recheck HEAD, not back off as a lost response")
+                }
+            };
+        }
+        assert!(released && fallback);
+        if role == Role::Owner {
+            assert_eq!(result, Some(Ok(())));
+            assert_eq!(handle.fill.lock().unwrap().absent_pages(), 0);
+            assert_eq!(
+                &fs::read(handle.generation.db()).unwrap()[64 * PAGE..],
+                &image[64 * PAGE..]
+            );
+        } else {
+            assert_eq!(result, Some(Err(FetchError::Stale)));
+            assert_eq!(handle.fill.lock().unwrap().absent_pages(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_sparse_generation_is_hydrated_before_salvage_or_kept_incomplete_on_failure() {
+    for outage in [false, true] {
+        let (mut server, image, offset) = source(65, 1);
+        publish(&mut server, &image, offset, 1, None);
+        let dir = TempDir::new("sparse-salvage");
+        let (root, lazy) = build(&mut server, &dir);
+        let manifest = crate::open::salvage_manifest(
+            &lazy.m,
+            crate::salvage::Reason::HistoryChanged,
+            Some(server.token(PATH).unwrap()),
+        );
+        assert!(!manifest.plain);
+        assert_eq!(manifest.absent_pages, 1);
+        drop(lazy);
+        let mut rebuilding = crate::open::new_build(NewBuild {
+            root: Arc::clone(&root),
+            name: canonical_path("http://model/v1/stream/db").unwrap(),
+            lineage: Lineage([5; 16]),
+            cluster_id: ClusterId::new("cluster").unwrap(),
+            incarnation: server.token(PATH).unwrap(),
+            first: Position(100),
+            claim: None,
+            end: offset,
+            fate: Fate::Salvage(manifest),
+        })
+        .unwrap();
+        let mut step = rebuilding.next();
+        let mut salvage_requests = 0;
+        let mut published = false;
+        let mut heads = 0;
+        for _ in 0..1000 {
+            step = match step {
+                BuildStep::Send { request, .. } => {
+                    if request.method == Method::Head {
+                        heads += 1;
+                    }
+                    if heads > 1 {
+                        salvage_requests += 1;
+                        if outage {
+                            rebuilding.answered(
+                                crate::wire::Exchange::NoAnswer(crate::wire::NoAnswer::Lost {
+                                    reason: "outage during salvage".into(),
+                                }),
+                                0,
+                            )
+                        } else {
+                            rebuilding.answered(server.handle(PATH, &request).received(&request), 0)
+                        }
+                    } else {
+                        rebuilding.answered(server.handle(PATH, &request).received(&request), 0)
+                    }
+                }
+                BuildStep::Download { chunk, bytes } => {
+                    rebuilding.download(chunk, &bytes).unwrap();
+                    rebuilding.next()
+                }
+                BuildStep::Salvage(bytes) => {
+                    rebuilding.salvage_install(&bytes);
+                    rebuilding.next()
+                }
+                BuildStep::Apply(frames) => {
+                    rebuilding.apply(&frames).unwrap();
+                    rebuilding.next()
+                }
+                BuildStep::Done => {
+                    rebuilding.publish().unwrap();
+                    published = true;
+                    break;
+                }
+                other => panic!("unexpected salvage build step {other:?}"),
+            };
+        }
+        assert!(published && salvage_requests > 0);
+        let salvages = crate::salvage::list(root.path()).unwrap();
+        let [saved] = salvages.as_slice() else {
+            panic!("one salvage");
+        };
+        assert_eq!(saved.manifest.plain, !outage);
+        assert_eq!(saved.manifest.absent_pages, u32::from(outage));
+        let bytes = fs::read(saved.dir.join("db")).unwrap();
+        if outage {
+            assert!(marker::is_marked(&bytes[..marker::LEN], LINEAGE));
+        } else {
+            assert_eq!(bytes, image);
+        }
+        crate::salvage::complete(&saved.dir, saved.manifest.clone()).unwrap();
+        assert_eq!(fs::read(saved.dir.join("db")).unwrap(), bytes);
+    }
 }

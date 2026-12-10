@@ -313,6 +313,8 @@ impl Registry {
 
 /// An open in progress, and who asked for it.
 struct OpenEntry {
+    background_fill: bool,
+    fill_bytes_per_second: u64,
     page_fetch_ms: u64,
     open: OpenId,
     /// The URL it was asked with.
@@ -519,6 +521,8 @@ pub(crate) fn open(
                     let open = driver().open(spec)?;
                     reg.opens.insert(key.clone(), OpenEntry {
                         page_fetch_ms: options.page_fetch_ms,
+                        background_fill: options.background_fill,
+                        fill_bytes_per_second: options.fill_bytes_per_second,
                         open,
                         url: url.to_owned(),
                         dir: requested.clone(),
@@ -698,6 +702,8 @@ fn take(name: &OpenKey, open: OpenId, timeout_ms: u64) -> Result<Option<Opened>,
         .map_or(crate::lazy::DEFAULT_PAGE_FETCH_MS, |entry| {
             entry.page_fetch_ms
         });
+    let background_fill = entry.as_ref().is_none_or(|e| e.background_fill);
+    let fill_rate = entry.as_ref().map_or(32 << 20, |e| e.fill_bytes_per_second);
     let url = entry.map(|entry| entry.url).unwrap_or_default();
     let bound = match outcome {
         Ok(bound) => bound,
@@ -707,6 +713,14 @@ fn take(name: &OpenKey, open: OpenId, timeout_ms: u64) -> Result<Option<Opened>,
         .handle
         .page_fetch_ms
         .store(page_fetch_ms, std::sync::atomic::Ordering::Release);
+    if background_fill {
+        driver().start_fill(
+            bound.binding,
+            Arc::clone(&bound.handle),
+            Arc::from(url.as_str()),
+            fill_rate,
+        )?;
+    }
     reg.registering.insert(name.clone());
     drop(reg);
     let _registering = Registering(name);

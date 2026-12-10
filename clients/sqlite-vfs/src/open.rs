@@ -667,6 +667,7 @@ pub(crate) struct Build {
     installed: Option<Offset>,
     /// What becomes of the generation the publish supersedes.
     fate: Fate,
+    salvage_fill: Option<crate::salvage::fill::Fill>,
     /// The latest HEAD the build read: a fresh build that started over after a history change
     /// takes over with its token.
     head: Option<StreamHead>,
@@ -755,6 +756,20 @@ pub(crate) struct Download {
 }
 
 impl Download {
+    /// One bounded index range. The first range reads only the mandatory USS4 prefix, then
+    /// Content-Range bounds every later range; unlike full builds, fills never fan out here.
+    pub(crate) fn index_request(&self, incarnation: Incarnation) -> Request {
+        let size = if self.total.is_none() {
+            crate::codec::packed_snapshot::PREFIX as u64
+        } else {
+            self.chunk
+        };
+        let mut request =
+            Request::snapshot_read(self.snapshot.offset, incarnation, self.part(size));
+        request.split_part = true;
+        request
+    }
+
     /// The next ranged read of the snapshot, under `incarnation`. A read after one that got no
     /// definite answer waits for an answer body as large as the whole snapshot may be: a
     /// layer that strips `Range` (and so timed the read out) answers the whole body.
@@ -867,6 +882,8 @@ pub(crate) enum BuildStep {
     Restart,
     /// Everything is read and applied: publish (a disk job: [`Build::publish`]).
     Done,
+    /// Hydrate the superseded generation before its salvage is published.
+    Salvage(Vec<u8>),
     /// A fresh build found the stream missing: it is abandoned and the open goes back through
     /// the open table (a disk job: [`Build::abandon`], then [`prepare_locked`] under the lock it
     /// held).
@@ -884,9 +901,11 @@ impl Build {
         root: Arc<Root>,
         header: SegmentHeader,
         end: Offset,
-        fate: Fate,
+        mut fate: Fate,
     ) -> Self {
+        let salvage_fill = crate::salvage::fill::prepare(&root, &mut fate);
         Self {
+            salvage_fill,
             building,
             root,
             base: Position(header.first_position.0.saturating_sub(1)),
@@ -917,7 +936,15 @@ impl Build {
                 Some(pack) => pack.request(),
                 None => return BuildStep::Fail(OpenError::Panicked),
             },
-            BuildStage::Tail if self.fetch.done() => return BuildStep::Done,
+            BuildStage::Tail if self.fetch.done() => {
+                return match self.salvage_fill.as_ref().and_then(|fill| fill.request()) {
+                    Some(request) => BuildStep::Send {
+                        request,
+                        attempt: Attempt::default(),
+                    },
+                    None => BuildStep::Done,
+                };
+            }
             BuildStage::Tail => self.fetch.request(),
             BuildStage::Restarting => return BuildStep::Restart,
         };
@@ -946,6 +973,17 @@ impl Build {
 
     /// The answer to the last request.
     pub(crate) fn answered(&mut self, exchange: Exchange, now_ms: u64) -> BuildStep {
+        if self.stage == BuildStage::Tail
+            && self.fetch.done()
+            && let Some(fill) = &mut self.salvage_fill
+        {
+            match fill.answered(exchange) {
+                crate::salvage::fill::Outcome::Continue => {}
+                crate::salvage::fill::Outcome::Install(bytes) => return BuildStep::Salvage(bytes),
+                crate::salvage::fill::Outcome::Failed => self.salvage_fill = None,
+            }
+            return self.next();
+        }
         let answer = match &exchange {
             Exchange::Answered(answer) => Some(answer),
             Exchange::NoAnswer(_) => None,
@@ -1401,7 +1439,18 @@ impl Build {
     /// Disk job: publishes the complete generation by one rename (the one it supersedes is
     /// trashed or salvaged then) and materializes it. Its log is trimmed only then, once the
     /// generation it superseded is gone ([`materialize::trim_published`]).
-    pub(crate) fn publish(self) -> Result<Published, OpenError> {
+    pub(crate) fn salvage_install(&mut self, bytes: &[u8]) {
+        if let Some(fill) = &mut self.salvage_fill
+            && fill.install(bytes).is_err()
+        {
+            self.salvage_fill = None;
+        }
+    }
+
+    pub(crate) fn publish(mut self) -> Result<Published, OpenError> {
+        // Read the durable map again, including partial progress from a failed hydration.
+        // No network work occurs here: the requests completed before the publish disk job.
+        let _remaining = crate::salvage::fill::prepare(&self.root, &mut self.fate);
         let highest = self.fetch.highest_epoch;
         let salvaged = match &self.fate {
             Fate::Trash => None,
@@ -1675,6 +1724,12 @@ pub(crate) fn salvage_manifest(
     stream: Option<Incarnation>,
 ) -> Manifest {
     let r = &m.recovered;
+    let cache = crate::lazy::Cache::load(&m.generation);
+    let absent_pages = if cache.invalid.is_some() {
+        u32::MAX
+    } else {
+        cache.absent_pages()
+    };
     Manifest {
         reason,
         state: State::Moving,
@@ -1689,7 +1744,8 @@ pub(crate) fn salvage_manifest(
             offset: r.acked_offset,
             unacknowledged: u64::try_from(r.pending().len()).unwrap_or(u64::MAX),
         }),
-        plain: true,
+        plain: absent_pages == 0,
+        absent_pages,
     }
 }
 
@@ -2064,6 +2120,13 @@ impl Opening {
                     job: DiskJob::Restart(build),
                 }
             }
+            BuildStep::Salvage(bytes) => {
+                self.phase = Phase::Building { cluster_id, head };
+                OpenStep::Disk {
+                    opening: self,
+                    job: DiskJob::Salvage { build, bytes },
+                }
+            }
             BuildStep::Apply(frames) => {
                 self.phase = Phase::Building { cluster_id, head };
                 OpenStep::Disk {
@@ -2275,6 +2338,7 @@ impl Opening {
                         stream_incarnation: stream,
                         acknowledged: None,
                         plain: replaced.plain,
+                        absent_pages: 0,
                     }),
                 };
                 self.build(lineage, cluster_id, head, fate)

@@ -402,9 +402,33 @@ fn min(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
+/// Per-binding pacing, retained across segments and retries. No accumulated idle credit.
+#[derive(Debug)]
+struct Background {
+    handle: Arc<BindingHandle>,
+    url: Arc<str>,
+    rate: u64,
+    next_byte_at: u64,
+    retry_at: u64,
+}
+
+impl Background {
+    fn reserve(&mut self, bytes: u64, now_ms: u64) -> u64 {
+        let duration = u128::from(bytes)
+            .saturating_mul(1000)
+            .div_ceil(u128::from(self.rate.max(1)));
+        self.next_byte_at = self
+            .next_byte_at
+            .max(now_ms)
+            .saturating_add(u64::try_from(duration).unwrap_or(u64::MAX));
+        self.next_byte_at
+    }
+}
+
 /// The deterministic core of the driver.
 #[derive(Debug)]
 pub(crate) struct Core {
+    background: BTreeMap<BindingId, Background>,
     fills: BTreeMap<(BindingId, u32), super::fill::Fill>,
     rng: Rng,
     next_id: u64,
@@ -431,6 +455,7 @@ pub(crate) struct Core {
 impl Core {
     pub(crate) fn new(seed: [u8; 32]) -> Self {
         Self {
+            background: BTreeMap::new(),
             fills: BTreeMap::new(),
             rng: Rng::new(seed),
             next_id: 1,
@@ -500,15 +525,46 @@ impl Core {
             })
         });
         let readers = self.readers.values().map(|r| r.unconnected.deadline());
+        let background = self.background.iter().filter_map(|(id, bg)| {
+            let active = self
+                .fills
+                .keys()
+                .filter(|(binding, _)| binding == id)
+                .count();
+            let cache = bg
+                .handle
+                .fill
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let ready = cache.absent_pages() == 0
+                || cache.map.as_ref().is_some_and(|m| {
+                    (1..=m.fetch_limit).any(|p| {
+                        !m.is_present(p)
+                            && !self.fills.contains_key(&(*id, p.saturating_sub(1) / 64))
+                    })
+                });
+            (active < 2 && ready && !self.demand_pending(*id)).then_some(Some(bg.retry_at))
+        });
         opens
+            .chain(background)
             .chain(bindings)
             .chain(deferred)
             .chain(readers)
-            .chain(
-                self.fills
-                    .values()
-                    .map(|f| Some(f.wake_at.map_or(f.deadline, |at| at.min(f.deadline)))),
-            )
+            .chain(self.fills.iter().map(|(key, f)| {
+                if f.background
+                    && self
+                        .ios
+                        .values()
+                        .any(|owner| *owner == Owner::Fill(key.0, key.1))
+                {
+                    return None;
+                }
+                Some(if f.parked && !self.demand_pending_for(&f.handle) {
+                    0
+                } else {
+                    f.wake_at.map_or(f.deadline, |at| at.min(f.deadline))
+                })
+            }))
             .flatten()
             .min()
     }
@@ -1164,6 +1220,10 @@ impl Core {
                 *local = Local::Busy;
                 self.disk(Owner::Disk(binding), DiskJob::Restart(build), ios);
             }
+            BuildStep::Salvage(bytes) => {
+                *local = Local::Busy;
+                self.disk(Owner::Disk(binding), DiskJob::Salvage { build, bytes }, ios);
+            }
             BuildStep::Apply(frames) => {
                 *local = Local::Busy;
                 self.disk(Owner::Disk(binding), DiskJob::Chunk { build, frames }, ios);
@@ -1448,6 +1508,102 @@ impl Core {
         self.events.push(DriverEvent::Retired { binding });
     }
 
+    fn demand_pending_for(&self, handle: &Arc<BindingHandle>) -> bool {
+        self.fills
+            .values()
+            .any(|f| Arc::ptr_eq(&f.handle, handle) && !f.waiters.is_empty())
+    }
+
+    fn demand_pending(&self, binding: BindingId) -> bool {
+        self.fills
+            .iter()
+            .any(|((id, _), f)| *id == binding && !f.waiters.is_empty())
+    }
+
+    pub(crate) fn start_fill(
+        &mut self,
+        binding: BindingId,
+        handle: Arc<BindingHandle>,
+        url: Arc<str>,
+        rate: u64,
+        now_ms: u64,
+    ) -> Vec<Io> {
+        self.background.entry(binding).or_insert(Background {
+            handle,
+            url,
+            rate: rate.max(1),
+            next_byte_at: now_ms,
+            retry_at: now_ms,
+        });
+        let mut ios = Vec::new();
+        self.tick_background(now_ms, &mut ios);
+        ios
+    }
+
+    fn tick_background(&mut self, now_ms: u64, ios: &mut Vec<Io>) {
+        let bindings: Vec<_> = self.background.keys().copied().collect();
+        for binding in bindings {
+            let Some(bg) = self.background.get(&binding) else {
+                continue;
+            };
+            if bg.handle.reset().is_some() || bg.handle.life() == Life::Retired {
+                self.background.remove(&binding);
+                continue;
+            }
+            let cache = bg
+                .handle
+                .fill
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if cache.absent_pages() == 0 || cache.invalid.is_some() {
+                drop(cache);
+                self.background.remove(&binding);
+                continue;
+            }
+            if bg.retry_at > now_ms || self.demand_pending(binding) {
+                continue;
+            }
+            let active = self.fills.keys().filter(|(id, _)| *id == binding).count();
+            let count = cache.map.as_ref().map_or(0, |m| m.fetch_limit.div_ceil(64));
+            // Scan the bitmap without allocating an entry for every absent segment.
+            let segments: Vec<_> = (0..count)
+                .filter(|segment| {
+                    !self.fills.contains_key(&(binding, *segment))
+                        && cache.map.as_ref().is_some_and(|m| {
+                            let first = segment.saturating_mul(64).saturating_add(1);
+                            (first..=first.saturating_add(63).min(m.fetch_limit))
+                                .any(|p| !m.is_present(p))
+                        })
+                })
+                .take(2usize.saturating_sub(active))
+                .collect();
+            let handle = Arc::clone(&bg.handle);
+            let url = Arc::clone(&bg.url);
+            drop(cache);
+            for segment in segments {
+                match super::fill::Fill::new(Arc::clone(&handle), Arc::clone(&url), segment, now_ms)
+                {
+                    Ok(mut fill) => {
+                        fill.background = true;
+                        let step = fill.next();
+                        self.fill_step((binding, segment), fill, step, now_ms, ios);
+                    }
+                    Err(error) => {
+                        handle
+                            .fill
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .failed(error);
+                        if let Some(bg) = self.background.get_mut(&binding) {
+                            bg.retry_at = now_ms.saturating_add(1000);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn fetch_page(
         &mut self,
         binding: BindingId,
@@ -1460,6 +1616,15 @@ impl Core {
         let key = (binding, segment);
         if let Some(fill) = self.fills.get_mut(&key) {
             fill.waiters.push(waiter);
+            fill.background = false;
+            fill.deadline = now_ms.saturating_add(
+                fill.handle
+                    .page_fetch_ms
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
+            if fill.parked || fill.wake_at.is_some() {
+                fill.wake_at = Some(now_ms);
+            }
             return Vec::new();
         }
         let mut fill = match super::fill::Fill::new(handle, url, segment, now_ms) {
@@ -1472,7 +1637,7 @@ impl Core {
         fill.waiters.push(waiter);
         let step = fill.next();
         let mut ios = Vec::new();
-        self.fill_step(key, fill, step, &mut ios);
+        self.fill_step(key, fill, step, now_ms, &mut ios);
         ios
     }
 
@@ -1481,12 +1646,26 @@ impl Core {
         key: (BindingId, u32),
         mut fill: super::fill::Fill,
         step: super::fill::Step,
+        now_ms: u64,
         ios: &mut Vec<Io>,
     ) {
         use super::fill::Step;
         fill.wake_at = None;
+        fill.parked = false;
         match step {
             Step::Done(result) => {
+                if let Err(error) = &result {
+                    fill.handle
+                        .fill
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .failed(error.clone());
+                    if matches!(error, crate::lazy::FetchError::Stale) {
+                        self.background.remove(&key.0);
+                    } else if let Some(bg) = self.background.get_mut(&key.0) {
+                        bg.retry_at = now_ms.saturating_add(1000);
+                    }
+                }
                 if let Err(crate::lazy::FetchError::Reset(kind)) = &result {
                     self.reset_binding(key.0, *kind, fill.deadline);
                 }
@@ -1503,6 +1682,36 @@ impl Core {
                 )
             }
             Step::Send(request, attempt) => {
+                if fill.background && self.demand_pending(key.0) {
+                    fill.parked = true;
+                    self.fills.insert(key, fill);
+                    return;
+                }
+                if fill.background
+                    && request.range.is_some()
+                    && fill.reserved.is_none()
+                    && let Some(bg) = self.background.get_mut(&key.0)
+                {
+                    fill.wake_at = Some(bg.reserve(request.answer_bytes, now_ms));
+                    // Rate waiting is not network unavailability.
+                    fill.deadline = fill.wake_at.unwrap_or(now_ms).saturating_add(
+                        fill.handle
+                            .page_fetch_ms
+                            .load(std::sync::atomic::Ordering::Acquire),
+                    );
+                    fill.reserved = fill.wake_at;
+                    self.fills.insert(key, fill);
+                    return;
+                }
+                if fill.background
+                    && let Some(at) = fill.reserved
+                    && now_ms < at
+                {
+                    fill.wake_at = Some(at);
+                    self.fills.insert(key, fill);
+                    return;
+                }
+                fill.reserved = None;
                 let id = IoId(self.id());
                 self.ios.insert(id, Owner::Fill(key.0, key.1));
                 ios.push(Io::Http(HttpIo {
@@ -1529,8 +1738,14 @@ impl Core {
             .fills
             .iter()
             .filter_map(|(key, f)| {
-                (now_ms >= f.deadline
+                ((now_ms >= f.deadline
+                    && (!f.background
+                        || !self
+                            .ios
+                            .values()
+                            .any(|owner| *owner == Owner::Fill(key.0, key.1))))
                     || f.handle.reset().is_some()
+                    || (f.parked && !self.demand_pending(key.0))
                     || f.wake_at.is_some_and(|at| now_ms >= at))
                 .then_some(*key)
             })
@@ -1551,7 +1766,7 @@ impl Core {
                     self.ios
                         .retain(|_, owner| *owner != Owner::Fill(key.0, key.1));
                 }
-                self.fill_step(key, fill, step, ios);
+                self.fill_step(key, fill, step, now_ms, ios);
             }
         }
     }
@@ -1563,7 +1778,7 @@ impl Core {
             Some(Owner::Fill(binding, segment)) => {
                 if let Some(mut fill) = self.fills.remove(&(binding, segment)) {
                     let step = fill.answered(exchange, now_ms);
-                    self.fill_step((binding, segment), fill, step, &mut ios);
+                    self.fill_step((binding, segment), fill, step, now_ms, &mut ios);
                 }
             }
             None | Some(Owner::Disk(_)) => {}
@@ -1614,7 +1829,7 @@ impl Core {
                         )),
                     };
                     let step = fill.disk_done(result, now_ms);
-                    self.fill_step((binding, segment), fill, step, &mut ios);
+                    self.fill_step((binding, segment), fill, step, now_ms, &mut ios);
                 }
             }
             None | Some(Owner::Replicator(..) | Owner::Rebuild(_)) => {}
@@ -1738,6 +1953,8 @@ impl Core {
     pub(crate) fn tick(&mut self, now_ms: u64) -> Vec<Io> {
         let mut ios = Vec::new();
         self.start_deferred(now_ms, &mut ios);
+        self.tick_fills(now_ms, &mut ios);
+        self.tick_background(now_ms, &mut ios);
         let opens: Vec<OpenId> = self.opens.keys().copied().collect();
         for open in opens {
             let Some(slot) = self.opens.remove(&open) else {

@@ -1080,12 +1080,7 @@ carries none, so it reports the current token and, after a history event,
   A rebuild that discards pending records after a re-key at open salvages too.
 - **Otherwise, while bound**, a `412` confirmed by HEAD resets `rewound` (`reopen`). The retiring
   binding fsyncs an exact ACK, so the reopen's test fails the same way and salvages.
-- **Salvage.** One rename of the whole generation directory, so it needs no free space. The db
-  gets SQLite's magic back (a replaced one stays as found) and holds every commit of its valid log.
-  `manifest.json` names the path, the cluster id, both tokens, the acknowledged position and
-  offset, and the unacknowledged count. The extension never reads or deletes a salvage, and
-  `status().salvage` lists it. Unacknowledged tails a takeover or a `stale` reset discards within
-  one history are not salvaged, since no gated output showed them.
+- **Salvage.** One rename of the whole generation directory, so it needs no free space. The db holds every commit of its valid log. Before publishing its replacement, the build tries to fetch any absent pages. A fully present db gets SQLite's magic back (a replaced one stays as found); a sparse salvage keeps its generation marker and cannot be opened as plain SQLite. `manifest.json` names the path, the cluster id, both tokens, the acknowledged position and offset, the unacknowledged count, `plain` and `absent_pages` (u32::MAX when the page map is unreadable). Completion restores the magic only when `plain` is true and no page is absent, including after a crash. The extension never reads or deletes a salvage, and `status().salvage` lists it. Unacknowledged tails a takeover or a `stale` reset discards within one history are not salvaged, since no gated output showed them.
 - **No history change discards a local commit without a salvage.**
 
 Tests:
