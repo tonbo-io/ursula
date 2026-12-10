@@ -163,7 +163,7 @@ impl ModelServer {
         // A forgotten repeat is refused even if all of its parts have already been swept.
         if let Some(floor) = floor {
             let after = floor.saturating_add(ursula_headers::PACK_BATCH_FLOOR_MARGIN_MS);
-            let oldest = manifest.parts().filter_map(|id| part_time(id)).min();
+            let oldest = manifest.parts().filter_map(part_time).min();
             if oldest.is_none_or(|time| time <= after) {
                 return consumed(Some(
                     after.saturating_sub(now).saturating_add(1).div_ceil(1000),

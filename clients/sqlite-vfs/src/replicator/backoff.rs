@@ -275,7 +275,7 @@ impl Link {
         let id = ctx.next_id();
         actions.push(Action::Send {
             id,
-            request: request.clone(),
+            request: Box::new(request.clone()),
             attempt: Attempt::default(),
         });
         Self {
@@ -317,7 +317,7 @@ impl Link {
         let id = ctx.next_id();
         actions.push(Action::Send {
             id,
-            request: (*self.request).clone(),
+            request: self.request.clone(),
             attempt,
         });
         self.state = LinkState::InFlight(id);
