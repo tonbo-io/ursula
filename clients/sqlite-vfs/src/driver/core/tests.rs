@@ -23,7 +23,7 @@ fn a_takeovers_rebuild_ends_its_salvage_at_the_cutoff_and_publishes_before_the_d
     let (mut server, _image, offset, root, lazy) = sparse_pending(&dir);
     let salvages = root.path().to_owned();
     let lineage = lazy.m.generation.lineage;
-    let pending = lazy.m.recovered.pending()[0].id.position;
+    let pending = lazy.m.recovered.pending()[0].0;
     drop(lazy);
     drop(root);
     let deadline = 30_000;

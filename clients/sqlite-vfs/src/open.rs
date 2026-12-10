@@ -2208,7 +2208,7 @@ impl Opening {
     /// Carries out a build's next step.
     fn build_step(
         mut self: Box<Self>,
-        mut build: Box<Build>,
+        build: Box<Build>,
         step: BuildStep,
         cluster_id: ClusterId,
         head: StreamHead,
