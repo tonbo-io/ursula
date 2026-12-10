@@ -9,7 +9,7 @@
 //! release sends the lines' ids (`DELETE {stream}/snapshot/packs`) and rewrites the file only
 //! after the answer, keeping the ids that got none. A crash between the answer and the rewrite
 //! sends them again; the server skips ids that are no longer pending. A definite refusal (`412`
-//! after the incarnation moved, `404`, any other but `401`) drops them too, so no id is sent forever. The
+//! after the incarnation moved, `404`, any other) drops them too, so no id is sent forever. The
 //! server orders a release and a commit naming the same pack: either the commit applies first
 //! and the pack is visible, which the release skips, or the release does and the commit is
 //! refused.
@@ -198,8 +198,6 @@ fn send(remote: &Remote<'_>, ids: &[PackId]) -> bool {
             }
             true
         }
-        // Credentials that lapsed decide nothing: the ids go with the next attempt.
-        Some(WriteOutcome::Refused(_code)) if answer.status == 401 => false,
         Some(WriteOutcome::Refused(code)) => {
             log::emit(Level::Warn, "snapshot_packs_release_refused", &[
                 ("status", &answer.status),
