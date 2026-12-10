@@ -2480,3 +2480,77 @@ fn tail_pages_stay_present_after_catch_up_or_materialize_and_restart() {
         );
     }
 }
+
+/// The disk job of a fill of `segment` under `handle`'s token, read from `server`.
+fn fill_job(
+    server: &mut ModelServer,
+    handle: &Arc<BindingHandle>,
+    segment: u32,
+) -> crate::driver::fill::Job {
+    let mut now = 0;
+    let mut fetch = Fill::new(
+        Arc::clone(handle),
+        Arc::from("http://model/v1/stream/db"),
+        segment,
+        now,
+    )
+    .unwrap();
+    let mut step = fetch.next();
+    loop {
+        step = match step {
+            Step::Send(request, _) => {
+                fetch.answered(server.handle(PATH, &request).received(&request), now)
+            }
+            Step::Wait { at_ms, jitter_ms } => {
+                now = at_ms + jitter_ms;
+                fetch.next()
+            }
+            Step::Disk(job) => return job,
+            Step::Done(other) => panic!("no disk job: {other:?}"),
+        };
+    }
+}
+
+/// A fill's disk job read under the token before a re-key reaches the fill lock after it: it
+/// installs nothing and the fill reads again, so the re-keyed binding never resets `rewound`. A
+/// binding that did reset still fails with its reset.
+#[test]
+fn a_fill_disk_result_from_before_a_rekey_never_resets_the_rekeyed_binding() {
+    use crate::replicator::ResetKind;
+
+    let (mut server, image, offset) = source(65, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("fill-before-rekey");
+    let (root, lazy) = build(&mut server, &dir);
+    let token = server.token(PATH).unwrap();
+    let handle = handle(root, lazy, token);
+    let before = fill_job(&mut server, &handle, 1);
+    let reset = fill_job(&mut server, &handle, 1);
+    {
+        let _fill = handle.fill.lock().unwrap();
+        let rekeyed = Incarnation::parse("test", &(token.get() + 1).to_string()).unwrap();
+        handle.set_incarnation(rekeyed);
+    }
+    assert!(
+        matches!(before.run(), Err(FetchError::Unavailable(_))),
+        "a result from before the re-key asks for a retry"
+    );
+    assert!(
+        !handle
+            .fill
+            .lock()
+            .unwrap()
+            .map
+            .as_ref()
+            .unwrap()
+            .is_present(65),
+        "it installs nothing"
+    );
+    assert_eq!(handle.reset(), None);
+    assert!(handle.mark_reset(ResetKind::Rewound));
+    assert_eq!(
+        reset.run(),
+        Err(FetchError::Reset(ResetKind::Rewound)),
+        "a reset binding still fails with its reset"
+    );
+}
