@@ -657,7 +657,7 @@ fn packed_batch_floor_refuses_forgotten_duplicates_after_churn() {
             let leader = settled_leader(&engines).await;
             let pack = PackRef {
                 id: format!("pack-{n}"),
-                body: PackBody::Inline(Bytes::from_static(b"p")),
+                body: PackBody::Inline(b"p".to_vec()),
             };
             engines[engine_index(leader)]
                 .stage_packs(stage(&stream, batch(n, 1), vec![pack], None), placement())
@@ -683,7 +683,7 @@ fn packed_batch_floor_refuses_forgotten_duplicates_after_churn() {
                     batch(0, 1),
                     vec![PackRef {
                         id: "duplicate".to_owned(),
-                        body: PackBody::Inline(Bytes::from_static(b"p")),
+                        body: PackBody::Inline(b"p".to_vec()),
                     }],
                     None,
                 ),
