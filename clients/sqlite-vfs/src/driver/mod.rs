@@ -178,6 +178,16 @@ pub(crate) struct BindingHandle {
     pub(crate) cluster_id: String,
     /// The stream's token: the one it bound with, then the one of each re-key (design: History).
     incarnation: Mutex<Incarnation>,
+    /// A token a HEAD may still name as the one the stream was last written under, other than
+    /// the binding's own: two history events with no write between them name the token from
+    /// before both (extensions: Snapshot Metadata on HEAD and Stream Incarnation). Each holds only
+    /// while the generation's acknowledged offset is at or below what the history inherited from
+    /// it. An owner's is its replicator's [`crate::replicator::answer::HeadCheck::previous`], from
+    /// a re-key (whose HEAD test checked that offset) until a claim under the new token applies
+    /// and before anything is acknowledged under it. A reader's is the one its open's HEAD
+    /// inherited from, only when nothing was written since that event, so the reader caught up
+    /// to no byte above the inherited offset.
+    previous_incarnation: Mutex<Option<Incarnation>>,
     log: Mutex<Log>,
     pending_bytes: AtomicU64,
     max_pending_bytes: u64,
@@ -389,6 +399,7 @@ impl BindingHandle {
             name: bind.name,
             cluster_id: bind.cluster_id,
             incarnation: Mutex::new(bind.incarnation),
+            previous_incarnation: Mutex::new(None),
             log: Mutex::new(bind.log),
             pending_bytes: AtomicU64::new(bind.pending_bytes),
             max_pending_bytes: bind.max_pending_bytes,
@@ -487,6 +498,21 @@ impl BindingHandle {
             .incarnation
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = incarnation;
+    }
+
+    /// The token before the binding's own that a HEAD may still name as inherited from.
+    pub(crate) fn previous_incarnation(&self) -> Option<Incarnation> {
+        *self
+            .previous_incarnation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_previous_incarnation(&self, previous: Option<Incarnation>) {
+        *self
+            .previous_incarnation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = previous;
     }
 
     /// The log. The commit path appends under it, and the driver appends CLAIM and ACK records

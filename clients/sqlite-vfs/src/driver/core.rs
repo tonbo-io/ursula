@@ -785,6 +785,7 @@ impl Core {
             m,
             cluster_id,
             incarnation,
+            previous_incarnation,
             closed,
             attach,
         } = ready;
@@ -811,6 +812,7 @@ impl Core {
             provisional: false,
         };
         let handle = Arc::new(BindingHandle::new(bind, root));
+        handle.set_previous_incarnation(previous_incarnation);
         handle.record_commit(last);
         handle.set_replication(Replication {
             state: "none",
@@ -1126,6 +1128,12 @@ impl Core {
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         handle.set_incarnation(incarnation);
                         cache.rekeying = false;
+                        // A cached index read under another token would send the next fill's
+                        // reads under it, refused, and its HEAD would test inheritance against
+                        // an acknowledged offset that moved on under the new token.
+                        if cache.index.as_ref().is_some_and(|c| c.token != incarnation) {
+                            cache.index = None;
+                        }
                     }
                 }
                 Action::PersistAck {
@@ -1217,6 +1225,13 @@ impl Core {
         }
         if bound {
             self.bind(binding, now_ms, false);
+        }
+        // The fills test a HEAD against the token the replicator re-keyed from, as long as it
+        // does: set with the re-key, cleared once a claim under the new token applied.
+        if let Some(b) = self.bindings.get(&binding)
+            && let Some(handle) = b.handle()
+        {
+            handle.set_previous_incarnation(b.replicator.ctx().and_then(|ctx| ctx.rekey_from));
         }
     }
 

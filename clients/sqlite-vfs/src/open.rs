@@ -2167,8 +2167,9 @@ impl Opening {
                         mode: OwnerMode::Drain,
                     } => OpenStep::Fail(OpenError::Panicked),
                     Access::Reader => {
-                        let (incarnation, closed) = (head.incarnation(), head.closed());
-                        self.reader_ready(m, cluster_id.as_str(), incarnation, closed, attach)
+                        let closed = head.closed();
+                        let tokens = reader::tokens(&head);
+                        self.reader_ready(m, cluster_id.as_str(), tokens, closed, attach)
                     }
                 }
             }

@@ -277,6 +277,53 @@ fn fill_traced(
     )
 }
 
+/// [`fill_traced`] with `event` on the server once the fill's first request was answered: a
+/// history event while the fill is in flight. After the event, `head` may answer a HEAD in the
+/// server's place. Its result and the number of HEADs it sent after the event.
+fn fill_across(
+    server: &mut ModelServer,
+    handle: &Arc<BindingHandle>,
+    segment: u32,
+    event: crate::model::HistoryEvent,
+    mut head: impl FnMut(&Request) -> Option<crate::wire::Exchange>,
+) -> (Result<(), FetchError>, usize) {
+    let mut fill = Fill::new(
+        Arc::clone(handle),
+        Arc::from("http://model/v1/stream/db"),
+        segment,
+        0,
+    )
+    .unwrap();
+    let mut event = Some(event);
+    let mut heads = 0;
+    let mut now = 0;
+    let mut step = fill.next();
+    for _ in 0..10000 {
+        step = match step {
+            Step::Send(request, _) => {
+                let answer = if event.is_none() && request.method == Method::Head {
+                    heads += 1;
+                    head(&request)
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| server.handle(PATH, &request).received(&request));
+                if let Some(event) = event.take() {
+                    server.history_event(event).unwrap();
+                }
+                fill.answered(answer, now)
+            }
+            Step::Disk(job) => fill.disk_done(job.run(), now),
+            Step::Done(result) => return (result, heads),
+            Step::Wait { at_ms, jitter_ms } => {
+                now = at_ms.saturating_add(jitter_ms).max(now + 1);
+                fill.next()
+            }
+        }
+    }
+    panic!("the fill did not finish")
+}
+
 fn source(pages: u32, salt: u8) -> (ModelServer, Vec<u8>, Offset) {
     let mut server = ModelServer::new(ClusterId::new("cluster").unwrap(), 1);
     server.set_limits(crate::model::Limits {
@@ -2047,6 +2094,534 @@ fn a_fill_disk_result_from_before_a_rekey_never_resets_the_rekeyed_binding() {
     );
     let found = fs::read(bound.handle.generation.db()).unwrap();
     assert_eq!(&found[64 * PAGE..65 * PAGE], &image[64 * PAGE..65 * PAGE]);
+}
+
+/// A history event while a fill is in flight (design: History): one that inherits the history the
+/// fill reads from (an accepted loss that lost nothing) carries the fill on under its token, for a
+/// lazy reader and a lazy owner alike. The HEAD decides it, the page lands, and nothing resets or
+/// re-keys: the binding keeps its token until its own re-key.
+#[test]
+fn a_fill_across_an_inheriting_history_carries_on_under_its_token() {
+    for role in [Role::Reader, Role::Owner] {
+        let (mut server, image, offset) = source(65, 1);
+        publish(&mut server, &image, offset, 1, None);
+        let dir = TempDir::new("fill-across-inheriting");
+        let (root, lazy) = build(&mut server, &dir);
+        let before = server.token(PATH).unwrap();
+        let handle = handle_role(root, lazy, before, role);
+        let (result, heads) = fill_across(
+            &mut server,
+            &handle,
+            1,
+            crate::model::HistoryEvent::NewHistory,
+            |_| None,
+        );
+        assert_eq!(result, Ok(()), "{role:?}");
+        assert_ne!(server.token(PATH).unwrap(), before);
+        assert!(heads >= 1, "a HEAD decided the new token: {role:?}");
+        assert_eq!(handle.reset(), None, "{role:?}");
+        assert_eq!(handle.incarnation(), before, "{role:?}");
+        assert!(
+            handle
+                .fill
+                .lock()
+                .unwrap()
+                .map
+                .as_ref()
+                .unwrap()
+                .is_present(65)
+        );
+        let found = fs::read(handle.generation.db()).unwrap();
+        assert_eq!(&found[64 * PAGE..65 * PAGE], &image[64 * PAGE..65 * PAGE]);
+    }
+}
+
+/// A history event while a fill is in flight that does not inherit the fill's history (a restore
+/// that lost an acknowledged frame) resets the binding `rewound`, for a reader and an owner alike.
+#[test]
+fn a_fill_across_a_restore_that_lost_an_acknowledged_frame_resets_rewound() {
+    for role in [Role::Reader, Role::Owner] {
+        let (mut server, mut image, _) = source(65, 1);
+        let checkpoint = server.checkpoint();
+        let page = super::image(1, 0x5c);
+        let commit = encode_commit(
+            CommitId {
+                lineage: LINEAGE,
+                position: Position(2),
+            },
+            &CommitRecord {
+                db_pages_after: 65,
+                pages: vec![(1, page.clone())],
+            },
+        )
+        .unwrap();
+        let offset = server.foreign_append(PATH, &commit).unwrap();
+        image[..PAGE].copy_from_slice(&page[..]);
+        publish(&mut server, &image, offset, 2, None);
+        let dir = TempDir::new("fill-across-rewound");
+        let (root, lazy) = build(&mut server, &dir);
+        let handle = handle_role(root, lazy, server.token(PATH).unwrap(), role);
+        let (result, _) = fill_across(
+            &mut server,
+            &handle,
+            1,
+            crate::model::HistoryEvent::Restore(checkpoint),
+            |_| None,
+        );
+        assert_eq!(
+            result,
+            Err(FetchError::Reset(crate::replicator::ResetKind::Rewound)),
+            "{role:?}"
+        );
+    }
+}
+
+/// A fill that meets another token and cannot get a HEAD to decide it (none answers, or each
+/// answers from another server) never carries on under it, for a reader and an owner alike, even
+/// when the history did inherit. It fails `unavailable`, not `rewound`, which would tell the
+/// application that acknowledged commits were lost. Nothing is installed or cached under the new
+/// token, and the next fill, whose HEAD answers, decides it and carries on.
+#[test]
+fn a_fill_whose_token_change_no_head_decides_never_carries_on() {
+    for role in [Role::Reader, Role::Owner] {
+        for unreachable in [true, false] {
+            let (mut server, image, offset) = source(65, 1);
+            publish(&mut server, &image, offset, 1, None);
+            let dir = TempDir::new("fill-across-undecided");
+            let (root, lazy) = build(&mut server, &dir);
+            let before = server.token(PATH).unwrap();
+            let handle = handle_role(root, lazy, before, role);
+            let mut other = ModelServer::new(ClusterId::new("cluster-b").unwrap(), 9);
+            let (result, heads) = fill_across(
+                &mut server,
+                &handle,
+                1,
+                crate::model::HistoryEvent::NewHistory,
+                |request| {
+                    Some(if unreachable {
+                        crate::wire::Exchange::NoAnswer(crate::wire::NoAnswer::Lost {
+                            reason: "unreachable".into(),
+                        })
+                    } else {
+                        other.handle(PATH, request).received(request)
+                    })
+                },
+            );
+            let case = format!("{role:?}, unreachable: {unreachable}");
+            assert!(
+                matches!(result, Err(FetchError::Unavailable(_))),
+                "{case}: {result:?}"
+            );
+            assert!(heads >= 1, "{case}: it tried a HEAD");
+            assert_ne!(server.token(PATH).unwrap(), before);
+            assert_eq!(handle.reset(), None, "{case}");
+            assert!(
+                !handle
+                    .fill
+                    .lock()
+                    .unwrap()
+                    .map
+                    .as_ref()
+                    .unwrap()
+                    .is_present(65),
+                "{case}: nothing installed"
+            );
+            assert!(
+                handle
+                    .fill
+                    .lock()
+                    .unwrap()
+                    .index
+                    .as_ref()
+                    .is_none_or(|c| c.token == before),
+                "{case}: no index under the new token"
+            );
+            // A later fill whose HEAD answers decides the token and carries on.
+            assert_eq!(fill(&mut server, &handle, 1, false), Ok(()), "{case}");
+        }
+    }
+}
+
+/// Opens `spec` on `core` against `server`, and connects the host to the binding.
+fn open_core(
+    core: &mut crate::driver::core::Core,
+    server: &mut ModelServer,
+    spec: crate::open::OpenSpec,
+    now: &mut u64,
+) -> crate::driver::Bound {
+    use crate::driver::Holder;
+    use crate::driver::OpenId;
+
+    let ios = core.open(OpenId(1), spec, *now);
+    let mut opened = None;
+    run_core(
+        core,
+        server,
+        ios,
+        now,
+        |_| false,
+        |core| {
+            opened = opened.take().or_else(|| core.take_opened(OpenId(1)));
+            opened.is_some()
+        },
+    );
+    let bound = opened.unwrap().unwrap();
+    assert!(bound.handle.connect(Holder::Host).is_some());
+    bound
+}
+
+/// Fetches segment `segment` of `bound` on `core`, never sending the requests `hold` matches:
+/// they are dropped, never answered, so a caller that holds a request another test step needs
+/// keeps its own copy.
+fn fetch_core(
+    core: &mut crate::driver::core::Core,
+    server: &mut ModelServer,
+    bound: &crate::driver::Bound,
+    now: &mut u64,
+    segment: u32,
+    hold: impl FnMut(&Request) -> bool,
+) -> Result<(), FetchError> {
+    let (send, recv) = std::sync::mpsc::channel();
+    let ios = core.fetch_page(
+        bound.binding,
+        Arc::clone(&bound.handle),
+        Arc::from(URL),
+        segment,
+        send,
+        *now,
+    );
+    let mut served = None;
+    run_core(core, server, ios, now, hold, |_| {
+        served = served.take().or_else(|| recv.try_recv().ok());
+        served.is_some()
+    });
+    served.unwrap()
+}
+
+/// Logs a commit that writes page 2 and leaves the db at `db_pages` pages on `bound`, and asks
+/// for its sync as ticket 1: the requests that send it.
+fn commit_core(
+    core: &mut crate::driver::core::Core,
+    bound: &crate::driver::Bound,
+    db_pages: u32,
+    now: u64,
+) -> Vec<crate::driver::Io> {
+    use crate::driver::Ticket;
+    use crate::replicator::Pending;
+
+    let handle = &bound.handle;
+    let pending = {
+        let mut log = handle.log().unwrap();
+        let position = log.next_position();
+        let id = CommitId {
+            lineage: handle.generation.lineage,
+            position,
+        };
+        let frame = encode_commit(id, &CommitRecord {
+            db_pages_after: db_pages,
+            pages: vec![(2, super::image(2, 0x77))],
+        })
+        .unwrap();
+        handle.admit(frame.len() as u64).unwrap();
+        log.append(&RecordBody::Commit {
+            frame: frame.clone(),
+        })
+        .unwrap();
+        handle.record_commit(position);
+        handle.add_pending(frame.len() as u64);
+        Pending {
+            id,
+            frame: Arc::from(frame),
+        }
+    };
+    let mut ios = core.logged(bound.binding, pending, now);
+    ios.extend(core.sync(Ticket(1), bound.binding, None, now));
+    ios
+}
+
+/// Whether `core` reported ticket 1 of `bound` synced.
+fn synced(core: &mut crate::driver::core::Core, bound: &crate::driver::Bound) -> bool {
+    use crate::driver::DriverEvent;
+    use crate::driver::Ticket;
+
+    core.events_since(0).0.iter().any(|e| {
+        matches!(e, DriverEvent::Synced { binding, through }
+            if *binding == bound.binding && *through >= Ticket(1))
+    })
+}
+
+/// Whether `core` reported any reset.
+fn any_reset(core: &mut crate::driver::core::Core) -> bool {
+    core.events_since(0)
+        .0
+        .iter()
+        .any(|e| matches!(e, crate::driver::DriverEvent::Reset { .. }))
+}
+
+/// Whether page `page` (1-based) of `handle` is present.
+fn present(handle: &BindingHandle, page: u32) -> bool {
+    handle
+        .fill
+        .lock()
+        .unwrap()
+        .map
+        .as_ref()
+        .unwrap()
+        .is_present(page)
+}
+
+/// The history the stream's HEAD on `server` says it inherited from.
+fn inherited(server: &mut ModelServer) -> Option<ursula_headers::Inherited> {
+    let request = Request::new(Method::Head, Target::Stream);
+    match server.handle(PATH, &request).received(&request) {
+        crate::wire::Exchange::Answered(answer) => match &answer.typed {
+            Ok(crate::wire::Typed::Head {
+                stream: Some(head), ..
+            }) => head.inherited(),
+            other => panic!("not a HEAD: {other:?}"),
+        },
+        other => panic!("no HEAD: {other:?}"),
+    }
+}
+
+/// A lazy owner whose index cache holds the old token re-keys (an accepted loss that lost
+/// nothing) and acknowledges a commit under the new token, past the offset the new history
+/// inherited. A fill of an absent segment after that is served under the binding's own token and
+/// nothing resets: the re-key dropped the cached index, and a HEAD naming the binding's own token
+/// is never taken for a rewind.
+#[test]
+fn a_fill_after_the_owners_own_rekey_is_served_under_its_token() {
+    use crate::driver::core::Core;
+
+    let (mut server, image, offset) = source(129, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("fill-after-own-rekey");
+    let mut core = Core::new([1; 32]);
+    let mut now = 0;
+    let bound = open_core(
+        &mut core,
+        &mut server,
+        owner_spec(dir.path(), 30_000),
+        &mut now,
+    );
+    // Segment 1 caches the index under the old token.
+    assert_eq!(
+        fetch_core(&mut core, &mut server, &bound, &mut now, 1, |_| false),
+        Ok(())
+    );
+    let before = bound.handle.incarnation();
+    assert_eq!(
+        bound
+            .handle
+            .fill
+            .lock()
+            .unwrap()
+            .index
+            .as_ref()
+            .map(|c| c.token),
+        Some(before)
+    );
+
+    server
+        .history_event(crate::model::HistoryEvent::NewHistory)
+        .unwrap();
+    let ios = commit_core(&mut core, &bound, 129, now);
+    run_core(
+        &mut core,
+        &mut server,
+        ios,
+        &mut now,
+        |_| false,
+        |core| synced(core, &bound),
+    );
+    let token = server.token(PATH).unwrap();
+    assert_ne!(token, before);
+    assert_eq!(bound.handle.incarnation(), token, "the owner re-keyed");
+
+    // Segment 2 is absent: served under the binding's own token, with no reset.
+    assert!(!present(&bound.handle, 129));
+    assert_eq!(
+        fetch_core(&mut core, &mut server, &bound, &mut now, 2, |_| false),
+        Ok(())
+    );
+    assert_eq!(bound.handle.reset(), None);
+    assert!(!any_reset(&mut core), "no reset");
+    let found = fs::read(bound.handle.generation.db()).unwrap();
+    assert_eq!(
+        &found[128 * PAGE..129 * PAGE],
+        &image[128 * PAGE..129 * PAGE]
+    );
+}
+
+/// A lazy owner re-keys after a history event (an accepted loss that lost nothing) and, before
+/// its claim under the new token applies, the stream has a second one: with no write between, the
+/// HEAD names the token from before both (extensions: Snapshot Metadata on HEAD and Stream
+/// Incarnation). The replicator would re-key from it, so a fill in that window carries on and
+/// nothing resets. Once a claim under the newest token applies, the token from before is no
+/// longer taken.
+#[test]
+fn a_fill_in_a_rekeys_claim_window_after_a_second_history_event_carries_on() {
+    use crate::driver::core::Core;
+
+    let (mut server, image, offset) = source(129, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("fill-in-claim-window");
+    let mut core = Core::new([1; 32]);
+    let mut now = 0;
+    let bound = open_core(
+        &mut core,
+        &mut server,
+        owner_spec(dir.path(), 30_000),
+        &mut now,
+    );
+    assert_eq!(
+        fetch_core(&mut core, &mut server, &bound, &mut now, 1, |_| false),
+        Ok(())
+    );
+    let first = bound.handle.incarnation();
+    assert_eq!(bound.handle.previous_incarnation(), None);
+
+    server
+        .history_event(crate::model::HistoryEvent::NewHistory)
+        .unwrap();
+    let second = server.token(PATH).unwrap();
+    // The commit's append meets the new token and the owner re-keys; its claim under the new
+    // token is never sent, so no write lands under it.
+    let ios = commit_core(&mut core, &bound, 129, now);
+    let handle = Arc::clone(&bound.handle);
+    let held = run_core(
+        &mut core,
+        &mut server,
+        ios,
+        &mut now,
+        |request| request.method == Method::Post && handle.incarnation() == second,
+        |_| bound.handle.incarnation() == second,
+    );
+    assert!(!held.is_empty(), "the claim under the new token is out");
+    assert_eq!(bound.handle.previous_incarnation(), Some(first));
+
+    server
+        .history_event(crate::model::HistoryEvent::NewHistory)
+        .unwrap();
+    let third = server.token(PATH).unwrap();
+    assert_eq!(
+        inherited(&mut server).map(|i| i.previous_incarnation),
+        Some(first),
+        "the HEAD names the token from before both events"
+    );
+
+    assert!(!present(&bound.handle, 129));
+    assert_eq!(
+        fetch_core(&mut core, &mut server, &bound, &mut now, 2, |request| {
+            request.method == Method::Post
+        }),
+        Ok(())
+    );
+    assert_eq!(
+        bound.handle.incarnation(),
+        second,
+        "the fill ran in the claim window"
+    );
+    assert_eq!(bound.handle.reset(), None);
+    assert!(!any_reset(&mut core), "no reset");
+    let found = fs::read(bound.handle.generation.db()).unwrap();
+    assert_eq!(
+        &found[128 * PAGE..129 * PAGE],
+        &image[128 * PAGE..129 * PAGE]
+    );
+
+    // The claim is sent now and meets the newest token: the owner re-keys to it from the token
+    // before both, and once its claim applies, that token is dropped.
+    let mut ios = Vec::new();
+    for io in held {
+        let answer = server.handle(PATH, &io.request).received(&io.request);
+        ios.extend(core.completed(io.id, answer, now));
+    }
+    run_core(
+        &mut core,
+        &mut server,
+        ios,
+        &mut now,
+        |_| false,
+        |core| synced(core, &bound),
+    );
+    assert_eq!(bound.handle.incarnation(), third);
+    assert_eq!(bound.handle.previous_incarnation(), None);
+    assert!(!any_reset(&mut core), "no reset");
+}
+
+/// A lazy reader bound from a HEAD whose history inherits the one before (an accepted loss that
+/// lost nothing) meets a second history event. With no write between the events, the HEAD names
+/// the token from before both, and the reader takes it: its fill carries on and nothing resets. A
+/// reader whose open's HEAD shows a write since the first event caught up past what that history
+/// inherited, so it never takes the token from before: a later history from that token may differ
+/// above the inherited offset. Its fill carries on under the token the write landed under.
+#[test]
+fn a_readers_fill_after_a_second_history_event_with_no_write_between_carries_on() {
+    use crate::driver::core::Core;
+
+    for written in [false, true] {
+        let (mut server, image, offset) = source(129, 1);
+        publish(&mut server, &image, offset, 1, None);
+        let first = server.token(PATH).unwrap();
+        server
+            .history_event(crate::model::HistoryEvent::NewHistory)
+            .unwrap();
+        let second = server.token(PATH).unwrap();
+        if written {
+            let commit = encode_commit(
+                CommitId {
+                    lineage: LINEAGE,
+                    position: Position(2),
+                },
+                &CommitRecord {
+                    db_pages_after: 129,
+                    pages: vec![(1, super::image(1, 0x5c))],
+                },
+            )
+            .unwrap();
+            server.foreign_append(PATH, &commit).unwrap();
+        }
+        let dir = TempDir::new("reader-two-events");
+        let mut core = Core::new([1; 32]);
+        let mut now = 0;
+        let spec = crate::open::OpenSpec {
+            access: crate::options::Access::Reader,
+            ..owner_spec(dir.path(), 30_000)
+        };
+        let bound = open_core(&mut core, &mut server, spec, &mut now);
+        assert_eq!(bound.handle.incarnation(), second, "written: {written}");
+        assert_eq!(
+            bound.handle.previous_incarnation(),
+            (!written).then_some(first),
+            "written: {written}"
+        );
+
+        server
+            .history_event(crate::model::HistoryEvent::NewHistory)
+            .unwrap();
+        assert_eq!(
+            inherited(&mut server).map(|i| i.previous_incarnation),
+            Some(if written { second } else { first }),
+            "written: {written}: the token the stream was last written under"
+        );
+
+        assert!(!present(&bound.handle, 129), "written: {written}");
+        assert_eq!(
+            fetch_core(&mut core, &mut server, &bound, &mut now, 2, |_| false),
+            Ok(()),
+            "written: {written}"
+        );
+        assert_eq!(bound.handle.reset(), None, "written: {written}");
+        assert!(!any_reset(&mut core), "written: {written}: no reset");
+        assert!(present(&bound.handle, 129), "written: {written}");
+        let found = fs::read(bound.handle.generation.db()).unwrap();
+        assert_eq!(
+            &found[128 * PAGE..129 * PAGE],
+            &image[128 * PAGE..129 * PAGE],
+            "written: {written}"
+        );
+    }
 }
 
 fn rebound(root: Arc<Root>, m: Materialized, token: Incarnation) -> Arc<BindingHandle> {
