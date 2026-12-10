@@ -216,9 +216,11 @@
 //!   `ursulactl` backup and restore when its backup format is this binary's,
 //!   and otherwise by export and re-import through the applications that own
 //!   it. Neither the server nor `ursulactl` converts it. 0.12 refuses every
-//!   epoch-7 data directory, object-storage prefix, peer and group snapshot,
-//!   and every backup of backup format 5: data moves from 0.11 by export and
-//!   re-import.
+//!   epoch-7 data directory, object-storage prefix, peer and group snapshot.
+//!   It restores backups of backup format 5, which 0.9 to 0.11 write, with
+//!   what backup format 8 added empty (no pending packs, no staged inline
+//!   parts, snapshots of one body), so data moves from 0.11 by backup and
+//!   restore.
 //! - Epoch 2 was frozen when 0.6.0 was tagged, epoch 3 when 0.7.0 was tagged,
 //!   epoch 4 when 0.8.0 was tagged, epoch 5 when 0.9.0 was tagged, epoch 6
 //!   when 0.10.0 was tagged, epoch 7 when 0.11.0 was tagged. Epoch 8 is
@@ -236,25 +238,39 @@ pub const BACKUP_FORMAT_VERSION: u32 = 8;
 
 const _: () = assert!(BACKUP_FORMAT_VERSION <= FORMAT_EPOCH);
 
+/// The backup format a restore also reads besides [`BACKUP_FORMAT_VERSION`]:
+/// format 5, which 0.9 to 0.11 write.
+const RESTORED_OLDER_BACKUP_FORMAT: u32 = 5;
+
+/// Whether this binary restores a backup of backup format `found`: its own,
+/// or format 5, whose group objects decode with what format 8 added empty.
+/// It writes its own only.
+pub fn restores_backup_format(found: u32) -> bool {
+    found == BACKUP_FORMAT_VERSION || found == RESTORED_OLDER_BACKUP_FORMAT
+}
+
 /// The text of every refusal of data of another format epoch:
 /// `{subject} {found}`, the epoch this binary reads, that nothing converts
 /// between epochs, and how data moves instead: by backup and restore when
-/// its backup format is this binary's, and otherwise
+/// its backup format is one this binary restores, and otherwise
 /// by export and re-import. Messages name epochs, never the binary's own
 /// crate version.
 pub fn format_epoch_refusal(subject: &str, found: &str) -> String {
     format!(
         "{subject} {found}; this binary reads format epoch {FORMAT_EPOCH} only and does not \
          convert other epochs (move data by `ursulactl` backup and restore when its backup \
-         format is {BACKUP_FORMAT_VERSION}, otherwise by export and re-import)"
+         format is {RESTORED_OLDER_BACKUP_FORMAT} or {BACKUP_FORMAT_VERSION}, otherwise by \
+         export and re-import)"
     )
 }
 
 /// The text of every refusal of a backup of another backup format:
-/// `{subject} {found}` and the backup format this binary reads and writes.
+/// `{subject} {found}` and the backup formats this binary restores and
+/// writes.
 pub fn backup_format_refusal(subject: &str, found: &str) -> String {
     format!(
-        "{subject} {found}; this binary reads and writes backup format \
-         {BACKUP_FORMAT_VERSION} only and does not convert other formats"
+        "{subject} {found}; this binary restores backup formats {RESTORED_OLDER_BACKUP_FORMAT} \
+         and {BACKUP_FORMAT_VERSION}, writes {BACKUP_FORMAT_VERSION}, and does not convert \
+         other formats"
     )
 }

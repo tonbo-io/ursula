@@ -77,14 +77,19 @@ pub enum BackupSnapshotError {
 }
 
 /// Decodes a backup group object (E10). It reads the document's backup
-/// format first and refuses one of another format before it decodes the
-/// rest under this format's rules: under compact MessagePack a document of
+/// format first and refuses one it does not restore before it decodes the
+/// rest under that format's rules: under compact MessagePack a document of
 /// another format whose field count happens to match would otherwise be
-/// misread. The import route, its cold check, `ursulactl` and the
-/// simulation share this one check.
+/// misread. Backup format 5, which 0.9 to 0.11 write, decodes through its
+/// own types into this format, with what format 8 added empty
+/// ([`crate::restores_backup_format`]). The import route, its cold check,
+/// `ursulactl` and the simulation share this one check.
 pub fn decode_backup_snapshot(bytes: &[u8]) -> Result<StreamSnapshot, BackupSnapshotError> {
     let BackupFormatProbe(found) =
         crate::msgpack::decode(bytes).map_err(BackupSnapshotError::Undecodable)?;
+    if found == Some(crate::snapshot_v5::BACKUP_FORMAT_5) {
+        return crate::snapshot_v5::decode(bytes).map_err(BackupSnapshotError::Undecodable);
+    }
     StreamSnapshot::check_format(found)?;
     crate::msgpack::decode(bytes).map_err(BackupSnapshotError::Undecodable)
 }
