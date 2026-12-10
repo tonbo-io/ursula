@@ -1017,8 +1017,10 @@ impl Build {
             (BuildStage::Snapshot(mut download), Some(answer)) => match &answer.typed {
                 Ok(Typed::SnapshotRead { read, range }) if matches!(answer.status, 200 | 206) => {
                     let (read, range) = (*read, *range);
+                    // An answer under another incarnation than the HEAD's does not continue the
+                    // download; the HEAD after the restart adopts a real change of history.
                     if read.incarnation != self.fetch.incarnation {
-                        return self.history_changed(read.incarnation);
+                        return self.download_broke();
                     }
                     self.succeeded();
                     let Exchange::Answered(answer) = exchange else {
