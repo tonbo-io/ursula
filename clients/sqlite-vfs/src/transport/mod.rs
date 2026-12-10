@@ -159,7 +159,7 @@ pub(crate) fn split_requests(
             last: end,
         });
         part.answer_bytes = end.saturating_sub(at).saturating_add(1);
-        part.answer_limit = Some(part.answer_bytes);
+        part.split_part = true;
         part.split = None;
         requests.push((part, attempt));
         let Some(next) = end.checked_add(1) else {

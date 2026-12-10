@@ -240,9 +240,9 @@ pub(crate) struct Request {
     /// The largest answer body the caller expects (a read's chunk, a snapshot): it scales the
     /// time the answer's body may take. Not sent.
     pub(crate) answer_bytes: u64,
-    /// A split sub-request's hard body bound. Unlike `answer_bytes`, this caps buffering and
+    /// A split sub-request: `answer_bytes` is then a hard body bound that caps buffering and
     /// requires an exact ranged `206`; an overflow or ignored range is a lost answer. Not sent.
-    pub(crate) answer_limit: Option<u64>,
+    pub(crate) split_part: bool,
     /// `Range` of a snapshot read: a server answers these bytes (`206`), or the whole body
     /// (`200`) when it ignores `Range`.
     pub(crate) range: Option<ByteRange>,
@@ -261,6 +261,11 @@ pub(crate) enum SnapshotPart {
 }
 
 impl Request {
+    /// A split sub-request's hard body bound: its range's length.
+    pub(crate) fn answer_limit(&self) -> Option<u64> {
+        self.split_part.then_some(self.answer_bytes)
+    }
+
     /// The write this request makes, which `ursula_headers::classify` reads its answer as: `None`
     /// for a read or a HEAD, which change nothing.
     pub(crate) fn write_kind(&self) -> Option<WriteKind> {
@@ -296,7 +301,7 @@ impl Request {
             closes: false,
             body: Arc::from(Vec::new()),
             answer_bytes: 0,
-            answer_limit: None,
+            split_part: false,
             range: None,
             split: None,
         }
@@ -410,7 +415,7 @@ impl Request {
             closes,
             body: Arc::from(body),
             answer_bytes: 0,
-            answer_limit: None,
+            split_part: false,
             range,
             split: None,
         })
@@ -545,7 +550,7 @@ impl RawAnswer {
     /// Receives a model answer through the same body bound as HTTP, without first cloning a
     /// whole snapshot into a split sub-answer. The raw body belongs to the model server.
     pub(crate) fn received(&self, request: &Request) -> Exchange {
-        let Some(limit) = request.answer_limit else {
+        let Some(limit) = request.answer_limit() else {
             return Exchange::Answered(Box::new(self.parse(request)));
         };
         let answer = parse_answer(

@@ -111,7 +111,7 @@ impl Transport for HttpTransport {
         // Split sub-answers instead require their exact range and cap buffering at its length;
         // a 200 or overflow is Lost, and only the subsequent unsplit retry can read a whole body.
         let status = response.status().as_u16();
-        if let Some(limit) = request.answer_limit {
+        if let Some(limit) = request.answer_limit() {
             let answer = {
                 let headers: Vec<(&str, &[u8])> = response
                     .headers()

@@ -2323,7 +2323,7 @@ fn a_whole_body_answer_to_a_ranged_read_installs_it() {
         let oversized = Rc::new(Cell::new(0));
         let observed = Rc::clone(&oversized);
         w.rewrite = Some(Box::new(move |request, raw| {
-            let Some(limit) = request.answer_limit else {
+            let Some(limit) = request.answer_limit() else {
                 return;
             };
             assert_eq!(
@@ -2410,9 +2410,9 @@ fn a_whole_body_answer_to_a_ranged_read_installs_it() {
                 1,
                 "one whole-body retry completes the download"
             );
-            assert_eq!(retries[0].answer_limit, None);
+            assert!(!retries[0].split_part);
             assert_eq!(retries[0].split, None);
-            assert!(reads.iter().filter_map(|r| r.answer_limit).sum::<u64>() <= 32 << 20);
+            assert!(reads.iter().filter_map(|r| r.answer_limit()).sum::<u64>() <= 32 << 20);
         } else {
             assert_eq!(oversized.get(), 0);
             assert_eq!(reads.len(), 1);
