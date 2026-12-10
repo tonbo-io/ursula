@@ -16,6 +16,7 @@
 //!
 //! - [`core`]: the deterministic core.
 //! - [`disk`]: the disk jobs of opens and takeovers.
+//! - [`donor`]: source preparation before a sparse generation re-keys.
 //! - [`runtime`]: the driver thread, its HTTP workers and its disk jobs.
 
 pub(crate) mod core;

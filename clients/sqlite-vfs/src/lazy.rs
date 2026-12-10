@@ -93,6 +93,9 @@ pub(crate) struct CachedIndex {
 
 impl Cache {
     pub(crate) fn note_size(&mut self, pages: u32, position: Position) {
+        if self.map.is_none() {
+            return;
+        }
         let previous = self
             .logical_pages
             .or_else(|| self.map.as_ref().map(|m| m.pages));

@@ -934,7 +934,7 @@ fn copy_interleave() {
 
 impl Root {
     /// Starts a copy of the current generation `from` in a fresh `gen-<id32>.tmp`, for an open
-    /// beside the connections of a reset binding that still hold it (design: Materialize): its db
+    /// beside the connections of a reset binding that still hold it (design: Materialize): its page
     /// map first, then its db file and log ([`replog::copy`]), so every page the copied db holds comes from a
     /// record the copied log holds (F1). The copy keeps the lineage, so its pending commits keep
     /// their ids and the page-1 marker stays valid, and every segment of its log names `from` as
@@ -961,8 +961,13 @@ impl Root {
             let db_path = generation.db();
             let copy_map = || -> Result<(), GenerationError> {
                 let map = crate::lazy::map_path(&from.db());
-                match fs::copy(&map, crate::lazy::map_path(&db_path)) {
-                    Ok(_) => {}
+                let copied_map = crate::lazy::map_path(&db_path);
+                match fs::copy(&map, &copied_map) {
+                    Ok(_) => {
+                        File::open(&copied_map)
+                            .and_then(|file| file.sync_all())
+                            .map_err(io("fsync", &copied_map))?;
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(io("copy", &map)(e)),
                 }

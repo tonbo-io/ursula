@@ -1184,7 +1184,7 @@ impl Build {
     /// times. A takeover's rebuild reads up to its claim, which the new history may not hold: the
     /// takeover resets `rewound`, and the reopen goes through the open table.
     fn history_changed(&mut self, incarnation: Incarnation) -> BuildStep {
-        if self.header.claim.is_some() {
+        if self.header.claim.is_some() || self.ceiling.is_some() {
             return BuildStep::Fail(OpenError::Reset(ResetKind::Rewound));
         }
         self.restarts = self.restarts.saturating_add(1);

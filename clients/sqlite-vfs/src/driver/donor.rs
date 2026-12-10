@@ -185,6 +185,14 @@ impl Donor {
     }
 
     pub(crate) fn answered(&mut self, exchange: Exchange, now_ms: u64) -> Step {
+        if let Exchange::Answered(answer) = &exchange
+            && let Ok(Typed::Head {
+                stream: Some(head), ..
+            }) = &answer.typed
+            && head.incarnation() != self.token
+        {
+            return Step::Done(Err(FetchError::Reset(ResetKind::Rewound)));
+        }
         match &mut self.stage {
             Stage::Head => {
                 if let Exchange::Answered(answer) = &exchange
@@ -193,8 +201,11 @@ impl Donor {
                         stream: Some(head),
                     }) = &answer.typed
                     && answer.status == 200
-                    && crate::open::table::check_identity(identity.as_ref(), Some(&self.cluster))
-                        .is_ok()
+                    && crate::open::table::check_identity(
+                        identity.as_ref(),
+                        Some(self.cluster.as_str()),
+                    )
+                    .is_ok()
                     && head.incarnation() == self.token
                 {
                     let map = match self.target.map() {
@@ -215,7 +226,6 @@ impl Donor {
                     {
                         return Step::Done(Err(FetchError::Reset(ResetKind::Stale)));
                     }
-                    self.retry.succeeded();
                     self.stage = Stage::Disk;
                     return Step::Disk(DiskJob::DonorStart(Start {
                         target: self.target.clone(),
@@ -247,6 +257,7 @@ impl Donor {
         match step {
             BuildStep::Send { request, attempt } => Step::Send(request, attempt),
             BuildStep::Timer { at_ms, jitter_ms } => Step::Wait { at_ms, jitter_ms },
+            BuildStep::Fail(OpenError::Reset(kind)) => Step::Done(Err(FetchError::Reset(kind))),
             BuildStep::Fail(e) => Step::Done(Err(FetchError::Unavailable(e.to_string()))),
             BuildStep::Missing => {
                 Step::Done(Err(FetchError::Unavailable("donor stream missing".into())))

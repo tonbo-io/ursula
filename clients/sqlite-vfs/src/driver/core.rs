@@ -409,6 +409,7 @@ struct RekeyWork {
     donor: super::donor::Donor,
     actions: Vec<Action>,
     events: Vec<(Event, u64)>,
+    busy: bool,
 }
 
 /// The deterministic core of the driver.
@@ -1028,6 +1029,7 @@ impl Core {
                                 donor,
                                 actions: deferred,
                                 events: Vec::new(),
+                                busy: false,
                             };
                             self.donor_step(binding, work, step, now_ms, ios);
                             return;
@@ -1321,7 +1323,6 @@ impl Core {
     /// acknowledged offset (design: History, Log): an ACK lost to a power loss would let it re-key
     /// a generation that lost data. When that fsync fails the reset is `local_damage` instead.
     fn reset(&mut self, binding: BindingId, kind: ResetKind, now_ms: u64) {
-        self.rekeys.remove(&binding);
         self.rekey_ready.remove(&binding);
         let Some(b) = self.bindings.get_mut(&binding) else {
             return;
@@ -1363,6 +1364,7 @@ impl Core {
         if opening {
             return self.fail_open(binding, OpenError::Reset(kind));
         }
+        self.rekeys.remove(&binding);
         let Some(mut b) = self.bindings.remove(&binding) else {
             return;
         };
@@ -1397,6 +1399,14 @@ impl Core {
     /// as a tombstone, its root locked, and the open resolves when the job returns: the next open
     /// of the stream never runs beside a job still writing its files.
     fn fail_open(&mut self, binding: BindingId, e: OpenError) {
+        if self.rekeys.get(&binding).is_some_and(|work| work.busy) {
+            if let Some(b) = self.bindings.get_mut(&binding)
+                && b.failing.is_none()
+            {
+                b.failing = Some(e);
+            }
+            return;
+        }
         self.rekeys.remove(&binding);
         self.rekey_ready.remove(&binding);
         let Some(b) = self.bindings.get_mut(&binding) else {
@@ -1561,6 +1571,7 @@ impl Core {
             return;
         }
         work.donor.wake_at = None;
+        work.busy = false;
         match step {
             Step::Send(request, attempt) => self.send(
                 Owner::Donor(binding),
@@ -1570,6 +1581,7 @@ impl Core {
                 ios,
             ),
             Step::Disk(job) => {
+                work.busy = true;
                 let id = IoId(self.id());
                 self.ios.insert(id, Owner::Donor(binding));
                 ios.push(Io::Disk(DiskIo { id, job }));
@@ -1590,6 +1602,7 @@ impl Core {
                     donor,
                     actions,
                     events,
+                    ..
                 } = work;
                 drop(donor);
                 self.rekey_ready.insert(binding);
@@ -1802,6 +1815,20 @@ impl Core {
         let mut ios = Vec::new();
         match self.ios.remove(&io) {
             Some(Owner::Donor(binding)) => {
+                if self
+                    .bindings
+                    .get(&binding)
+                    .is_some_and(|b| b.failing.is_some())
+                {
+                    drop(done);
+                    self.rekeys.remove(&binding);
+                    if let Some(b) = self.bindings.remove(&binding)
+                        && let (Stage::Opening { open, .. }, Some(e)) = (b.stage, b.failing)
+                    {
+                        self.opened(open, Err(e));
+                    }
+                    return ios;
+                }
                 if let Some(mut work) = self.rekeys.remove(&binding) {
                     let step = work.donor.disk_done(done, now_ms);
                     self.donor_step(binding, work, step, now_ms, &mut ios);

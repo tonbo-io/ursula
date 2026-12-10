@@ -37,6 +37,7 @@ use crate::driver::disk::NewBuild;
 use crate::driver::fill::Fill;
 use crate::driver::fill::Step;
 use crate::lazy::FetchError;
+use crate::materialize::Materialized;
 use crate::model::ModelServer;
 use crate::open::BuildStep;
 use crate::open::Published;
@@ -849,7 +850,7 @@ fn a_restore_below_the_base_or_before_the_first_snapshot_requires_a_donor() {
 }
 
 #[test]
-fn ignoring_size_changes_loses_regrown_zero_pages_and_the_dirty_set() {
+fn ignoring_size_changes_in_last_written_breaks_segment_reuse() {
     for ignore_size in [false, true] {
         let (mut server, image, offset) = source(130, 3);
         publish(&mut server, &image, offset, 1, None);
@@ -858,9 +859,10 @@ fn ignoring_size_changes_loses_regrown_zero_pages_and_the_dirty_set() {
         let mut map = crate::lazy::load_map(&lazy.m.generation.db(), LINEAGE)
             .unwrap()
             .unwrap();
-        if !ignore_size {
-            map.record(64, [], Position(10));
-            map.record(130, [], Position(11));
+        map.record(64, [], Position(10));
+        map.record(130, [], Position(11));
+        if ignore_size {
+            map.last_written.fill(Position(0));
         }
         lazy.m.db.set_len(64 * PAGE as u64).unwrap();
         lazy.m.db.set_len(130 * PAGE as u64).unwrap();
@@ -869,14 +871,25 @@ fn ignoring_size_changes_loses_regrown_zero_pages_and_the_dirty_set() {
             .unwrap();
         let cache = handle(root, lazy, server.token(PATH).unwrap());
         fill(&mut server, &cache, 1, false).unwrap();
-        let found = fs::read(cache.generation.db()).unwrap();
-        let zero = found[64 * PAGE..128 * PAGE].iter().all(|b| *b == 0);
-        assert_eq!(zero, !ignore_size);
+        let current = fs::read(cache.generation.db()).unwrap();
+        assert!(current[64 * PAGE..].iter().all(|b| *b == 0));
+        // The UPM1 dirty-set contract consumed by PR 12: any segment eligible for reuse
+        // must equal its reference's segment. This isolates last_written from presence.
         let map = cache.fill.lock().unwrap();
-        assert_eq!(
-            map.map.as_ref().unwrap().last_written[1] > Position(0),
-            !ignore_size
-        );
+        let map = map.map.as_ref().unwrap();
+        let reference_position = map.reference.unwrap().position;
+        let mut reference = image.clone();
+        reference[..16].copy_from_slice(&crate::codec::marker::mark(LINEAGE));
+        let clean_segments_equal =
+            map.last_written
+                .iter()
+                .enumerate()
+                .all(|(segment, position)| {
+                    let start = segment * 64 * PAGE;
+                    let end = (start + 64 * PAGE).min(current.len());
+                    *position > reference_position || reference[start..end] == current[start..end]
+                });
+        assert_eq!(clean_segments_equal, !ignore_size);
     }
 }
 

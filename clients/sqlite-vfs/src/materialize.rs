@@ -370,7 +370,14 @@ fn apply<'a>(
     let mut any = false;
     for item in compressed {
         let (position, compressed) = item?;
-        add(&mut batch, db, db_path, lineage, position, &compressed, map)?;
+        add(
+            &mut batch,
+            db,
+            db_path,
+            lineage,
+            (position, &compressed),
+            map,
+        )?;
         any = true;
     }
     flush(&mut batch, db, db_path, lineage)?;
@@ -388,7 +395,14 @@ fn apply_compressed<'a>(
     let mut batch = PageBatch::default();
     let mut any = false;
     for (position, compressed) in commits {
-        add(&mut batch, db, db_path, lineage, position, compressed, map)?;
+        add(
+            &mut batch,
+            db,
+            db_path,
+            lineage,
+            (position, compressed),
+            map,
+        )?;
         any = true;
     }
     flush(&mut batch, db, db_path, lineage)?;
@@ -401,8 +415,7 @@ fn add(
     db: &File,
     db_path: &Path,
     lineage: Lineage,
-    position: Position,
-    compressed: &[u8],
+    (position, compressed): (Position, &[u8]),
     map: &mut Option<crate::codec::page_map::PageMap>,
 ) -> Result<(), LocalError> {
     let frame_error = |source| LocalError::Frame { position, source };

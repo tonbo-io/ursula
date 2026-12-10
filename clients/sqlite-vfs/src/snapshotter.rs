@@ -750,13 +750,8 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
         out.flush().map_err(io("write", &image_path.0))?;
     }
     conn.exec(c"COMMIT")?;
-    // F2 for BASE(k): the db file holds every commit up to `k` durably (design: Fsyncs).
-    if let Err(e) = conn.sync_db() {
-        b.reset(ResetKind::LocalDamage, &format_args!("snapshot: {e}"));
-        return Err(SnapshotFailure::Reset);
-    }
-    // While the private connection is open the binding cannot retire: the log is still its own.
-    base(b, k)?;
+    // F2 includes the map under the same fill lock as the db fsync.
+    base(b, k, &conn)?;
     let hold = SnapshotHold::begin();
     drop(conn);
     drop(hold);
@@ -849,7 +844,7 @@ fn durable_ack(
 
 /// Appends BASE(`k`) once the db file holds every commit up to `k` durably. A failure resets the
 /// binding `local_damage`.
-fn base(b: &Binding, k: Position) -> Result<(), SnapshotFailure> {
+fn base(b: &Binding, k: Position, conn: &Private) -> Result<(), SnapshotFailure> {
     let mut c = b.lock();
     if b.reset_kind().is_some() {
         return Err(SnapshotFailure::Reset);
@@ -863,6 +858,12 @@ fn base(b: &Binding, k: Position) -> Result<(), SnapshotFailure> {
             .fill
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(e) = conn.sync_db() {
+            drop(cache);
+            drop(c);
+            b.reset(ResetKind::LocalDamage, &e);
+            return Err(SnapshotFailure::Reset);
+        }
         cache.checkpointed(k);
         match (&cache.map, &cache.invalid) {
             (_, Some(_)) => Err(crate::codec::page_map::PageMapError::Invalid),
