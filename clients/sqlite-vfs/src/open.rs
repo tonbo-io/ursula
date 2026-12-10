@@ -826,7 +826,7 @@ impl Download {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Chunk {
     pub(crate) at: u64,
-    complete: bool,
+    pub(crate) complete: bool,
 }
 
 /// What a build reads next.

@@ -879,11 +879,20 @@ unsafe fn x_write(
         if rc == OK
             && let Some(map) = &mut cache.map
         {
-            let first = (at / PAGE as u64).saturating_add(1);
-            let last =
-                (at.saturating_add(len as u64).saturating_sub(1) / PAGE as u64).saturating_add(1);
+            let first = at
+                .checked_div(PAGE as u64)
+                .unwrap_or_default()
+                .saturating_add(1);
+            let last = at
+                .saturating_add(len as u64)
+                .saturating_sub(1)
+                .checked_div(PAGE as u64)
+                .unwrap_or_default()
+                .saturating_add(1);
             for page in first..=last.min(u64::from(map.pages)) {
-                map.set_present(page as u32);
+                if let Ok(page) = u32::try_from(page) {
+                    map.set_present(page);
+                }
             }
         }
         drop(cache);

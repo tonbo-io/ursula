@@ -121,11 +121,18 @@ pub(crate) enum Target {
     Stream,
     /// A read from `from` (`None`: the start of the stream), of the leader's applied state when
     /// `leader`.
-    Read { from: Option<Offset>, leader: bool },
+    Read {
+        from: Option<Offset>,
+        leader: bool,
+    },
     /// The snapshot at `offset`: a publish or a parts commit (`PUT`), or a read (`GET`).
-    Snapshot { offset: Offset },
+    Snapshot {
+        offset: Offset,
+    },
     /// A part of the snapshot at `offset`, staged (`POST`) for a parts commit.
-    SnapshotParts { offset: Offset },
+    SnapshotParts {
+        offset: Offset,
+    },
     /// Every part staged under the stream's current token, discarded (`DELETE`).
     StagedParts,
     #[cfg_attr(
@@ -133,18 +140,19 @@ pub(crate) enum Target {
         expect(dead_code, reason = "packed client consumer arrives in PRs 10 and 12")
     )]
     PackBatch,
-    #[cfg_attr(
-        not(any(test, feature = "model")),
-        expect(dead_code, reason = "packed client consumer arrives in PRs 10 and 12")
-    )]
-    Pack { offset: Offset, pack: Box<PackId> },
+    Pack {
+        offset: Offset,
+        pack: Box<PackId>,
+    },
     #[cfg_attr(
         not(any(test, feature = "model")),
         expect(dead_code, reason = "packed client consumer arrives in PRs 10 and 12")
     )]
     ImmutablePack(Box<ImmutablePack>),
     /// The retention boundary (`PUT`), monotonic (extensions: Publish Snapshot).
-    Retention { offset: Offset },
+    Retention {
+        offset: Offset,
+    },
 }
 
 impl Target {

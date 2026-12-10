@@ -928,7 +928,7 @@ impl Core {
                         abort_at(Step::PartSent);
                     }
                     let url = Arc::clone(&b.url);
-                    self.send(Owner::Replicator(binding, id), &url, request, attempt, ios);
+                    self.send(Owner::Replicator(binding, id), &url, *request, attempt, ios);
                 }
                 Action::PersistClaim { epoch, activation } => {
                     #[cfg(test)]

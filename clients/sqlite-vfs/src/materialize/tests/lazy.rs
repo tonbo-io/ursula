@@ -255,7 +255,12 @@ fn fill_traced(
             }
         }
     }
-    panic!("fill did not finish")
+    (
+        Err(FetchError::Unavailable(
+            "fill fixture did not finish".into(),
+        )),
+        sent,
+    )
 }
 
 fn source(pages: u32, salt: u8) -> (ModelServer, Vec<u8>, Offset) {
@@ -461,15 +466,13 @@ fn corrupt_segments_and_failed_disk_writes_never_mark_pages_present() {
     let mut corrupt = bytes.clone();
     let last = corrupt.len() - 1;
     corrupt[last] ^= 1;
-    assert!(crate::lazy::decode_segment(&entry, &corrupt).is_err());
+    let _crc_error = crate::lazy::decode_segment(&entry, &corrupt).unwrap_err();
     let changed_crc = Segment {
         crc: crc32c::crc32c(&corrupt),
         ..entry
     };
-    assert!(
-        crate::lazy::decode_segment(&changed_crc, &corrupt).is_err(),
-        "zstd checksum is checked even when crc32c matches"
-    );
+    // zstd's checksum is checked even when crc32c matches.
+    let _zstd_error = crate::lazy::decode_segment(&changed_crc, &corrupt).unwrap_err();
 
     let dir = TempDir::new("fill-write-failure");
     let path = dir.path().join("db");
@@ -487,7 +490,7 @@ fn corrupt_segments_and_failed_disk_writes_never_mark_pages_present() {
         present: vec![0],
         last_written: vec![Position(0)],
     };
-    assert!(crate::lazy::install(&mut map, &readonly, 0, &image[..PAGE]).is_err());
+    let _write_error = crate::lazy::install(&mut map, &readonly, 0, &image[..PAGE]).unwrap_err();
     assert!(!map.is_present(1));
 }
 

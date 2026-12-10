@@ -149,8 +149,9 @@ impl Fill {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .segments(
-                u64::from(self.segment).saturating_mul(64 * crate::codec::PAGE as u64),
-                64 * crate::codec::PAGE as u64,
+                u64::from(self.segment)
+                    .saturating_mul(64_u64.saturating_mul(crate::codec::PAGE as u64)),
+                64_u64.saturating_mul(crate::codec::PAGE as u64),
             );
         match segments {
             Ok(segments) if segments.is_empty() => return Step::Done(Ok(())),
