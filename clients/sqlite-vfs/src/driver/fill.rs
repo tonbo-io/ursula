@@ -54,9 +54,10 @@ pub(crate) struct Fill {
     /// The binding's token when the fill began. Under the fill lock only a re-key changes it, so
     /// a disk job that finds another one returns after a re-key ([`Job::run`]).
     binding_token: Incarnation,
-    /// Another token a read met that no HEAD has decided yet. Only a HEAD shows that its history
-    /// inherits ours, so a fill that gives up meanwhile resets the binding `rewound`
-    /// ([`Fill::undecided`]).
+    /// Another token a read met that no HEAD has decided yet. The fill never carries on under it:
+    /// only a HEAD clears it, by carrying on under a history that inherits ours or by resetting
+    /// `rewound`. A fill that gives up meanwhile fails `unavailable`, since a HEAD that did not
+    /// answer shows no loss, and the next fill decides again.
     unresolved: Option<Incarnation>,
     limit: u64,
     stage: Stage,
@@ -79,6 +80,12 @@ impl Fill {
     #[cfg(test)]
     pub(crate) fn ignore_ack_bound(&mut self) {
         self.acknowledged = Offset::from_u64(u64::MAX);
+    }
+
+    /// The other token no HEAD has decided yet.
+    #[cfg(test)]
+    pub(crate) fn unresolved(&self) -> Option<Incarnation> {
+        self.unresolved
     }
 
     pub(crate) fn new(
@@ -216,25 +223,6 @@ impl Fill {
     }
 
     pub(crate) fn answered(&mut self, exchange: Exchange, now_ms: u64) -> Step {
-        match self.answer(exchange, now_ms) {
-            Step::Done(Err(error)) => Step::Done(Err(self.undecided(error))),
-            step => step,
-        }
-    }
-
-    /// How a fill that gives up with `error` ends: while another token is undecided (no HEAD was
-    /// reached, or none answered within the recheck limit or the deadline), `rewound`, since
-    /// carrying on would trust a history no HEAD showed inherits ours.
-    pub(crate) fn undecided(&self, error: FetchError) -> FetchError {
-        match error {
-            FetchError::Unavailable(_) if self.unresolved.is_some() => {
-                FetchError::Reset(ResetKind::Rewound)
-            }
-            error => error,
-        }
-    }
-
-    fn answer(&mut self, exchange: Exchange, now_ms: u64) -> Step {
         if self.handle.fills_retired() {
             return Step::Done(Err(FetchError::Retired));
         }

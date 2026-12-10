@@ -2169,8 +2169,8 @@ impl Core {
                 } else if let Some(kind) = fill.handle.reset() {
                     super::fill::Step::Done(Err(crate::lazy::FetchError::Reset(kind)))
                 } else if now_ms >= fill.deadline {
-                    super::fill::Step::Done(Err(fill.undecided(
-                        crate::lazy::FetchError::Unavailable("page fetch deadline exceeded".into()),
+                    super::fill::Step::Done(Err(crate::lazy::FetchError::Unavailable(
+                        "page fetch deadline exceeded".into(),
                     )))
                 } else {
                     fill.next()

@@ -279,14 +279,14 @@ fn fill_traced(
 
 /// [`fill_traced`] with `event` on the server once the fill's first request was answered: a
 /// history event while the fill is in flight. After the event, `head` may answer a HEAD in the
-/// server's place. Its result, and the HEADs it sent after the event.
+/// server's place. Its result, the HEADs it sent after the event, and the token it left undecided.
 fn fill_across(
     server: &mut ModelServer,
     handle: &Arc<BindingHandle>,
     segment: u32,
     event: crate::model::HistoryEvent,
     mut head: impl FnMut(&Request) -> Option<crate::wire::Exchange>,
-) -> (Result<(), FetchError>, usize) {
+) -> (Result<(), FetchError>, usize, Option<Incarnation>) {
     let mut fill = Fill::new(
         Arc::clone(handle),
         Arc::from("http://model/v1/stream/db"),
@@ -314,7 +314,7 @@ fn fill_across(
                 fill.answered(answer, now)
             }
             Step::Disk(job) => fill.disk_done(job.run(), now),
-            Step::Done(result) => return (result, heads),
+            Step::Done(result) => return (result, heads, fill.unresolved()),
             Step::Wait { at_ms, jitter_ms } => {
                 now = at_ms.saturating_add(jitter_ms).max(now + 1);
                 fill.next()
@@ -2109,7 +2109,7 @@ fn a_fill_across_an_inheriting_history_carries_on_under_its_token() {
         let (root, lazy) = build(&mut server, &dir);
         let before = server.token(PATH).unwrap();
         let handle = handle_role(root, lazy, before, role);
-        let (result, heads) = fill_across(
+        let (result, heads, _) = fill_across(
             &mut server,
             &handle,
             1,
@@ -2161,7 +2161,7 @@ fn a_fill_across_a_restore_that_lost_an_acknowledged_frame_resets_rewound() {
         let dir = TempDir::new("fill-across-rewound");
         let (root, lazy) = build(&mut server, &dir);
         let handle = handle_role(root, lazy, server.token(PATH).unwrap(), role);
-        let (result, _) = fill_across(
+        let (result, ..) = fill_across(
             &mut server,
             &handle,
             1,
@@ -2177,20 +2177,22 @@ fn a_fill_across_a_restore_that_lost_an_acknowledged_frame_resets_rewound() {
 }
 
 /// A fill that meets another token and cannot get a HEAD to decide it (none answers, or each
-/// answers from another server, until the recheck limit or the deadline) resets `rewound`, for a
-/// reader and an owner alike: only a HEAD shows the new history inherits the fill's, so the fill
-/// never carries on without one, even when the history did inherit.
+/// answers from another server) never carries on under it, for a reader and an owner alike, even
+/// when the history did inherit. It fails `unavailable`, not `rewound`, which would tell the
+/// application that acknowledged commits were lost; the token stays undecided, nothing is
+/// installed, and the next fill, whose HEAD answers, decides it and carries on.
 #[test]
-fn a_fill_whose_token_change_no_head_decides_resets_rewound() {
+fn a_fill_whose_token_change_no_head_decides_never_carries_on() {
     for role in [Role::Reader, Role::Owner] {
         for unreachable in [true, false] {
             let (mut server, image, offset) = source(65, 1);
             publish(&mut server, &image, offset, 1, None);
             let dir = TempDir::new("fill-across-undecided");
             let (root, lazy) = build(&mut server, &dir);
-            let handle = handle_role(root, lazy, server.token(PATH).unwrap(), role);
+            let before = server.token(PATH).unwrap();
+            let handle = handle_role(root, lazy, before, role);
             let mut other = ModelServer::new(ClusterId::new("cluster-b").unwrap(), 9);
-            let (result, heads) = fill_across(
+            let (result, heads, unresolved) = fill_across(
                 &mut server,
                 &handle,
                 1,
@@ -2205,12 +2207,43 @@ fn a_fill_whose_token_change_no_head_decides_resets_rewound() {
                     })
                 },
             );
-            assert_eq!(
-                result,
-                Err(FetchError::Reset(crate::replicator::ResetKind::Rewound)),
-                "{role:?}, unreachable: {unreachable}"
+            let case = format!("{role:?}, unreachable: {unreachable}");
+            assert!(
+                matches!(result, Err(FetchError::Unavailable(_))),
+                "{case}: {result:?}"
             );
-            assert!(heads >= 1, "it tried a HEAD: {role:?}");
+            assert!(heads >= 1, "{case}: it tried a HEAD");
+            let after = server.token(PATH).unwrap();
+            assert_ne!(after, before);
+            assert_eq!(
+                unresolved,
+                Some(after),
+                "{case}: the new token is still undecided"
+            );
+            assert_eq!(handle.reset(), None, "{case}");
+            assert!(
+                !handle
+                    .fill
+                    .lock()
+                    .unwrap()
+                    .map
+                    .as_ref()
+                    .unwrap()
+                    .is_present(65),
+                "{case}: nothing installed"
+            );
+            assert!(
+                handle
+                    .fill
+                    .lock()
+                    .unwrap()
+                    .index
+                    .as_ref()
+                    .is_none_or(|c| c.token == before),
+                "{case}: no index under the new token"
+            );
+            // A later fill whose HEAD answers decides the token and carries on.
+            assert_eq!(fill(&mut server, &handle, 1, false), Ok(()), "{case}");
         }
     }
 }
