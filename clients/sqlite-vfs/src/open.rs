@@ -1240,7 +1240,8 @@ impl Build {
     /// (`None`). The build's own policy applies: its backoff, a fresh connection after no answer,
     /// a token refresh after a `401`, and the HEAD again after a `404` or `412`, at most
     /// [`MAX_BUILD_RECHECKS`] times. A wait that would reach the hydration's cutoff, or a refusal,
-    /// ends the hydration, and the build publishes what it holds.
+    /// ends the hydration, and the build publishes what it holds. A build whose driver never
+    /// reported a send has no cutoff; the open's deadline bounds its waits instead.
     fn salvage_failed(&mut self, exchange: Option<&Exchange>, now_ms: u64) -> BuildStep {
         let failure = match exchange {
             Some(exchange) => self.retry.failed(exchange, now_ms),
@@ -1274,6 +1275,7 @@ impl Build {
             Some((at_ms, jitter_ms))
                 if self
                     .cutoff_ms
+                    .or(self.deadline_ms)
                     .is_none_or(|cutoff| at_ms.saturating_add(jitter_ms) < cutoff) =>
             {
                 BuildStep::Timer { at_ms, jitter_ms }
