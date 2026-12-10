@@ -20,8 +20,6 @@ use std::hash::Hasher;
 #[cfg(test)]
 use std::io::BufWriter;
 #[cfg(test)]
-use std::io::Seek;
-#[cfg(test)]
 use std::io::Write;
 #[cfg(test)]
 use std::os::unix::fs::FileExt;
@@ -247,6 +245,12 @@ pub(crate) struct Snapshots {
     due_bytes: AtomicU64,
     status: Mutex<SnapshotStatus>,
     compressed_lengths: Mutex<Vec<u32>>,
+    pack_sizes: Mutex<
+        Option<(
+            Incarnation,
+            std::collections::BTreeMap<ursula_headers::PackId, u64>,
+        )>,
+    >,
 }
 
 impl Default for Snapshots {
@@ -256,6 +260,7 @@ impl Default for Snapshots {
             due_bytes: AtomicU64::new(due_bytes(0)),
             status: Mutex::new(SnapshotStatus::default()),
             compressed_lengths: Mutex::new(Vec::new()),
+            pack_sizes: Mutex::new(None),
         }
     }
 }
@@ -633,7 +638,7 @@ impl SnapshotFailure {
     }
 }
 
-fn io(op: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> SnapshotFailure {
+pub(crate) fn io(op: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> SnapshotFailure {
     let path = path.to_owned();
     move |source| SnapshotFailure::Io { op, path, source }
 }
@@ -815,12 +820,23 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
             position: k,
         },
     };
-    let published = packed::publish(
+    let mut known_sizes = b
+        .handle
+        .snapshots
+        .pack_sizes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .filter(|(token, _sizes)| *token == remote.incarnation)
+        .map(|(_token, sizes)| sizes)
+        .unwrap_or_default();
+    let published = packed::publish_cached(
         &remote,
         fields,
         pages,
         Some(&map),
         b.handle.replication().request_limit,
+        &mut known_sizes,
         |first, count| {
             let mut image = Vec::with_capacity((count as usize).saturating_mul(PAGE));
             conn.copy_page_range(first, count, &mut image)?;
@@ -849,7 +865,13 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
             cache.map = Some(next);
             Ok(())
         },
-    )?;
+    );
+    *b.handle
+        .snapshots
+        .pack_sizes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some((remote.incarnation, known_sizes));
+    let published = published?;
     conn.exec(c"COMMIT")?;
     if let Some(index) = &published.index {
         *snapshots_lengths(b) = index.segments.iter().map(|s| s.length).collect();

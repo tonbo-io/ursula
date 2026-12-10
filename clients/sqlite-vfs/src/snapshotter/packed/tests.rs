@@ -63,7 +63,10 @@ struct World {
 impl World {
     fn new(limit: u64) -> Self {
         let mut server = ModelServer::new(ClusterId::new("packed-test").unwrap(), 7);
-        server.limits.max_request_bytes = limit;
+        server.set_limits(crate::model::Limits {
+            max_request_bytes: limit,
+            ..server.limits()
+        });
         let create = Request {
             content_type: Some(CONTENT_TYPE.into()),
             ..Request::new(Method::Put, Target::Stream)

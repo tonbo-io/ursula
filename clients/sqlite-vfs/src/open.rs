@@ -88,7 +88,6 @@ use self::table::LocalSummary;
 use self::table::OpenRow;
 use self::table::Superseded;
 use self::table::UnreachableRow;
-use crate::applier::stamp_page_one;
 use crate::codec::frame::CONTENT_TYPE;
 use crate::codec::frame::Frame;
 use crate::codec::frame::FrameError;
