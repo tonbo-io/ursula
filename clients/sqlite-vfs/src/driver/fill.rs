@@ -62,6 +62,9 @@ pub(crate) struct Fill {
     /// each after the open's backoff ([`Fill::recheck`]).
     rechecks: u32,
     recheck: Policy,
+    /// An owner's HEAD named a history this fill could not show inheriting the binding's: the
+    /// driver asks the replicator to decide ([`crate::replicator::Event::HistoryCheck`]).
+    history_check: bool,
 }
 
 pub(crate) enum Step {
@@ -153,6 +156,7 @@ impl Fill {
             attempt: Attempt::default(),
             rechecks: 0,
             recheck: Policy::default(),
+            history_check: false,
         })
     }
 
@@ -270,7 +274,8 @@ impl Fill {
                         // lies within what the binding's history inherited of it) from at or after
                         // the acknowledged offset, as the replicator decides a re-key. The bytes
                         // this fill reads (a snapshot at or below that offset) are the same under
-                        // it, so the fill carries on under it. Any other history rewound.
+                        // it, so the fill carries on under it. Any other history is the binding's
+                        // to decide ([`Fill::undecided`]).
                         let binding = self.handle.incarnation();
                         if head.incarnation() != self.token {
                             let previous = crate::replicator::answer::previous_token(
@@ -289,7 +294,7 @@ impl Fill {
                                         )
                                     })
                             {
-                                return Step::Done(Err(FetchError::Reset(ResetKind::Rewound)));
+                                return self.undecided(head, binding, now_ms);
                             }
                             self.token = head.incarnation();
                         }
@@ -451,6 +456,49 @@ impl Fill {
     /// After the open's backoff, the HEAD again (`released`: the snapshot's index or pack answered
     /// `404`), at most [`MAX_BUILD_RECHECKS`] times. A deleted stream or a route that keeps
     /// refusing then fails `unavailable` instead of sending HEADs at round-trip speed.
+    /// Whether the driver should ask the replicator to decide a history this fill met, once.
+    pub(crate) fn take_history_check(&mut self) -> bool {
+        std::mem::take(&mut self.history_check)
+    }
+
+    /// A HEAD named a history this fill could not show inheriting its own, the binding's or the
+    /// one before the binding's (design: History). One HEAD names one previous token, so after
+    /// two history events with a write between them it cannot tell an inheriting chain from a
+    /// loss: `rewound` comes only from the binding's own decision.
+    ///
+    /// An owner's replicator decides with its HEAD ([`crate::replicator::Event::HistoryCheck`]),
+    /// and the fill sends its HEAD again after the recheck backoff: a re-key leaves the binding's
+    /// token in it and the fill carries on, a reset ends the fill with that reset, and a fill that
+    /// gives up first fails `unavailable` as any other. A reader has no replicator, so its HEAD
+    /// is its binding's decision: a history whose previous token is one the reader holds, or
+    /// that names none, did not keep what it acknowledged and resets it `rewound`; one that names
+    /// a token the reader never held may be a chain it cannot see through, so it resets `stale`,
+    /// and the reopen builds from the current history.
+    fn undecided(
+        &mut self,
+        head: &ursula_headers::StreamHead,
+        binding: Incarnation,
+        now_ms: u64,
+    ) -> Step {
+        if self.handle.role == Role::Owner {
+            self.history_check = true;
+            return self.recheck(false, now_ms);
+        }
+        let held = [
+            Some(self.token),
+            Some(binding),
+            self.handle.previous().map(|p| p.previous_incarnation),
+        ];
+        let lost = head
+            .inherited()
+            .is_none_or(|i| held.contains(&Some(i.previous_incarnation)));
+        Step::Done(Err(if lost {
+            FetchError::Reset(ResetKind::Rewound)
+        } else {
+            FetchError::Stale
+        }))
+    }
+
     fn recheck(&mut self, released: bool, now_ms: u64) -> Step {
         self.rechecks = self.rechecks.saturating_add(1);
         if self.rechecks > MAX_BUILD_RECHECKS {

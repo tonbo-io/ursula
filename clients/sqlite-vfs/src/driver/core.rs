@@ -2040,6 +2040,11 @@ impl Core {
         use super::fill::Step;
         fill.wake_at = None;
         fill.parked = false;
+        // A history the fill could not decide: the replicator's own HEAD does (a reader has
+        // none, and its fill decided).
+        if fill.take_history_check() {
+            self.drive(key.0, Event::HistoryCheck, now_ms, ios);
+        }
         match step {
             Step::Done(result) => {
                 // The read path counts a demand failure once, including a caller-side timeout.
