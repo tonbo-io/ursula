@@ -100,6 +100,10 @@ use tracing::debug;
 use tracing::error;
 use ursula_headers::ErrorBody;
 use ursula_headers::ErrorCode;
+use ursula_headers::IndexManifest;
+use ursula_headers::PackBatchKey;
+use ursula_headers::PackBatchManifest;
+use ursula_headers::PackedCommit;
 use ursula_headers::PartCount;
 use ursula_headers::PartsCommit;
 use ursula_headers::RoutingAnswer;
@@ -1026,8 +1030,11 @@ impl Gateway {
             .unwrap_or("/");
         let pin_key = upstream_pin_key(&parts.uri, self.shard_map.as_ref());
         let replay = Replay::of(parts);
-        let timeout =
-            self.response_header_timeout_for(parts, u64::try_from(body.len()).unwrap_or(u64::MAX));
+        let timeout = self.response_header_timeout_for(
+            parts,
+            u64::try_from(body.len()).unwrap_or(u64::MAX),
+            &body,
+        );
         let started = Instant::now();
         let mut chain = Chain::new(upstream);
         loop {
@@ -1342,7 +1349,8 @@ impl Gateway {
     /// the node may take to store or copy the request's bytes before it
     /// answers ([`answer_allowance`], #891). That is the body, which a node
     /// with a cold store writes to object storage whole when it is large,
-    /// or for a parts commit ([`parts_commit`]) the parts it copies. A
+    /// or for a parts commit, pack batch or packed index ([`assembled_parts`])
+    /// the parts it copies. A
     /// large body or commit then does not answer `504` while the node still
     /// works on it, and the base can stay just above the leader lease. A
     /// long-poll waits at least its own timeout plus
@@ -1351,10 +1359,11 @@ impl Gateway {
         &self,
         parts: &axum::http::request::Parts,
         body_len: u64,
+        body: &[u8],
     ) -> Duration {
         let timeout = self
             .response_header_timeout
-            .saturating_add(answer_allowance(body_len, parts_commit(parts)));
+            .saturating_add(answer_allowance(body_len, assembled_parts(parts, body)));
         match long_poll_timeout(&parts.uri) {
             Some(upstream_timeout) => {
                 timeout.max(upstream_timeout.saturating_add(LONG_POLL_RESPONSE_HEADER_GRACE))
@@ -2508,6 +2517,13 @@ fn classify_request(method: &Method, uri: &Uri, headers: &HeaderMap) -> Option<C
         {
             Action::PublishSnapshot
         }
+        [snapshot, _offset, pack, _id]
+            if snapshot == "snapshot"
+                && pack == ursula_headers::packs::PACK_SEGMENT
+                && matches!(*method, Method::GET | Method::HEAD) =>
+        {
+            Action::ReadSnapshot
+        }
         [suffix, _offset] if suffix == "retention" && *method == Method::PUT => Action::Update,
         // The immutable resources of one incarnation (extensions Section 4):
         // a chunk of the stream is a read, a snapshot of it a snapshot read,
@@ -2518,7 +2534,9 @@ fn classify_request(method: &Method, uri: &Uri, headers: &HeaderMap) -> Option<C
         {
             match kind.as_str() {
                 immutable::CHUNK_SEGMENT => Action::Read,
-                immutable::SNAPSHOT_SEGMENT => Action::ReadSnapshot,
+                immutable::SNAPSHOT_SEGMENT | ursula_headers::packs::PACK_SEGMENT => {
+                    Action::ReadSnapshot
+                }
                 _ => return None,
             }
         }
@@ -2586,24 +2604,38 @@ fn long_poll_timeout(uri: &Uri) -> Option<Duration> {
     })
 }
 
-/// The part count of a parts commit, a snapshot publish
-/// (`PUT {stream}/snapshot/{offset}`) with `Stream-Snapshot-Parts: N`,
-/// whose short manifest body makes the node copy up to `N` parts into one
-/// object. `None` for any other request, and for a commit whose parts
-/// headers do not parse, which the node refuses before it copies anything.
-fn parts_commit(parts: &axum::http::request::Parts) -> Option<PartCount> {
+/// The copy allowance of a parts commit, pack batch or packed index. Parse
+/// the shared bounded manifests after buffering; kept packs are not copied.
+/// Malformed control requests get only their body's allowance because the
+/// node refuses them before assembly.
+fn assembled_parts(parts: &axum::http::request::Parts, body: &[u8]) -> Option<PartCount> {
     let request = classify_request(&parts.method, &parts.uri, &parts.headers)?;
     if request.action != Action::PublishSnapshot || parts.method != Method::PUT {
         return None;
     }
-    let commit = PartsCommit::parse(
+    let headers = || {
         parts
             .headers
             .iter()
-            .map(|(name, value)| (name.as_str(), value.as_bytes())),
-    )
-    .ok()??;
-    Some(commit.parts)
+            .map(|(name, value)| (name.as_str(), value.as_bytes()))
+    };
+    let last = parts
+        .uri
+        .path()
+        .rsplit('/')
+        .next()
+        .and_then(decode_path_segment)?;
+    if last == "packs" {
+        PackBatchKey::parse(headers()).ok()?;
+        let manifest = PackBatchManifest::parse(body).ok()?;
+        return PartCount::try_from(manifest.parts().count()).ok();
+    }
+    if PackedCommit::parse(headers()).ok()?.is_some() {
+        return Some(IndexManifest::parse(body).ok()?.parts().count());
+    }
+    PartsCommit::parse(headers())
+        .ok()?
+        .map(|commit| commit.parts)
 }
 
 fn bearer_token(headers: &HeaderMap) -> Result<Option<&str>, ()> {
