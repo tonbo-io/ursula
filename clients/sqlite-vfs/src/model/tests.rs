@@ -465,7 +465,10 @@ fn head_carries_the_identity_on_200_and_on_404() {
     assert_eq!(head.incarnation(), token);
     assert_eq!(head.next_offset(), Offset::ZERO);
     assert_eq!(head.max_request_bytes(), MAX_REQUEST_BYTES);
-    assert_eq!(head.max_snapshot_bytes(), None);
+    assert_eq!(
+        head.max_snapshot_bytes(),
+        Some(ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES)
+    );
     assert_eq!(head.inherited(), None);
     let answer = world.send(&Request::new(Method::Head, Target::Stream));
     assert_eq!(answer.content_type.as_deref(), Some(CONTENT_TYPE));
@@ -1523,38 +1526,42 @@ fn with_cold_store(world: &World) {
 // gone.
 #[test]
 fn parts_stage_under_minted_ids_and_a_commit_publishes_them_in_order() {
-    let world = World::new();
-    with_cold_store(&world);
-    let token = world.create();
-    world.server().foreign_append(PATH, &[0; 64]).unwrap();
-    let a = stage(&world, token, 64, b"first ").unwrap();
-    let again = stage(&world, token, 64, b"first ").unwrap();
-    assert_ne!(a, again, "staging is not idempotent");
-    let b = stage(&world, token, 64, b"second").unwrap();
-    assert_eq!(world.server().staged_parts(), 3);
-    let digest = digest_of(b"first second");
-    let published = Ok(Typed::Snapshot(SnapshotPublishAnswer::Published {
-        snapshot: SnapshotRef {
-            offset: Offset::from_u64(64),
-            digest,
-        },
-        incarnation: token,
-    }));
-    let answer = world.send(&commit(token, 64, &[a.clone(), b.clone()], digest));
-    assert_eq!((answer.status, answer.typed), (204, published.clone()));
-    // The commit's parts are gone; the repeat staged beside them stays for the sweep.
-    assert_eq!(world.server().staged_parts(), 1);
-    let repeat = world.send(&commit(token, 64, &[a, b], digest));
-    assert_eq!((repeat.status, repeat.typed), (204, published));
-    let read = world.send(&Request::snapshot_read(
-        Offset::from_u64(64),
-        token,
-        crate::wire::SnapshotPart::Chunk {
-            first: 0,
-            last: 1 << 20,
-        },
-    ));
-    assert_eq!(read.body, b"first second");
+    for cold in [false, true] {
+        let world = World::new();
+        if cold {
+            with_cold_store(&world);
+        }
+        let token = world.create();
+        world.server().foreign_append(PATH, &[0; 64]).unwrap();
+        let a = stage(&world, token, 64, b"first ").unwrap();
+        let again = stage(&world, token, 64, b"first ").unwrap();
+        assert_ne!(a, again, "staging is not idempotent");
+        let b = stage(&world, token, 64, b"second").unwrap();
+        assert_eq!(world.server().staged_parts(), 3);
+        let digest = digest_of(b"first second");
+        let published = Ok(Typed::Snapshot(SnapshotPublishAnswer::Published {
+            snapshot: SnapshotRef {
+                offset: Offset::from_u64(64),
+                digest,
+            },
+            incarnation: token,
+        }));
+        let answer = world.send(&commit(token, 64, &[a.clone(), b.clone()], digest));
+        assert_eq!((answer.status, answer.typed), (204, published.clone()));
+        // The commit's parts are gone; the repeat staged beside them stays for the sweep.
+        assert_eq!(world.server().staged_parts(), 1);
+        let repeat = world.send(&commit(token, 64, &[a, b], digest));
+        assert_eq!((repeat.status, repeat.typed), (204, published));
+        let read = world.send(&Request::snapshot_read(
+            Offset::from_u64(64),
+            token,
+            crate::wire::SnapshotPart::Chunk {
+                first: 0,
+                last: 1 << 20,
+            },
+        ));
+        assert_eq!(read.body, b"first second");
+    }
 }
 
 // The key comes first: a commit that a later snapshot supersedes, or whose offset holds another
@@ -1753,21 +1760,14 @@ fn a_part_past_the_staged_bound_is_429_staged_parts_limit_per_stream_id() {
     );
 }
 
-// `DELETE {stream}/snapshot/parts` as the server answers it: 501 NO_COLD_STORE without a
-// cold store, before the stream; 404 without the stream; 412 naming the current token under
+// `DELETE {stream}/snapshot/parts` as the server answers it: 404 without the stream;
+// 412 naming the current token under
 // another; 204 with the token, discarding the current incarnation's parts and an earlier one's
 // staged more than a minute before; and a commit or discard of the incarnation that runs
 // meanwhile is 503 SNAPSHOT_COMMIT_IN_PROGRESS with `Retry-After`, discarding nothing.
 #[test]
 fn discarding_staged_parts_answers_as_the_server_does() {
     let world = World::new();
-    let unsupported = world.send(&discard(None));
-    assert_eq!(unsupported.status, 501);
-    assert_eq!(error_code(&unsupported), ErrorCode::NoColdStore);
-    assert_eq!(
-        unsupported.outcome,
-        Some(WriteOutcome::Refused(ErrorCode::NoColdStore))
-    );
     with_cold_store(&world);
     assert_eq!(world.send(&discard(None)).status, 404);
     let old = world.create();
@@ -1879,21 +1879,17 @@ fn a_commit_refuses_its_parts_as_the_server_does() {
     assert_eq!(world.send(&commit(token, 64, &[a, b], digest)).status, 400);
 }
 
-// Without a cold store a part and a commit are 501; parts no commit used are swept after a day
+// Without a cold store parts use the same protocol and unused parts are swept after a day
 // on the model's clock; Busy and InProgress are scripted 503s with `Retry-After` and the server's
 // codes: one commit or discard of a stream incarnation runs at a time.
 #[test]
-fn parts_need_a_cold_store_and_are_swept_after_a_day() {
+fn inline_parts_are_swept_after_a_day() {
     let world = World::new();
     let token = world.create();
     world.server().foreign_append(PATH, &[0; 64]).unwrap();
-    assert_eq!(stage(&world, token, 64, b"x"), Err(501));
     let unknown = PartId::new("never-staged.part").unwrap();
     let probe = commit(token, 64, std::slice::from_ref(&unknown), digest_of(b"x"));
-    let unsupported = world.send(&probe);
-    assert_eq!(unsupported.status, 501);
-    assert_eq!(error_code(&unsupported), ErrorCode::NoColdStore);
-    with_cold_store(&world);
+    assert_eq!(world.send(&probe).status, 400);
     let part = stage(&world, token, 64, b"x").unwrap();
     world.server().advance(super::PART_GRACE_MS - 1);
     assert_eq!(world.server().staged_parts(), 1);
@@ -2044,7 +2040,7 @@ fn refusal<'a>(
 /// `ursula_headers::classify` as the server's does, and where the write-outcome inventory has the
 /// case's row its status, code and outcome are the model's. The refusals of the HTTP front are in
 /// `the_http_front_refuses_with_the_servers_error_body`, the scripted `503`s of a commit in
-/// `parts_need_a_cold_store_and_are_swept_after_a_day`.
+/// `inline_parts_are_swept_after_a_day`.
 #[test]
 fn every_refusal_carries_the_servers_error_body() {
     const MISSING: &str = "/v1/stream/b/missing";
@@ -2405,18 +2401,6 @@ fn every_refusal_carries_the_servers_error_body() {
     world.producer(&next(b"more"));
     let unknown = PartId::new("never-staged.part").unwrap();
     let probe = commit(token, 9, std::slice::from_ref(&unknown), digest_of(b"x"));
-    for (what, request) in [
-        ("a part without a cold store", stage_request(token, 9, b"x")),
-        ("a commit without a cold store", probe.clone()),
-        ("a discard without a cold store", discard(Some(token))),
-    ] {
-        let row = (request.method == Method::Post).then_some("no-cold-store");
-        check(
-            PATH,
-            &request,
-            refusal(what, 501, ErrorCode::NoColdStore, &[], row),
-        );
-    }
     with_cold_store(&world);
     check(
         PATH,

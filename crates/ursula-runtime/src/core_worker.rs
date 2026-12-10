@@ -1254,6 +1254,13 @@ impl CoreWorker {
             placement.raft_group_id,
             elapsed_ns(started_at),
         );
+        if response.is_ok() {
+            metrics.record_applied_mutation(
+                placement.core_id,
+                placement.raft_group_id,
+                elapsed_ns(started_at),
+            );
+        }
         response
     }
 
@@ -1273,6 +1280,13 @@ impl CoreWorker {
             placement.raft_group_id,
             elapsed_ns(started_at),
         );
+        if response.is_ok() {
+            metrics.record_applied_mutation(
+                placement.core_id,
+                placement.raft_group_id,
+                elapsed_ns(started_at),
+            );
+        }
         response
     }
 

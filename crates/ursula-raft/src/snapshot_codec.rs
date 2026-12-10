@@ -1444,9 +1444,14 @@ mod tests {
     /// Stream frame field 26 preserves every staged byte and original age.
     #[test]
     fn inline_part_stream_frames_round_trip_without_refreshing_ages() {
-        let entry = ursula_runtime::wire_samples::stream_snapshot()
+        let mut entry = ursula_runtime::wire_samples::stream_snapshot()
             .streams
             .remove(0);
+        // Staged external objects start at zero; the MessagePack sample gives
+        // same-typed fields distinct witnesses rather than a reachable state.
+        for object in &mut entry.external_segments {
+            object.object_offset = 0;
+        }
         let usage = VersionUsage {
             seq: 9,
             counters: sample_end_record(1).counters,

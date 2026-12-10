@@ -923,6 +923,13 @@ pub(crate) async fn resolve_parts(
         })
         .await
         .map_err(|err| {
+            // Resolve raced a recreate: use the shared key/receipt recheck so
+            // untokened clients get UnknownPart and tokened clients keep 412.
+            if err.stream_error_code() == Some(ursula_stream::StreamErrorCode::IncarnationMismatch)
+                && let Some(part) = names.first()
+            {
+                return PartsRefusal::UnknownPart { part: part.clone() };
+            }
             if err.stream_error_code() == Some(ursula_stream::StreamErrorCode::SnapshotPartNotFound)
                 && let Some(id) =
                     err.stream_error_context()
