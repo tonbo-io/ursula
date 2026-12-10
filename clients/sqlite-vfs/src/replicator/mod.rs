@@ -303,8 +303,9 @@ pub(crate) enum Event {
     /// A page fetch met a history its HEAD could not show inheriting the binding's (design:
     /// History): the replicator's own HEAD decides. A streaming replicator with its append slot
     /// idle and no probe out sends a probe read from the tail, whose `412` or `416` sends the HEAD;
-    /// otherwise a request it has out meets the change itself, so the event does nothing.
-    /// Repeated events never put more than one probe out.
+    /// otherwise a request it has out meets the change when it goes, so the event does nothing
+    /// (a fill that is still undecided raises it again). Repeated events never put more than one
+    /// probe out.
     HistoryCheck,
     /// A batch must end exactly at `position` (a snapshot's `k`, design: Snapshots): once it is
     /// acknowledged, [`Action::Boundary`] reports it.
@@ -1351,7 +1352,8 @@ fn activating(
     }
     if matches!(event, Event::HistoryCheck) {
         // Every step has a request out or a disk job to finish first, and the next request
-        // meets the change itself.
+        // meets the change itself. A step that binds with none out leaves it to the fill's next
+        // undecided HEAD, which raises the event again once streaming.
         return Replicator::Activating { kind, step, ctx };
     }
     let event = match common_event(&mut ctx, event, actions) {

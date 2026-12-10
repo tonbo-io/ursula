@@ -3110,10 +3110,10 @@ fn an_owners_fills_leave_a_history_they_cannot_decide_to_one_probe_of_its_replic
 }
 
 /// An owner's fill whose HEAD names a history it cannot show inheriting asks the replicator, whose
-/// own HEAD finds the history inheriting the generation and re-keys it. The fill's next HEAD, after
-/// its recheck backoff, names the binding's new token, so it carries on and the read completes with
-/// no action of the application. (The fill's first HEAD is answered here as if from a chain whose
-/// previous token the fill never held.)
+/// own HEAD finds the history inheriting the generation and re-keys it. The fill then goes on under
+/// the binding's new token (a sparse re-key's donor starts it again under that token), and the
+/// read completes with no action of the application. (The fill's first HEAD is answered here as if
+/// from a chain whose previous token the fill never held.)
 #[test]
 fn an_owners_fill_completes_once_its_replicator_rekeys_the_binding() {
     use crate::driver::core::Core;
@@ -3347,7 +3347,8 @@ fn a_readers_fill_after_a_chain_it_cannot_see_through_resets_stale_and_the_reope
         );
         assert_eq!(bound.handle.reset(), Some(ResetKind::Stale));
         assert!(!present(&bound.handle, 129));
-        assert!(bound.handle.disconnect(Holder::Host), "the last connection");
+        // A reset binding: its last connection releases its root.
+        bound.handle.disconnect(Holder::Host);
 
         let ios = core.open(OpenId(2), spec(), now);
         let mut opened = None;

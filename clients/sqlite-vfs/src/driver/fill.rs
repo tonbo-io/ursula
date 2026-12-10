@@ -453,9 +453,6 @@ impl Fill {
         }
     }
 
-    /// After the open's backoff, the HEAD again (`released`: the snapshot's index or pack answered
-    /// `404`), at most [`MAX_BUILD_RECHECKS`] times. A deleted stream or a route that keeps
-    /// refusing then fails `unavailable` instead of sending HEADs at round-trip speed.
     /// Whether the driver should ask the replicator to decide a history this fill met, once.
     pub(crate) fn take_history_check(&mut self) -> bool {
         std::mem::take(&mut self.history_check)
@@ -499,6 +496,9 @@ impl Fill {
         }))
     }
 
+    /// After the open's backoff, the HEAD again (`released`: the snapshot's index or pack answered
+    /// `404`), at most [`MAX_BUILD_RECHECKS`] times. A deleted stream or a route that keeps
+    /// refusing then fails `unavailable` instead of sending HEADs at round-trip speed.
     fn recheck(&mut self, released: bool, now_ms: u64) -> Step {
         self.rechecks = self.rechecks.saturating_add(1);
         if self.rechecks > MAX_BUILD_RECHECKS {
