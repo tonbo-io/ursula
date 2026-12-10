@@ -143,7 +143,6 @@ mod tests {
     use super::StreamSnapshotV5;
     use super::StreamVisibleSnapshotV5;
     use crate::StreamCommand;
-    use crate::StreamResponse;
     use crate::StreamSnapshot;
     use crate::StreamStateMachine;
     use crate::decode_backup_snapshot;
@@ -296,7 +295,7 @@ mod tests {
                     start_offset: start,
                     end_offset: end,
                     s3_path: format!("tenant/cold/{name}-{start}"),
-                    object_size: end - start,
+                    object_size: end.saturating_sub(start),
                     object_offset: 0,
                     shared_object: false,
                     payload_digest: String::new(),
