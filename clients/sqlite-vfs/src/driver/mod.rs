@@ -165,7 +165,8 @@ pub(crate) struct BindingHandle {
     pub(crate) fill: Mutex<crate::lazy::Cache>,
     /// Held by every writer of this generation's `db-upm` from its encoding through its rename,
     /// so an older encoding never lands over a newer one. Ordered after the commit lock and
-    /// before `fill`: the BASE paths take it under the commit lock, a re-key's donor without it.
+    /// before `fill`: the BASE paths and a published snapshot's reference take it under the commit
+    /// lock; a re-key's donor and the snapshot's write before its BASE take it without.
     pub(crate) map_writer: Mutex<()>,
     pub(crate) page_fetch_ms: AtomicU64,
     pub(crate) generation: Generation,

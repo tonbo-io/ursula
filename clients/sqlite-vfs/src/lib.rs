@@ -89,9 +89,10 @@
 //! Forks).
 //!
 //! Each binding opened by a host of the SQL functions has a snapshot thread: past
-//! `max(db size, 8 MiB)` of acknowledged frame bytes that thread publishes a packed `USS4`
-//! snapshot keyed by its stream offset and digest, and moves retention one snapshot behind. A
-//! drain's binding has none. Builds install the latest snapshot, then read the tail.
+//! `max(8 MiB, min(new, 64 MiB))` of acknowledged frame bytes, `new` the estimated dirty segment
+//! bytes, that thread publishes a packed `USS4` snapshot keyed by its stream offset and digest,
+//! and moves retention one snapshot behind. A drain's binding has none. Builds install the latest
+//! snapshot, then read the tail.
 //!
 //! Comments cite `design: <Heading>` for a heading of `docs/architecture/sqlite-vfs.md` and
 //! `extensions: <Heading>` for a heading of the extensions specification.

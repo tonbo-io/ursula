@@ -576,7 +576,8 @@ pub(crate) fn publish_cached(
     result
 }
 
-/// Discards the packs this attempt staged and no commit consumed, once.
+/// Discards the parts this attempt staged and no commit consumed (`DELETE {stream}/snapshot/parts`),
+/// once. Pending packs a pack batch already made are not parts: they wait for their TTL sweep.
 fn discard_staged(remote: &Remote<'_>) {
     let request = Request {
         keys: remote.keys(),
@@ -942,8 +943,8 @@ fn publish_inner(
                 });
             }
             confirmed(latest)?;
-            // This attempt's packs were staged and its commit refused: the earlier one's index
-            // names none of them.
+            // This attempt's commit was refused: the parts it staged for its index go. Its
+            // pending packs, which the earlier index names none of, wait for their TTL sweep.
             discard_staged(remote);
             known.retain(|id, _size| earlier.packs.packs().contains(id));
             return Ok(Published {

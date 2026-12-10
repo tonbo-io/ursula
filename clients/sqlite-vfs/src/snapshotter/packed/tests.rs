@@ -404,7 +404,7 @@ fn a_409_at_the_same_w_from_an_earlier_attempt_is_published() {
     assert_eq!(
         *hidden.discards.lock().unwrap(),
         1,
-        "the refused commit's staged packs are discarded"
+        "the refused commit's staged parts are discarded"
     );
 }
 

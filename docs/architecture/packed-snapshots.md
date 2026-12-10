@@ -8,6 +8,8 @@ This is a design under review (CLD-2026), not a description of the code. Per [th
 
 ## Today
 
+The 0.11 line, which this design replaces; the citations name its code.
+
 - **One snapshot is the whole compressed image.** `USS3` is a 56-byte header and one zstd frame of every page (`clients/sqlite-vfs/src/codec/snapshot.rs:1-14`, `:38`). A reader checks the whole body's BLAKE3 digest against `Stream-Snapshot-Digest` (`codec/snapshot.rs:252-288`) and requires the first zstd frame to declare the whole image's size (`codec/snapshot.rs:293-316`), so neither random access nor a body made of several frames is possible in this format.
 - **Every snapshot re-uploads the whole image.** A snapshot is due when the frame bytes acknowledged since the latest one exceed `max(db size, 8 MiB)` (`clients/sqlite-vfs/src/snapshotter.rs:131-136`). The thread copies every page and compresses all of them (`snapshotter.rs:1-40`), so a snapshot's cost follows the database's size, not its changes.
 - **Size limits.** A body above the request limit goes up in parts, at most `MAX_SNAPSHOT_PARTS` = 4,096 (`crates/ursula-headers/src/snapshot.rs:19`), assembled by a server-side copy into one object of at most `MAX_SNAPSHOT_BYTES` = 1 GiB (`crates/ursula-headers/src/limit.rs:21-26`; `crates/ursula/src/snapshot_parts.rs:1-35`). The stream holds at most 2 GiB of staged parts (`crates/ursula/src/staged_parts.rs:73`). The constant the brief calls `MAX_COLD_SNAPSHOT_BYTES` is `ursula_headers::MAX_SNAPSHOT_BYTES`. The cloud promises 256 MiB compressed.
