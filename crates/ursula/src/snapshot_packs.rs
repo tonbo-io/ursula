@@ -25,7 +25,8 @@
 //! stream incarnation at a time, in a copy slot, charged against the
 //! in-flight body budget, owned by the node once its body is read, and its
 //! parts are deleted after an answer that is final for its key (`201` and
-//! `409`). Without a cold store a batch answers `501`.
+//! `409`). Without a cold store, assemblies and pending packs use bounded
+//! replicated inline bytes with the same HTTP contract.
 
 use std::sync::atomic::Ordering;
 

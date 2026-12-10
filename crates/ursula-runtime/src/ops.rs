@@ -135,7 +135,7 @@ macro_rules! runtime_operations {
             op PublishSnapshot {
                 fields { request: PublishSnapshotRequest }
                 reply { response_tx: PublishSnapshotResponse }
-                guard { none }
+                guard { raft_uncommitted }
                 handle {
                     call publish_snapshot(
                         engine,
@@ -146,7 +146,7 @@ macro_rules! runtime_operations {
                         placement
                     )
                 }
-                client { pub stream fn publish_snapshot }
+                client { pub stream fn publish_snapshot, admit: u64::try_from(request.payload.len()).unwrap_or(u64::MAX) }
             }
             op ReadInlineSnapshotParts {
                 fields { request: crate::request::ReadInlineSnapshotPartsRequest }
@@ -179,9 +179,9 @@ macro_rules! runtime_operations {
             op StagePacks {
                 fields { request: StagePacksRequest }
                 reply { response_tx: StagePacksResponse }
-                guard { none }
+                guard { raft_uncommitted }
                 handle { call stage_packs(engine, metrics, request, placement) }
-                client { pub stream fn stage_packs }
+                client { pub stream fn stage_packs, admit: request.packs.iter().map(ursula_stream::PackRef::inline_len).fold(0, u64::saturating_add) }
             }
             op AdvanceRetention {
                 fields { request: AdvanceRetentionRequest }

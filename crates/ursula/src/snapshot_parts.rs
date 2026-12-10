@@ -1,38 +1,19 @@
 //! Snapshots uploaded in parts (#581 section 3.1, W4; extensions Section
 //! 2.2).
 //!
-//! Every request body is at most the request limit, so a snapshot above it
-//! goes up in parts, on a node with a cold store:
+//! Every request is bounded by the request limit. A part belongs to one stream
+//! incarnation: a cold `.part` object when a cold store is configured, or
+//! acknowledged bytes replicated with their original staging age otherwise.
+//! Both modes share routing, incarnation and key checks, manifests, digest and
+//! trailer validation, node-owned assembly tasks and final-answer cleanup.
+//! Inline staging, pending packs and visible indexes plus packs each have a
+//! separate 32 MiB bound. The leader's tidy pass expires replicated staging;
+//! cold orphan sweeping reclaims unreferenced objects.
 //!
-//! - `POST {stream}/snapshot/{offset}/parts` stages one part and answers
-//!   `201` with its id. Nothing is proposed. The part's object lives in the
-//!   group's part directory of the stream's bucket, named by its id and a
-//!   hash of the stream and its token, so only a commit on the same
-//!   incarnation of the same stream finds it. Its name ends in `.part`,
-//!   which no object that replicated state references does, so deleting a
-//!   part can never remove data.
-//! - `PUT {stream}/snapshot/{offset}` with `Stream-Snapshot-Parts` commits:
-//!   its body lists the distinct part ids in order. Before it reads the body
-//!   the leader answers from the key `(offset, digest)` alone when the
-//!   stream's latest snapshot decides it: `204` for the same snapshot, `409`
-//!   naming the latest when another one is there or a later one supersedes
-//!   it. Otherwise it resolves the ids, checks their sizes concurrently,
-//!   copies the parts in order into one new object, a few pieces read ahead
-//!   while it hashes and writes in order, checks the digest, and proposes
-//!   `PublishSnapshotExternal` as a single-request publish of a large body
-//!   does. Once the commit's answer is final for its key it deletes the
-//!   parts; after a retryable answer it keeps them for the repeat.
-//!
-//! A node copies at most [`SNAPSHOT_ASSEMBLIES`] commits at once, and each
-//! charges its copy buffers against the in-flight body budget. The server
-//! keeps no upload session: the orphan sweep reclaims every part older than
-//! its grace (a day by default), the parts of a deleted stream included. A
-//! stream holds a bounded number of unused parts, and a part past the bound
-//! answers `429` before its body ([`crate::staged_parts`]).
-//! `DELETE {stream}/snapshot/parts` discards them. A node runs one commit or
-//! discard per stream incarnation at a time, so two commits never spend the
-//! same parts. Without a cold store, a part, a commit or a discard answers
-//! `501`.
+//! A node runs at most [`SNAPSHOT_ASSEMBLIES`] assemblies and one commit or
+//! discard per stream incarnation at a time. Assembly buffers stay charged
+//! through proposal. Cleanup removes exactly the selected ids after a final
+//! answer; retryable or unknown outcomes keep their parts.
 
 use std::collections::HashSet;
 use std::io;
@@ -1137,10 +1118,12 @@ impl<'a> IndexSource<'a> {
             Self::Inline(bytes) => {
                 let start = usize::try_from(start).unwrap_or(usize::MAX);
                 let len = usize::try_from(len).unwrap_or(usize::MAX);
-                bytes
-                    .get(start..start.saturating_add(len))
-                    .map(Bytes::copy_from_slice)
-                    .ok_or_else(|| PartsRefusal::InvalidTrailer("short read".to_owned()))
+                let end = start.saturating_add(len);
+                if bytes.get(start..end).is_some() {
+                    Ok(bytes.slice(start..end))
+                } else {
+                    Err(PartsRefusal::InvalidTrailer("short read".to_owned()))
+                }
             }
         }
     }
@@ -1504,96 +1487,6 @@ pub(crate) async fn discard_snapshot_parts(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use axum::response::IntoResponse;
-    use ursula_headers::ErrorCode;
-    use ursula_headers::MAX_SNAPSHOT_BYTES;
-    use ursula_headers::PartId;
-    use ursula_headers::PartsManifest;
-    use ursula_headers::SizeLimit;
-    use ursula_runtime::ColdStore;
-    use ursula_runtime::new_snapshot_part_id;
-    use ursula_shard::BucketStreamId;
-
-    use super::MIN_COPY_BYTES;
-    use super::PartOwner;
-    use super::PartsRefusal;
-    use super::ResolvedPart;
-    use super::copy_plan;
-    use super::resolve;
-
-    const MIB: u64 = 1024 * 1024;
-
-    /// The copy's read-ahead follows the budget: a 64 MiB node (the tiny and
-    /// small presets) reads one piece ahead and charges 32 MiB, leaving room
-    /// for one request; the default 256 MiB reads four ahead.
-    #[test]
-    fn the_read_ahead_follows_the_budget() {
-        assert_eq!(copy_plan(64 * MIB), (1, MIN_COPY_BYTES));
-        assert_eq!(MIN_COPY_BYTES, 32 * MIB);
-        assert_eq!(copy_plan(128 * MIB), (1, 32 * MIB));
-        assert_eq!(copy_plan(256 * MIB), (4, 56 * MIB));
-        assert_eq!(copy_plan(u64::MAX), (4, 56 * MIB));
-    }
-
-    /// The snapshot limit is checked from the parts' sizes, before anything
-    /// is copied, and its refusal names the snapshot limit. A limit of a few
-    /// bytes stands in for 1 GiB, which a test cannot stage in memory.
-    #[tokio::test]
-    async fn the_assembled_size_is_checked_from_the_parts_before_any_copy() {
-        let cold_store = Arc::new(ColdStore::memory().expect("memory cold store"));
-        let stream_id = BucketStreamId::new("parts", "s");
-        let owner = PartOwner {
-            stream_id: &stream_id,
-            raft_group_id: 0,
-            incarnation: 1,
-        };
-        let mut ids = Vec::new();
-        for _ in 0..3 {
-            let id = new_snapshot_part_id();
-            cold_store
-                .write_chunk(&owner.path(&id), &[7; 10])
-                .await
-                .expect("stage part");
-            ids.push(PartId::new(id).unwrap());
-        }
-        let manifest = PartsManifest::new(ids).unwrap();
-        let resolved = resolve(&cold_store, owner, manifest.parts(), 30)
-            .await
-            .expect("30 bytes fit");
-        assert_eq!(resolved.iter().map(ResolvedPart::size).sum::<u64>(), 30);
-        let refused = resolve(&cold_store, owner, manifest.parts(), 29).await;
-        assert!(matches!(refused, Err(PartsRefusal::SnapshotTooLarge)));
-        let response = PartsRefusal::SnapshotTooLarge.into_response();
-        assert_eq!(
-            SizeLimit::parse(
-                413,
-                response
-                    .headers()
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_bytes()))
-            ),
-            Ok(Some(SizeLimit::Snapshot(MAX_SNAPSHOT_BYTES)))
-        );
-        assert_eq!(
-            crate::render::error_code_of(response).await,
-            ErrorCode::SnapshotTooLarge
-        );
-        // Another incarnation of the stream finds none of them.
-        let other = PartOwner {
-            incarnation: 2,
-            ..owner
-        };
-        assert!(matches!(
-            resolve(&cold_store, other, manifest.parts(), 30).await,
-            Err(PartsRefusal::UnknownPart { .. })
-        ));
-    }
-}
-
 /// Stages replicated bytes after the common route and incarnation admission.
 async fn stage_inline_part(
     state: &HttpState,
@@ -1712,5 +1605,95 @@ async fn stage_inline_part(
             staged_limit_response(limit, incarnation)
         }
         Err(err) => crate::runtime_error_after_body(state, err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::response::IntoResponse;
+    use ursula_headers::ErrorCode;
+    use ursula_headers::MAX_SNAPSHOT_BYTES;
+    use ursula_headers::PartId;
+    use ursula_headers::PartsManifest;
+    use ursula_headers::SizeLimit;
+    use ursula_runtime::ColdStore;
+    use ursula_runtime::new_snapshot_part_id;
+    use ursula_shard::BucketStreamId;
+
+    use super::MIN_COPY_BYTES;
+    use super::PartOwner;
+    use super::PartsRefusal;
+    use super::ResolvedPart;
+    use super::copy_plan;
+    use super::resolve;
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// The copy's read-ahead follows the budget: a 64 MiB node (the tiny and
+    /// small presets) reads one piece ahead and charges 32 MiB, leaving room
+    /// for one request; the default 256 MiB reads four ahead.
+    #[test]
+    fn the_read_ahead_follows_the_budget() {
+        assert_eq!(copy_plan(64 * MIB), (1, MIN_COPY_BYTES));
+        assert_eq!(MIN_COPY_BYTES, 32 * MIB);
+        assert_eq!(copy_plan(128 * MIB), (1, 32 * MIB));
+        assert_eq!(copy_plan(256 * MIB), (4, 56 * MIB));
+        assert_eq!(copy_plan(u64::MAX), (4, 56 * MIB));
+    }
+
+    /// The snapshot limit is checked from the parts' sizes, before anything
+    /// is copied, and its refusal names the snapshot limit. A limit of a few
+    /// bytes stands in for 1 GiB, which a test cannot stage in memory.
+    #[tokio::test]
+    async fn the_assembled_size_is_checked_from_the_parts_before_any_copy() {
+        let cold_store = Arc::new(ColdStore::memory().expect("memory cold store"));
+        let stream_id = BucketStreamId::new("parts", "s");
+        let owner = PartOwner {
+            stream_id: &stream_id,
+            raft_group_id: 0,
+            incarnation: 1,
+        };
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let id = new_snapshot_part_id();
+            cold_store
+                .write_chunk(&owner.path(&id), &[7; 10])
+                .await
+                .expect("stage part");
+            ids.push(PartId::new(id).unwrap());
+        }
+        let manifest = PartsManifest::new(ids).unwrap();
+        let resolved = resolve(&cold_store, owner, manifest.parts(), 30)
+            .await
+            .expect("30 bytes fit");
+        assert_eq!(resolved.iter().map(ResolvedPart::size).sum::<u64>(), 30);
+        let refused = resolve(&cold_store, owner, manifest.parts(), 29).await;
+        assert!(matches!(refused, Err(PartsRefusal::SnapshotTooLarge)));
+        let response = PartsRefusal::SnapshotTooLarge.into_response();
+        assert_eq!(
+            SizeLimit::parse(
+                413,
+                response
+                    .headers()
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_bytes()))
+            ),
+            Ok(Some(SizeLimit::Snapshot(MAX_SNAPSHOT_BYTES)))
+        );
+        assert_eq!(
+            crate::render::error_code_of(response).await,
+            ErrorCode::SnapshotTooLarge
+        );
+        // Another incarnation of the stream finds none of them.
+        let other = PartOwner {
+            incarnation: 2,
+            ..owner
+        };
+        assert!(matches!(
+            resolve(&cold_store, other, manifest.parts(), 30).await,
+            Err(PartsRefusal::UnknownPart { .. })
+        ));
     }
 }

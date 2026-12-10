@@ -5,10 +5,11 @@
 //! (`RequestTooLarge` or `SnapshotTooLarge`).
 //!
 //! A node has one request limit, [`MAX_REQUEST_BYTES`], for every request.
-//! A node with a cold store also accepts snapshots of up to
+//! A node with a cold store accepts assembled snapshots of up to
 //! [`MAX_SNAPSHOT_BYTES`] uploaded in parts ([`crate::snapshot_parts`]),
 //! and a refusal of an assembled snapshot names that limit,
-//! [`SNAPSHOT_LIMIT`].
+//! [`SNAPSHOT_LIMIT`]. Without a cold store, assembled and packed snapshots
+//! each have a 32 MiB bound.
 
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
