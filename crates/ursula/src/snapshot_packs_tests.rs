@@ -170,7 +170,7 @@ async fn packed_flow(
     );
     assert_eq!(
         head.max_pending_pack_bytes(),
-        Some(MAX_PACKED_SNAPSHOT_BYTES)
+        Some(ursula_stream::MAX_PENDING_PACK_BYTES)
     );
     let token = head.incarnation();
 
