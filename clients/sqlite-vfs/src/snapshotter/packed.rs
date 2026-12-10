@@ -651,36 +651,37 @@ fn publish_inner(
         .map_err(super::io("create", &spool.0))?;
     let mut encoded: BTreeMap<usize, (u64, u32, u32)> = BTreeMap::new();
     let mut end = 0_u64;
-    let mut encode = |j: usize| -> Result<(), SnapshotFailure> {
-        if encoded.contains_key(&j) {
-            return Ok(());
-        }
-        let first = (j as u32).saturating_mul(64);
-        let n = pages.saturating_sub(first).min(64);
-        let image = read(first, n)?;
-        if image.len() != (n as usize).saturating_mul(PAGE) {
-            return Err(SnapshotFailure::Malformed {
-                what: "segment image size",
-            });
-        }
-        let bytes = compress(&image)?;
-        let len = u32::try_from(bytes.len()).map_err(|_overflow| SnapshotFailure::Malformed {
-            what: "segment length",
-        })?;
-        use std::io::Write;
-        file.write_all(&bytes)
-            .map_err(super::io("write", &spool.0))?;
-        encoded.insert(j, (end, len, crc32c::crc32c(&bytes)));
-        end = end.saturating_add(u64::from(len));
-        Ok(())
-    };
-    for (j, dirty) in dirty.iter().enumerate() {
-        if *dirty {
-            encode(j)?;
+    {
+        let mut encode = |j: usize| -> Result<(), SnapshotFailure> {
+            if encoded.contains_key(&j) {
+                return Ok(());
+            }
+            let first = (j as u32).saturating_mul(64);
+            let n = pages.saturating_sub(first).min(64);
+            let image = read(first, n)?;
+            if image.len() != (n as usize).saturating_mul(PAGE) {
+                return Err(SnapshotFailure::Malformed {
+                    what: "segment image size",
+                });
+            }
+            let bytes = compress(&image)?;
+            let len =
+                u32::try_from(bytes.len()).map_err(|_overflow| SnapshotFailure::Malformed {
+                    what: "segment length",
+                })?;
+            use std::io::Write;
+            file.write_all(&bytes)
+                .map_err(super::io("write", &spool.0))?;
+            encoded.insert(j, (end, len, crc32c::crc32c(&bytes)));
+            end = end.saturating_add(u64::from(len));
+            Ok(())
+        };
+        for (j, dirty) in dirty.iter().enumerate() {
+            if *dirty {
+                encode(j)?;
+            }
         }
     }
-    // Release the closure's mutable borrow while the planner reads encoded lengths.
-    drop(encode);
     let live = (0..dirty.len()).fold(0_u64, |total, j| {
         total.saturating_add(
             encoded
@@ -719,84 +720,85 @@ fn publish_inner(
     let mut pending_bytes = 0_u64;
     let mut pack = Vec::new();
     let mut waiting: Vec<usize> = Vec::new();
-    let mut flush = |pack: &mut Vec<u8>,
-                     waiting: &mut Vec<usize>,
-                     segments: &mut Vec<Segment>|
-     -> Result<(), SnapshotFailure> {
-        if pack.is_empty() {
-            return Ok(());
-        }
-        pending_bytes = pending_bytes.saturating_add(pack.len() as u64);
-        if pending_bytes > limits.pending_bytes {
-            return Err(too_large(
-                pending_bytes,
-                SizeBound::Pending(ursula_headers::PendingPacksLimit::Bytes(
-                    limits.pending_bytes,
-                )),
-            ));
-        }
-        if minted.len() as u64 >= limits.pending_packs {
-            return Err(too_large(
-                (minted.len() as u64).saturating_add(1),
-                SizeBound::Pending(ursula_headers::PendingPacksLimit::Packs(
-                    limits.pending_packs,
-                )),
-            ));
-        }
-        let id = upload_pack(remote, &fields, pack, &limits)?;
-        if packs.contains(&id) || !minted.insert(id.clone()) {
-            return Err(SnapshotFailure::Malformed {
-                what: "reused pack id",
-            });
-        }
-        for j in waiting.drain(..) {
-            if let Some(segment) = segments.get_mut(j) {
-                segment.pack = packs.len() as u32;
+    {
+        let mut flush = |pack: &mut Vec<u8>,
+                         waiting: &mut Vec<usize>,
+                         segments: &mut Vec<Segment>|
+         -> Result<(), SnapshotFailure> {
+            if pack.is_empty() {
+                return Ok(());
+            }
+            pending_bytes = pending_bytes.saturating_add(pack.len() as u64);
+            if pending_bytes > limits.pending_bytes {
+                return Err(too_large(
+                    pending_bytes,
+                    SizeBound::Pending(ursula_headers::PendingPacksLimit::Bytes(
+                        limits.pending_bytes,
+                    )),
+                ));
+            }
+            if minted.len() as u64 >= limits.pending_packs {
+                return Err(too_large(
+                    (minted.len() as u64).saturating_add(1),
+                    SizeBound::Pending(ursula_headers::PendingPacksLimit::Packs(
+                        limits.pending_packs,
+                    )),
+                ));
+            }
+            let id = upload_pack(remote, &fields, pack, &limits)?;
+            if packs.contains(&id) || !minted.insert(id.clone()) {
+                return Err(SnapshotFailure::Malformed {
+                    what: "reused pack id",
+                });
+            }
+            for j in waiting.drain(..) {
+                if let Some(segment) = segments.get_mut(j) {
+                    segment.pack = packs.len() as u32;
+                }
+            }
+            known.insert(id.clone(), pack.len() as u64);
+            packs.push(id);
+            pack_sizes.push(pack.len() as u64);
+            pack.clear();
+            Ok(())
+        };
+        use std::os::unix::fs::FileExt;
+        for j in 0..dirty.len() {
+            if let Some((at, length, crc)) = encoded.get(&j) {
+                if u64::from(*length) > limits.pack {
+                    return Err(too_large(u64::from(*length), SizeBound::Parts {
+                        part_bytes: limits.request,
+                    }));
+                }
+                if (pack.len() as u64).saturating_add(u64::from(*length)) > limits.pack {
+                    flush(&mut pack, &mut waiting, &mut segments)?;
+                }
+                let offset = pack.len() as u64;
+                let mut bytes = vec![0; *length as usize];
+                file.read_exact_at(&mut bytes, *at)
+                    .map_err(super::io("read", &spool.0))?;
+                pack.extend_from_slice(&bytes);
+                waiting.push(j);
+                segments.push(Segment {
+                    pack: 0,
+                    offset,
+                    length: *length,
+                    pages: pages.saturating_sub((j as u32).saturating_mul(64)).min(64) as u8,
+                    crc: *crc,
+                });
+            } else {
+                segments.push(
+                    base.as_ref()
+                        .and_then(|b| b.segments.get(j))
+                        .ok_or(SnapshotFailure::Malformed {
+                            what: "reused segment",
+                        })?
+                        .clone(),
+                );
             }
         }
-        known.insert(id.clone(), pack.len() as u64);
-        packs.push(id);
-        pack_sizes.push(pack.len() as u64);
-        pack.clear();
-        Ok(())
-    };
-    use std::os::unix::fs::FileExt;
-    for j in 0..dirty.len() {
-        if let Some((at, length, crc)) = encoded.get(&j) {
-            if u64::from(*length) > limits.pack {
-                return Err(too_large(u64::from(*length), SizeBound::Parts {
-                    part_bytes: limits.request,
-                }));
-            }
-            if (pack.len() as u64).saturating_add(u64::from(*length)) > limits.pack {
-                flush(&mut pack, &mut waiting, &mut segments)?;
-            }
-            let offset = pack.len() as u64;
-            let mut bytes = vec![0; *length as usize];
-            file.read_exact_at(&mut bytes, *at)
-                .map_err(super::io("read", &spool.0))?;
-            pack.extend_from_slice(&bytes);
-            waiting.push(j);
-            segments.push(Segment {
-                pack: 0,
-                offset,
-                length: *length,
-                pages: pages.saturating_sub((j as u32).saturating_mul(64)).min(64) as u8,
-                crc: *crc,
-            });
-        } else {
-            segments.push(
-                base.as_ref()
-                    .and_then(|b| b.segments.get(j))
-                    .ok_or(SnapshotFailure::Malformed {
-                        what: "reused segment",
-                    })?
-                    .clone(),
-            );
-        }
+        flush(&mut pack, &mut waiting, &mut segments)?;
     }
-    flush(&mut pack, &mut waiting, &mut segments)?;
-    drop(flush);
     // Remove dead packs and translate segment slots, including packs removed by shrinking.
     let used: BTreeSet<_> = segments.iter().map(|s| s.pack).collect();
     let mut remap = BTreeMap::new();
