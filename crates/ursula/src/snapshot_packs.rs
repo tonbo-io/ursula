@@ -7,7 +7,7 @@
 //!   their bytes against the snapshot limit, copies each pack's parts into
 //!   one new object, and proposes `StagePacks` with the batch's key and the
 //!   time of its oldest part. The answer is `201` with one pack id per line.
-//!   A pack's id is the name of the object its first assembly wrote, so it
+//!   A pack's id hashes the path of its first assembly, so it
 //!   is never reused in the stream. The proposal is fenced to the
 //!   leadership that copied (F14j), and a definite refusal deletes the
 //!   attempt's objects.
@@ -76,7 +76,7 @@ use ursula_runtime::StagePacksResponse;
 use ursula_runtime::StreamErrorCode;
 use ursula_runtime::StreamErrorContext;
 use ursula_runtime::UploadFence;
-use ursula_runtime::new_external_payload_path;
+use ursula_runtime::new_snapshot_pack_path;
 use ursula_shard::BucketStreamId;
 use ursula_stream::PackBody;
 use ursula_stream::PackRef;
@@ -379,9 +379,12 @@ impl Batch {
             };
             rest = tail;
             let payload = crate::snapshot_parts::assemble_inline_body(these)?;
-            let logical = new_external_payload_path(&self.stream_id);
             packs.push(PackRef {
-                id: pack_id_of(&logical).to_owned(),
+                id: pack_id_of(&new_snapshot_pack_path(
+                    &self.stream_id,
+                    self.raft_group_id,
+                    self.incarnation,
+                )),
                 body: PackBody::Inline(payload),
             });
         }
@@ -407,12 +410,13 @@ impl Batch {
                 }));
             };
             rest = tail;
-            let path = new_external_payload_path(&self.stream_id);
+            let path =
+                new_snapshot_pack_path(&self.stream_id, self.raft_group_id, self.incarnation);
             match crate::snapshot_parts::copy_parts(cold_store, &path, these, pieces, None).await {
                 Ok((payload_len, object_size)) => {
                     written.push(path.clone());
                     packs.push(PackRef {
-                        id: pack_id_of(&path).to_owned(),
+                        id: pack_id_of(&path),
                         body: PackBody::Object(ExternalPayloadRef {
                             s3_path: path,
                             payload_len,
@@ -567,13 +571,10 @@ fn batch_refusal(state: &HttpState, err: RuntimeError) -> Response {
     }
 }
 
-/// A pack's id: the name of the object its first assembly wrote,
-/// `{nanos:032x}-{nonce:016x}`, unique to that write.
-fn pack_id_of(path: &str) -> &str {
-    path.rsplit('/')
-        .next()
-        .and_then(|name| name.strip_suffix(".bin"))
-        .unwrap_or(path)
+/// A logical pack id hashes its unique physical path into the protocol's
+/// 64-byte bound, independent of the owner prefix's width.
+fn pack_id_of(path: &str) -> String {
+    blake3::hash(path.as_bytes()).to_hex().to_string()
 }
 
 /// When the oldest of `parts` was staged, in milliseconds, from the time
@@ -911,10 +912,17 @@ mod tests {
     use super::part_staged_ms;
 
     #[test]
-    fn a_pack_is_named_by_its_object_and_a_part_by_its_time() {
-        assert_eq!(
-            pack_id_of("b/s/external/0000000000000000000000000000beef-0123456789abcdef.bin"),
-            "0000000000000000000000000000beef-0123456789abcdef"
+    fn a_pack_id_fits_the_protocol_and_a_part_carries_its_time() {
+        let stream = ursula_shard::BucketStreamId::new("b", "s");
+        let first = ursula_runtime::new_snapshot_pack_path(&stream, 1, 7);
+        let second = ursula_runtime::new_snapshot_pack_path(&stream, 1, 7);
+        let first_id = pack_id_of(&first);
+        ursula_headers::PackId::new(first_id.clone())
+            .expect("physical names yield protocol-sized ids");
+        assert_ne!(
+            first_id,
+            pack_id_of(&second),
+            "independent attempts have independent logical ids"
         );
         let id = format!("{:032x}-{:016x}.part", 1_700_000_000_123_456_789_u128, 7);
         assert_eq!(part_staged_ms(&id), Some(1_700_000_000_123));

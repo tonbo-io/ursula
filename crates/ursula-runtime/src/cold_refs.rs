@@ -188,7 +188,8 @@ impl SharedRefCompactionReport {
 /// objects it writes, or `None` for any other name:
 ///
 /// - exclusive chunks: `{start:016x}-{end:016x}-{nanos:032x}-{nonce:016x}.bin`;
-/// - packs and staged external payloads: `{nanos:032x}-{nonce:016x}.bin`;
+/// - shared-data packs and staged external payloads: `{nanos:032x}-{nonce:016x}.bin`;
+/// - snapshot packs: `{stream:032x}-{incarnation:016x}-{nanos:032x}-{nonce:016x}.bin`;
 /// - staged snapshot parts:
 ///   `{stream:032x}-{incarnation:016x}-{nanos:032x}-{nonce:016x}.part`.
 ///
@@ -204,7 +205,7 @@ pub fn cold_object_written_unix_ms(file_name: &str) -> Option<u64> {
     let nanos_hex = match (part, widths.as_slice()) {
         (false, [16, 16, 32, 16]) => fields.get(2)?,
         (false, [32, 16]) => fields.first()?,
-        (true, [32, 16, 32, 16]) => fields.get(2)?,
+        (_, [32, 16, 32, 16]) => fields.get(2)?,
         _ => return None,
     };
     if !fields
@@ -328,6 +329,11 @@ mod tests {
         let pack = format!("{nanos:032x}-{:016x}.bin", 9);
         assert_eq!(cold_object_written_unix_ms(&chunk), Some(1_700_000_000_123));
         assert_eq!(cold_object_written_unix_ms(&pack), Some(1_700_000_000_123));
+        let snapshot_pack = format!("{:032x}-{:016x}-{nanos:032x}-{:016x}.bin", 3, 4, 9);
+        assert_eq!(
+            cold_object_written_unix_ms(&snapshot_pack),
+            Some(1_700_000_000_123)
+        );
         let part = format!("{:032x}-{:016x}-{nanos:032x}-{:016x}.part", 3, 4, 9);
         assert_eq!(cold_object_written_unix_ms(&part), Some(1_700_000_000_123));
         assert_eq!(
