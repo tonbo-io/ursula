@@ -33,7 +33,7 @@ const OCTET: &str = "application/octet-stream";
 const STREAM: &str = "/packs/s";
 const KEY: &str = "0123456789abcdef0123456789abcdef";
 
-fn cold_app() -> Router {
+fn cold_app() -> HttpState {
     let cold_store = Arc::new(ColdStore::memory().expect("memory cold store"));
     let runtime = ShardRuntime::spawn_with_engine_factory_and_cold_store(
         RuntimeConfig::new(1, 1),
@@ -41,7 +41,7 @@ fn cold_app() -> Router {
         Some(cold_store),
     )
     .expect("runtime");
-    router(runtime)
+    HttpState::new(runtime)
 }
 
 async fn send(app: &Router, request: Request<Body>) -> Response {
@@ -123,11 +123,8 @@ async fn inline_packs_survive_a_real_raft_restart() {
         ShardRuntime::spawn_with_engine_factory(RuntimeConfig::new(1, 1), factory).unwrap();
     runtime.warm_all_groups().await.unwrap();
     wait_leader(&registry).await;
-    let app = router_with_http_state(HttpState::with_raft_cluster(
-        runtime.clone(),
-        registry.clone(),
-    ));
-    packed_flow(app, Some((&runtime, &registry))).await;
+    let state = HttpState::with_raft_cluster(runtime.clone(), registry.clone());
+    packed_flow(state, Some((&runtime, &registry))).await;
     crate::tests::shutdown_test_wal(&runtime, &wal).await;
 }
 
@@ -142,9 +139,11 @@ async fn wait_leader(registry: &ursula_raft::RaftGroupHandleRegistry) {
 }
 
 async fn packed_flow(
-    app: Router,
+    state: HttpState,
     recovery: Option<(&ShardRuntime, &ursula_raft::RaftGroupHandleRegistry)>,
 ) {
+    let mut ended = state.snapshot_commits.ended();
+    let app = router_with_http_state(state);
     let created = send(
         &app,
         Request::put(STREAM)
@@ -187,6 +186,7 @@ async fn packed_flow(
         .expect("pack ids")
         .0;
     assert_eq!(ids.len(), 2);
+    ended.wait_for(|count| *count >= 1).await.unwrap();
     // A repeat answers the same packs and stages nothing.
     let repeat = batch(&app, &body).await;
     assert_eq!(repeat.status(), StatusCode::CREATED);
@@ -197,6 +197,7 @@ async fn packed_flow(
         ids
     );
 
+    ended.wait_for(|count| *count >= 2).await.unwrap();
     let mut index = b"page map".to_vec();
     index.extend(PackTrailer::new(ids.clone()).expect("trailer").render());
     let part = stage(&app, &index).await;
@@ -214,9 +215,11 @@ async fn packed_flow(
     // The trailer lists two packs; the refusal spends the index's part.
     let miscounted = send(&app, commit("3", &part)).await;
     assert_eq!(miscounted.status(), StatusCode::BAD_REQUEST);
+    ended.wait_for(|count| *count >= 3).await.unwrap();
     let part = stage(&app, &index).await;
     let published = send(&app, commit("2", &part)).await;
     assert_eq!(published.status(), StatusCode::NO_CONTENT);
+    ended.wait_for(|count| *count >= 4).await.unwrap();
 
     // The snapshot's body is its index.
     let read = get(&app, &format!("{STREAM}/snapshot/3"), None).await;
@@ -290,6 +293,7 @@ async fn packed_flow(
             retry_after_secs: None
         })
     );
+    ended.wait_for(|count| *count >= 5).await.unwrap();
     // A supersede keeps one pack and releases the other in either storage mode.
     assert_eq!(
         send(
@@ -319,6 +323,7 @@ async fn packed_flow(
     )
     .await;
     assert_eq!(next.status(), StatusCode::NO_CONTENT);
+    ended.wait_for(|count| *count >= 6).await.unwrap();
     assert_eq!(
         get(
             &app,
@@ -340,6 +345,119 @@ async fn packed_flow(
         StatusCode::NOT_FOUND
     );
     assert_eq!(batch(&app, &body).await.status(), StatusCode::CONFLICT);
+    ended.wait_for(|count| *count >= 7).await.unwrap();
     // Pack ids are the server's, never reused.
     assert!(ids.iter().all(|id| PackId::new(id.as_str()).is_ok()));
+}
+
+/// Public refusal headers always name the active storage mode's byte bounds.
+#[tokio::test]
+async fn inline_staged_pending_and_total_refusals_name_32_mib() {
+    let runtime = ShardRuntime::spawn(RuntimeConfig::new(1, 1)).unwrap();
+    let state = HttpState::new(runtime.clone());
+    let mut ended = state.snapshot_commits.ended();
+    let app = router_with_http_state(state);
+    let created = send(
+        &app,
+        Request::put(STREAM)
+            .header(CONTENT_TYPE, OCTET)
+            .body(Body::from("abc"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let head = runtime
+        .head_stream(ursula_runtime::HeadStreamRequest {
+            stream_id: ursula_shard::BucketStreamId::new("packs", "s"),
+            now_ms: 0,
+            linearizable: true,
+            read_index: None,
+        })
+        .await
+        .unwrap();
+    let stream_id = ursula_shard::BucketStreamId::new("packs", "s");
+    let max = ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES;
+    let part_id = ursula_runtime::new_snapshot_part_id();
+    let at = ursula_stream::snapshot_part_staged_ms(&part_id).unwrap();
+    runtime
+        .stage_inline_snapshot_part(ursula_runtime::StageInlineSnapshotPartRequest {
+            stream_id: stream_id.clone(),
+            incarnation: head.incarnation,
+            part_id,
+            payload: Bytes::from(vec![0x80; usize::try_from(max).unwrap()]),
+            staged_at_ms: at,
+            now_ms: at,
+        })
+        .await
+        .unwrap();
+    let refused = send(
+        &app,
+        Request::post(format!("{STREAM}/snapshot/3/parts"))
+            .header(CONTENT_LENGTH, 1)
+            .body(Body::from("x"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        ursula_headers::StagedPartsLimit::parse(429, pairs(&refused)),
+        Ok(Some(ursula_headers::StagedPartsLimit::Bytes(max)))
+    );
+    assert_eq!(
+        send(
+            &app,
+            Request::delete(format!("{STREAM}/snapshot/parts"))
+                .body(Body::empty())
+                .unwrap()
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    let pack_id = "inline-full";
+    runtime
+        .stage_packs(ursula_runtime::StagePacksRequest {
+            stream_id,
+            batch: "11111111111111111111111111111111".to_owned(),
+            packs: vec![ursula_stream::PackRef {
+                id: pack_id.to_owned(),
+                body: ursula_stream::PackBody::Inline(vec![0x81; usize::try_from(max).unwrap()]),
+            }],
+            oldest_part_ms: at,
+            now_ms: at,
+            upload: None,
+            if_incarnation: Some(head.incarnation),
+        })
+        .await
+        .unwrap();
+    let part = stage(&app, b"x").await;
+    let refused = batch(&app, &format!("pack 1\n{part}\n")).await;
+    assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        ursula_headers::PendingPacksLimit::parse(413, pairs(&refused)),
+        Ok(Some(ursula_headers::PendingPacksLimit::Bytes(max)))
+    );
+    ended.wait_for(|count| *count >= 1).await.unwrap();
+    let index = PackTrailer::new(vec![PackId::new(pack_id).unwrap()])
+        .unwrap()
+        .render();
+    let part = stage(&app, &index).await;
+    let mut digest = SnapshotDigest::new(OCTET);
+    digest.update(&index);
+    let refused = send(
+        &app,
+        Request::put(format!("{STREAM}/snapshot/3"))
+            .header(CONTENT_TYPE, OCTET)
+            .header(names::STREAM_SNAPSHOT_PACKS, "1")
+            .header(names::STREAM_SNAPSHOT_DIGEST, digest.finalize())
+            .body(Body::from(format!("index 1\n{part}\n")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        ursula_headers::SizeLimit::parse(413, pairs(&refused)),
+        Ok(Some(ursula_headers::SizeLimit::PackedSnapshot(max)))
+    );
+    ended.wait_for(|count| *count >= 2).await.unwrap();
 }

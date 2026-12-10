@@ -452,7 +452,9 @@ async fn a_part_needs_its_stream_and_fits_one_request() {
 /// Without a cold store, ordinary parts commits and discard share the protocol.
 #[tokio::test]
 async fn a_node_without_a_cold_store_commits_and_discards_parts() {
-    let app = router(ShardRuntime::spawn(RuntimeConfig::new(1, 1)).expect("runtime"));
+    let state = HttpState::new(ShardRuntime::spawn(RuntimeConfig::new(1, 1)).expect("runtime"));
+    let mut ended = state.snapshot_commits.ended();
+    let app = router_with_http_state(state);
     create(&app, "/parts/s").await;
     let part = stage(&app, "/parts/s", b"inline".to_vec()).await;
     let response = send(
@@ -461,6 +463,7 @@ async fn a_node_without_a_cold_store_commits_and_discards_parts() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    ended.wait_for(|count| *count >= 1).await.unwrap();
     let read = send(
         &app,
         Request::get("/parts/s/snapshot/3")

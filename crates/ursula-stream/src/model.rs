@@ -367,10 +367,7 @@ pub fn snapshot_part_staged_ms(id: &str) -> Option<u64> {
         return None;
     }
     for field in [bytes.get(..32)?, bytes.get(33..49)?] {
-        if !field
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-        {
+        if !field.iter().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
     }

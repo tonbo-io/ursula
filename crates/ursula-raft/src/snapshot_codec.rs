@@ -1441,6 +1441,28 @@ mod tests {
         ));
     }
 
+    /// Stream frame field 26 preserves every staged byte and original age.
+    #[test]
+    fn inline_part_stream_frames_round_trip_without_refreshing_ages() {
+        let entry = ursula_runtime::wire_samples::stream_snapshot()
+            .streams
+            .remove(0);
+        let usage = VersionUsage {
+            seq: 9,
+            counters: sample_end_record(1).counters,
+            history_baseline: sample_end_record(1).history_baseline,
+            last_write: LastWrite::At(77),
+            counted_since: NonZeroU64::new(5).unwrap(),
+        };
+        let encoded = stream_to_proto(entry.clone(), usage)
+            .unwrap()
+            .encode_to_vec();
+        let decoded =
+            stream_from_proto(proto::StreamSnapshotEntryV1::decode(encoded.as_slice()).unwrap())
+                .unwrap();
+        assert_eq!(decoded, (entry, usage));
+    }
+
     /// The ledger rides in the group snapshot (F20): each stream frame's
     /// usage (field 24), end-record frames (frame 8) after the cold-GC
     /// frames, and header fields 13 to 16. A frame without a required part,

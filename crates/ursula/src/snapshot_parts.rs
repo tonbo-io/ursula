@@ -1521,6 +1521,7 @@ mod tests {
     use super::MIN_COPY_BYTES;
     use super::PartOwner;
     use super::PartsRefusal;
+    use super::ResolvedPart;
     use super::copy_plan;
     use super::resolve;
 

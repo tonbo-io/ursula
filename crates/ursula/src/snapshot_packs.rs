@@ -357,10 +357,9 @@ impl Batch {
             .await;
         if let Err(err) = &result
             && crate::staged_external_definitely_unreferenced(err)
+            && let Some(cold) = cold_store
         {
-            if let Some(cold) = cold_store {
-                delete_all(cold, &written).await;
-            }
+            delete_all(cold, &written).await;
         }
         drop(charged);
         let response = self.answer(result);
