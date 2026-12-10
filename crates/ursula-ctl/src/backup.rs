@@ -34,6 +34,7 @@ use ursula_proto::admin::BackupColdCheck;
 use ursula_proto::admin::BackupInfo;
 use ursula_stream::BACKUP_FORMAT_VERSION;
 use ursula_stream::BackupSnapshotError;
+use ursula_stream::RESTORED_OLDER_BACKUP_FORMAT;
 use ursula_stream::StreamSnapshotError;
 use ursula_stream::StreamStateMachine;
 
@@ -73,17 +74,18 @@ pub enum BackupError {
     DecodeManifest(#[source] serde_json::Error),
     #[error("encode backup manifest")]
     EncodeManifest(#[source] serde_json::Error),
-    /// E9: a manifest of another backup format.
+    /// E9: a manifest of a backup format this ursulactl does not restore.
     #[error(
-        "backup manifest format_version {found}; this ursulactl reads and writes backup format \
-         {BACKUP_FORMAT_VERSION} only"
+        "backup manifest format_version {found}; this ursulactl restores backup formats \
+         {RESTORED_OLDER_BACKUP_FORMAT} and {BACKUP_FORMAT_VERSION} and writes \
+         {BACKUP_FORMAT_VERSION}"
     )]
     UnsupportedManifest { found: u32 },
     /// E9: a target cluster of another backup format, checked before the
     /// first export or import.
     #[error(
-        "target cluster speaks backup format {found}; this ursulactl reads and writes backup \
-         format {BACKUP_FORMAT_VERSION} only"
+        "target cluster speaks backup format {found}; this ursulactl backs up and restores \
+         into clusters of backup format {BACKUP_FORMAT_VERSION} only"
     )]
     UnsupportedCluster { found: u32 },
     #[error("manifest lists {listed} group objects but declares {declared} raft groups")]
@@ -604,7 +606,9 @@ impl RestoreReport {
 
 pub async fn verify(store: &BackupStore) -> Result<VerifyReport, BackupError> {
     let manifest = store.read_manifest().await?;
-    if manifest.format_version != BACKUP_FORMAT_VERSION {
+    // A backup of format 5 (0.9 to 0.11) restores too: its group objects
+    // decode with what format 8 added empty (`decode_backup_snapshot`).
+    if !ursula_stream::restores_backup_format(manifest.format_version) {
         return Err(BackupError::UnsupportedManifest {
             found: manifest.format_version,
         });
