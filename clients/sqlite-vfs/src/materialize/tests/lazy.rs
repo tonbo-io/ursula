@@ -757,7 +757,7 @@ fn released_pack_refusals_reach_head_and_recover_only_at_a_qualifying_offset() {
 fn a_sparse_generation_is_hydrated_before_salvage_or_kept_incomplete_on_failure() {
     // `blips`: one lost answer and one `401` mid-hydration, which the build's own retry policy
     // rides out (a fresh connection, then a token reread), so the salvage still ends plain.
-    // `outage`: every salvage request is lost until the open's deadline.
+    // `outage`: every salvage request is lost until the hydration's cutoff.
     // `diverged`: the first salvage HEAD adopts the new token by its exact base; then a writer
     // under that token publishes a snapshot with other bytes for page 65 and the base's packs go.
     // The read's 404 sends the HEAD again, and that snapshot, which the old token's history never

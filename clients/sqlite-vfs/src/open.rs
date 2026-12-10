@@ -2041,7 +2041,6 @@ impl Opening {
         self.deadline_ms
     }
 
-    /// The error of an open whose deadline passed.
     /// The open sends a request at `now_ms` ([`Build::sending`]).
     pub(crate) fn sending(&mut self, now_ms: u64) {
         if let Phase::Reading { build, .. } = &mut self.phase {
@@ -2074,6 +2073,7 @@ impl Opening {
         self.build_step(build, step, cluster_id, head)
     }
 
+    /// The error of an open whose deadline passed.
     pub(crate) fn expired(&self) -> OpenError {
         let condition = match &self.phase {
             Phase::Reading { build, .. } => build.condition(),
