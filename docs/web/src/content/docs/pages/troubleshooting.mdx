@@ -399,7 +399,9 @@ cause. `COLD_BACKPRESSURE` means that the group's hot ring would exceed
 `storage.cold.max_hot_size_per_group`: cold flush isn't keeping up, or the
 cold backend is slow or erroring out. Raise the per-group ceiling, lower
 `storage.cold.flush_interval`, raise `storage.cold.flush_max_concurrency`, or
-fix the cold backend. `RAFT_UNCOMMITTED_BACKPRESSURE` means that the group's
+fix the cold backend. Without a cold backend nothing flushes, and the ceiling is the group's
+capacity for log not yet covered by a snapshot: snapshot or delete streams in that group (see
+[Configuration](/docs/configuration)). `RAFT_UNCOMMITTED_BACKPRESSURE` means that the group's
 write bytes that are proposed but not yet applied would exceed
 `raft.max_uncommitted_size_per_group`.
 
