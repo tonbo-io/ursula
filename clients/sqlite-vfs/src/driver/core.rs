@@ -1984,15 +1984,19 @@ impl Core {
         let mut ios = Vec::new();
         match self.ios.remove(&io) {
             Some(Owner::FillDisk(binding, segment)) => {
+                let result = match done {
+                    DiskDone::Filled(result) => result,
+                    _ => Err(crate::lazy::FetchError::Unavailable(
+                        "fill disk worker failed".into(),
+                    )),
+                };
                 if let Some(mut fill) = self.fills.remove(&(binding, segment)) {
-                    let result = match done {
-                        DiskDone::Filled(result) => result,
-                        _ => Err(crate::lazy::FetchError::Unavailable(
-                            "fill disk worker failed".into(),
-                        )),
-                    };
                     let step = fill.disk_done(result, now_ms);
                     self.fill_step((binding, segment), fill, step, now_ms, &mut ios);
+                } else if result.is_err() {
+                    // A tombstone failed: the background filler passed over the segment while
+                    // the job was out, so it comes back to it.
+                    self.background_failed(binding, segment, now_ms);
                 }
             }
             None | Some(Owner::Replicator(..) | Owner::Rebuild(_) | Owner::Fill(..)) => {}
