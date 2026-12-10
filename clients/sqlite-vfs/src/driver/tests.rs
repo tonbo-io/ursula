@@ -2199,15 +2199,30 @@ fn a_build_whose_snapshot_is_replaced_before_its_pack_read_gives_up_after_its_re
             break;
         }
         if !w.held.is_empty() {
-            // A later snapshot replaces the one being installed; retention stays.
+            // Two later snapshots replace the one being installed: the server keeps one snapshot
+            // behind its latest, so the second takes the installed one's packs; retention stays.
             installs += 1;
-            foreign_commit(&mut w.server, salt);
-            let bytes = w.server.frames(PATH).unwrap().to_vec();
-            publish_image(&mut w.server, last, &image_of(&bytes));
+            for salt in [salt, salt.wrapping_add(100)] {
+                foreign_commit(&mut w.server, salt);
+                let bytes = w.server.frames(PATH).unwrap().to_vec();
+                publish_image(&mut w.server, last, &image_of(&bytes));
+            }
             w.release_held();
         }
     }
-    let e = kind(result.expect("the open resolved"));
+    let e = kind(result.unwrap_or_else(|| {
+        let sent: Vec<_> = w
+            .sent
+            .iter()
+            .filter(|s| s.core == c)
+            .map(|s| (s.request.method, &s.request.target))
+            .collect();
+        panic!(
+            "the open never resolved: {installs} installs in {} ms, last requests {:?}",
+            w.now - started,
+            &sent[sent.len().saturating_sub(12)..]
+        )
+    }));
     assert!(
         matches!(*e, OpenError::StreamState(StreamState::Contradiction)),
         "{e}"
