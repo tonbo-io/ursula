@@ -339,12 +339,20 @@ fn the_spool_lives_in_the_given_directory_and_a_leftover_is_replaced() {
 struct HiddenSnapshot<'a> {
     world: &'a World,
     committed: Mutex<bool>,
+    /// Discards of staged parts sent after the commit.
+    discards: Mutex<u32>,
 }
 
 impl Transport for HiddenSnapshot<'_> {
     fn send(&self, request: &Request, attempt: Attempt) -> Exchange {
         if matches!(request.target, Target::Snapshot { .. }) && request.method == Method::Put {
             *self.committed.lock().unwrap() = true;
+        }
+        if request.method == Method::Delete
+            && request.target == Target::StagedParts
+            && *self.committed.lock().unwrap()
+        {
+            *self.discards.lock().unwrap() += 1;
         }
         if request.method == Method::Head && !*self.committed.lock().unwrap() {
             let mut raw = self.world.server.lock().unwrap().handle(PATH, request);
@@ -367,6 +375,7 @@ fn a_409_at_the_same_w_from_an_earlier_attempt_is_published() {
     let hidden = HiddenSnapshot {
         world: &world,
         committed: Mutex::new(false),
+        discards: Mutex::new(0),
     };
     let mut confirmed = Vec::new();
     let again = publish(
@@ -392,6 +401,11 @@ fn a_409_at_the_same_w_from_an_earlier_attempt_is_published() {
     assert_eq!(again.snapshot, earlier.snapshot);
     assert_eq!(confirmed, vec![earlier.snapshot]);
     assert_eq!(world.image(again.index.as_ref().unwrap()), source);
+    assert_eq!(
+        *hidden.discards.lock().unwrap(),
+        1,
+        "the refused commit's staged packs are discarded"
+    );
 }
 
 struct LostBatch<'a> {

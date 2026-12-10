@@ -571,13 +571,18 @@ pub(crate) fn publish_cached(
         &mut confirmed,
     );
     if result.is_err() {
-        let request = Request {
-            keys: remote.keys(),
-            ..Request::new(Method::Delete, Target::StagedParts)
-        };
-        let _discard = remote.send_until("parts discard", &request, Until::Attempts(1), transient);
+        discard_staged(remote);
     }
     result
+}
+
+/// Discards the packs this attempt staged and no commit consumed, once.
+fn discard_staged(remote: &Remote<'_>) {
+    let request = Request {
+        keys: remote.keys(),
+        ..Request::new(Method::Delete, Target::StagedParts)
+    };
+    let _discard = remote.send_until("parts discard", &request, Until::Attempts(1), transient);
 }
 
 fn publish_inner(
@@ -937,6 +942,9 @@ fn publish_inner(
                 });
             }
             confirmed(latest)?;
+            // This attempt's packs were staged and its commit refused: the earlier one's index
+            // names none of them.
+            discard_staged(remote);
             known.retain(|id, _size| earlier.packs.packs().contains(id));
             return Ok(Published {
                 outcome: Outcome::Published {
