@@ -824,9 +824,6 @@ impl Core {
                 reader.handle.retire_fills();
             }
             self.cancel_fills(binding);
-            if self.fill_disks_pending(binding) {
-                return false;
-            }
         }
         if retired && let Some(reader) = self.readers.remove(&binding) {
             reader.handle.release_root();
@@ -1528,7 +1525,7 @@ impl Core {
     }
 
     /// A timed-out demand leaves its dispatched disk job as a tombstone. It still occupies a
-    /// slot and keeps retirement waiting even after the Fill and its waiters are gone.
+    /// slot after the Fill and its waiters are gone.
     fn active_fills(&self, binding: BindingId) -> usize {
         self.fills
             .keys()
@@ -1551,30 +1548,15 @@ impl Core {
             .any(|owner| *owner == Owner::FillDisk(binding, segment))
     }
 
-    fn fill_disks_pending(&self, binding: BindingId) -> bool {
-        self.ios
-            .values()
-            .any(|owner| matches!(owner, Owner::FillDisk(id, _) if *id == binding))
-    }
-
     fn retire_now(&mut self, binding: BindingId, now_ms: u64) {
         if let Some(handle) = self.bindings.get(&binding).and_then(Binding::handle) {
             handle.retire_fills();
             handle.snapshots.snapper.stop();
         }
+        // Fenced: a fill disk job still out runs under the fill lock `retire_fills` took and
+        // refuses, so the root goes now and an open of the stream in this process can take it.
+        // Its result finds no binding and is dropped.
         self.cancel_fills(binding);
-        // Once fenced, the binding is a tombstone until its fill disks finish. Late network
-        // answers must not restart its replicator or take a reset path that releases the root.
-        if let Some(b) = self.bindings.get_mut(&binding) {
-            drop(b.replicator.on(Event::Stop, now_ms));
-            b.wake_at = None;
-            b.acks.flush_at = None;
-            b.unconnected = Unconnected::default();
-        }
-        if self.fill_disks_pending(binding) {
-            return;
-        }
-
         let Some(mut b) = self.bindings.remove(&binding) else {
             return;
         };
@@ -2011,22 +1993,6 @@ impl Core {
                     };
                     let step = fill.disk_done(result, now_ms);
                     self.fill_step((binding, segment), fill, step, now_ms, &mut ios);
-                }
-                // A retiring binding stays in the core, and holds the root, until every disk
-                // result is observed. A late job uses the old fill lock and must refuse.
-                if self
-                    .bindings
-                    .get(&binding)
-                    .and_then(Binding::handle)
-                    .is_some_and(|h| h.fills_retired())
-                {
-                    self.retire_now(binding, now_ms);
-                } else if self
-                    .readers
-                    .get(&binding)
-                    .is_some_and(|r| r.handle.fills_retired())
-                {
-                    self.retire_reader(binding);
                 }
             }
             None | Some(Owner::Replicator(..) | Owner::Rebuild(_) | Owner::Fill(..)) => {}

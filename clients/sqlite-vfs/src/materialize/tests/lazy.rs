@@ -1008,8 +1008,8 @@ fn later_segments_reuse_the_verified_index_without_a_head() {
     );
 }
 
-/// V4: retirement fences the old lock, cancels HTTP/rate waits, and drains disk jobs before
-/// releasing the root. Reopening the same generation and checkpointing cannot be overwritten by
+/// V4: retirement fences the old lock, cancels HTTP/rate waits, and releases the root without
+/// waiting for disk jobs, which refuse under the fence. Reopening the same generation and checkpointing cannot be overwritten by
 /// an old job, even when that job still holds a stale map where the new page is absent.
 #[test]
 fn retired_background_work_cannot_overwrite_a_reopened_generations_checkpoint() {
@@ -1086,18 +1086,17 @@ fn retired_background_work_cannot_overwrite_a_reopened_generations_checkpoint() 
         };
         assert!(core.retire_untaken(binding, now).is_empty());
         assert!(old.fills_retired());
+        assert!(
+            !old.holds_root(),
+            "retirement releases the root at once: an outstanding job refuses under the fence"
+        );
         if phase == "disk" {
-            assert!(
-                old.holds_root(),
-                "retirement waits for the outstanding disk result"
-            );
             let Io::Disk(disk) = held.take().expect("disk outstanding") else {
                 panic!("disk");
             };
             assert!(matches!(disk.job, DiskJob::Fill(_)));
             core.disk_done(disk.id, disk.job.run(), now);
         }
-        assert!(!old.holds_root());
         let root = Arc::new(
             Root::lock(
                 dir.path(),
@@ -1335,8 +1334,138 @@ fn a_background_owner_without_a_qualifying_snapshot_backs_off_between_attempts()
     assert_eq!(handle.reset(), None);
 }
 
+/// An owner closed with a fill disk job still out reopens in the same process at once: its
+/// retirement (settle, then retire) releases the root without waiting for the job, which then
+/// refuses under the fence and leaves the new binding alone.
+#[test]
+fn an_owner_closed_with_a_fill_disk_job_out_reopens_at_once() {
+    use crate::driver::DiskIo;
+    use crate::driver::DriverEvent;
+    use crate::driver::Holder;
+    use crate::driver::Io;
+    use crate::driver::OpenId;
+    use crate::driver::core::Core;
+    use crate::driver::disk::DiskDone;
+    use crate::driver::disk::DiskJob;
+
+    const URL: &str = "http://model/v1/stream/db";
+    let (mut server, image, offset) = source(65, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("owner-close-reopen");
+    let spec = || crate::open::OpenSpec {
+        url: URL.to_owned(),
+        dir: dir.path().to_owned(),
+        activation: crate::ids::Activation([1; 16]),
+        max_pending_bytes: 1 << 20,
+        max_request_bytes: None,
+        max_commit_bytes: crate::capture::DEFAULT_MAX_COMMIT_BYTES,
+        timeout_ms: 30_000,
+        access: crate::options::Access::Owner {
+            mode: crate::options::OwnerMode::Open { recreate: false },
+        },
+    };
+    // Runs the core's work against the server, keeping every fill disk job out.
+    let run = |core: &mut Core,
+               server: &mut ModelServer,
+               ios: Vec<Io>,
+               held: &mut Vec<DiskIo>,
+               now: u64| {
+        let mut ios = ios;
+        while let Some(io) = ios.pop() {
+            let next = match io {
+                Io::Http(http) => core.completed(
+                    http.id,
+                    server.handle(PATH, &http.request).received(&http.request),
+                    now,
+                ),
+                Io::Disk(disk) if matches!(disk.job, DiskJob::Fill(_)) => {
+                    held.push(disk);
+                    Vec::new()
+                }
+                Io::Disk(disk) => core.disk_done(disk.id, disk.job.run(), now),
+            };
+            ios.extend(next);
+        }
+    };
+    let open = |core: &mut Core,
+                server: &mut ModelServer,
+                held: &mut Vec<DiskIo>,
+                id: u64,
+                now: &mut u64| {
+        let ios = core.open(OpenId(id), spec(), *now);
+        run(core, server, ios, held, *now);
+        for _ in 0..1000 {
+            if let Some(result) = core.take_opened(OpenId(id)) {
+                return result;
+            }
+            *now = core.next_deadline().unwrap_or(*now + 100).max(*now + 1);
+            let ios = core.tick(*now);
+            run(core, server, ios, held, *now);
+        }
+        panic!("the open never resolved");
+    };
+
+    let mut core = Core::new([1; 32]);
+    let mut held = Vec::new();
+    let mut now = 0;
+    let bound = open(&mut core, &mut server, &mut held, 1, &mut now).unwrap();
+    assert!(bound.handle.connect(Holder::Host).is_some());
+    assert!(
+        bound.handle.fill.lock().unwrap().absent_pages() > 0,
+        "built lazily"
+    );
+    let (send, _recv) = std::sync::mpsc::channel();
+    let ios = core.fetch_page(
+        bound.binding,
+        Arc::clone(&bound.handle),
+        Arc::from(URL),
+        1,
+        send,
+        now,
+    );
+    run(&mut core, &mut server, ios, &mut held, now);
+    assert_eq!(held.len(), 1, "the fill's disk job is out");
+
+    // The last connection closes: the binding settles and retires with the job still out.
+    assert!(bound.handle.disconnect(Holder::Host), "the last connection");
+    let ios = core.retire(bound.binding, now);
+    run(&mut core, &mut server, ios, &mut held, now);
+    for _ in 0..100 {
+        if core
+            .events_since(0)
+            .0
+            .iter()
+            .any(|e| matches!(e, DriverEvent::Retired { binding } if *binding == bound.binding))
+        {
+            break;
+        }
+        now = core.next_deadline().unwrap_or(now + 100).max(now + 1);
+        let ios = core.tick(now);
+        run(&mut core, &mut server, ios, &mut held, now);
+    }
+    assert!(
+        core.events_since(0)
+            .0
+            .iter()
+            .any(|e| matches!(e, DriverEvent::Retired { binding } if *binding == bound.binding)),
+        "the binding retired with its fill disk job out"
+    );
+    assert!(!bound.handle.holds_root());
+    assert_eq!(held.len(), 1);
+
+    let reopened = open(&mut core, &mut server, &mut held, 2, &mut now)
+        .expect("a same-process reopen after a close is not in_use");
+    assert!(reopened.handle.holds_root());
+    let disk = held.remove(0);
+    let done = disk.job.run();
+    assert!(matches!(&done, DiskDone::Filled(Err(FetchError::Retired))));
+    assert!(core.disk_done(disk.id, done, now).is_empty());
+    assert_eq!(reopened.handle.reset(), None);
+    assert!(reopened.handle.holds_root());
+}
+
 /// V4 also covers a disk job whose demand Fill no longer exists: the deadline drops the Fill,
-/// but the disk tombstone survives cancellation and keeps retirement/root release waiting.
+/// the disk tombstone survives cancellation, and once retired the job refuses to write.
 #[test]
 fn a_timed_out_demand_disk_job_cannot_write_after_its_binding_retires() {
     use crate::driver::BindingId;
@@ -1415,8 +1544,8 @@ fn a_timed_out_demand_disk_job_cannot_write_after_its_binding_retires() {
     assert!(core.retire_untaken(binding, 30_002).is_empty());
     assert!(handle.fills_retired());
     assert!(
-        handle.holds_root(),
-        "retirement still sees the orphan disk job"
+        !handle.holds_root(),
+        "retirement does not wait for the orphan disk job"
     );
     let done = disk.job.run();
     assert!(matches!(&done, DiskDone::Filled(Err(FetchError::Retired))));
@@ -1435,9 +1564,5 @@ fn a_timed_out_demand_disk_job_cannot_write_after_its_binding_retires() {
             .unwrap()
             .is_present(65)
     );
-    core.disk_done(disk.id, done, 30_003);
-    assert!(
-        !handle.holds_root(),
-        "only the disk completion releases the retired root"
-    );
+    assert!(core.disk_done(disk.id, done, 30_003).is_empty());
 }
