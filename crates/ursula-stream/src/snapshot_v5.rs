@@ -267,8 +267,8 @@ mod tests {
         assert!(matches!(
             machine.apply(StreamCommand::CreateStream {
                 stream_id: BucketStreamId::new("tenant", "orders"),
-                content_type: "application/json".to_owned(),
-                initial_payload: Bytes::from_static(b"{\"id\":1}"),
+                content_type: "application/octet-stream".to_owned(),
+                initial_payload: Bytes::from_static(b"0.11 bytes"),
                 close_after: false,
                 stream_seq: None,
                 stream_ttl_seconds: None,
