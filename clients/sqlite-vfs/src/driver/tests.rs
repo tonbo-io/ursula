@@ -1165,6 +1165,11 @@ fn highest_claim(bytes: &[u8]) -> Epoch {
 fn snapshot_as(server: &mut ModelServer, last: CommitId) {
     let bytes = server.frames(PATH).unwrap().to_vec();
     let tail = publish_image(server, last, &image_of(&bytes));
+    retain_at(server, tail);
+}
+
+/// Moves the stream's retention up to `offset`.
+fn retain_at(server: &mut ModelServer, offset: ursula_headers::Offset) {
     let keys = ursula_headers::ProducerRequestHeaders {
         producer: None,
         precondition: Some(ursula_headers::IncarnationPrecondition {
@@ -1173,7 +1178,7 @@ fn snapshot_as(server: &mut ModelServer, last: CommitId) {
     };
     let retain = Request {
         keys,
-        ..Request::new(Method::Put, Target::Retention { offset: tail })
+        ..Request::new(Method::Put, Target::Retention { offset })
     };
     assert_eq!(server.handle(PATH, &retain).status, 204);
 }
@@ -1181,6 +1186,22 @@ fn snapshot_as(server: &mut ModelServer, last: CommitId) {
 /// Publishes a real `USS4` snapshot of `image` at the stream's tail, whose last commit is `last`:
 /// the tail.
 fn publish_image(server: &mut ModelServer, last: CommitId, image: &[u8]) -> ursula_headers::Offset {
+    publish_pages(
+        server,
+        last,
+        (image.len() / crate::codec::PAGE) as u32,
+        |first, count| image[first as usize * 4096..(first + count) as usize * 4096].to_vec(),
+    )
+}
+
+/// Publishes a real `USS4` snapshot of `pages` pages at the stream's tail, whose last commit is
+/// `last`, reading them through `read` (the first page's index and the count): the tail.
+fn publish_pages(
+    server: &mut ModelServer,
+    last: CommitId,
+    pages: u32,
+    mut read: impl FnMut(u32, u32) -> Vec<u8>,
+) -> ursula_headers::Offset {
     let bytes = server.frames(PATH).unwrap().to_vec();
     let tail = ursula_headers::Offset::from_u64(bytes.len() as u64);
     let fields = crate::codec::snapshot::SnapshotFields {
@@ -1208,10 +1229,10 @@ fn publish_image(server: &mut ModelServer, last: CommitId, image: &[u8]) -> ursu
         },
         spool.path(),
         fields,
-        (image.len() / crate::codec::PAGE) as u32,
+        pages,
         None,
         u64::MAX,
-        |first, count| Ok(image[first as usize * 4096..(first + count) as usize * 4096].to_vec()),
+        |first, count| Ok(read(first, count)),
         || Ok(()),
         |_snapshot| Ok(()),
     )
@@ -1561,45 +1582,62 @@ fn foreign_commit(server: &mut ModelServer, salt: u8) {
     server.foreign_append(PATH, &frame).unwrap();
 }
 
-/// Appends a commit of another writer of `pages` pages that do not compress, so a snapshot of it
-/// spans that many 4 KiB chunks and more.
-fn incompressible_commit(server: &mut ModelServer, pages: u32) {
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    let mut page = |pgno: u32| {
-        let mut page = Box::new([0u8; 4096]);
-        for byte in page.iter_mut() {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            *byte = state as u8;
-        }
-        if pgno == 1 { sqlite(page) } else { page }
-    };
-    let frame = frame::encode_commit(
-        CommitId {
-            lineage: crate::ids::Lineage([0x6d; 16]),
-            position: Position(1),
-        },
-        &CommitRecord {
-            db_pages_after: pages,
-            pages: (1..=pages).map(|p| (p, page(p))).collect(),
-        },
-    )
-    .unwrap();
-    server.foreign_append(PATH, &frame).unwrap();
-}
+/// The pages of the snapshot [`indexed_snapshot`] publishes: 1024 segments of 64 pages, so its
+/// `USS4` index spans six 4 KiB reads, a first one and a split of more sub-ranges than workers.
+const INDEXED_PAGES: u32 = 1024 * 64;
 
-/// A stream whose latest snapshot (retention at it) spans five 4 KiB chunks and more, and a frame
-/// after it: the image a fresh build must end with.
-fn chunked_snapshot(w: &mut World, owner_dir: &Path) -> Vec<u8> {
+/// A stream whose latest snapshot (retention at it) is a `USS4` index of [`INDEXED_PAGES`] pages,
+/// all zero but page 1, and a one-page commit after it: the image a fresh build must end with.
+fn indexed_snapshot(w: &mut World, owner_dir: &Path) -> Vec<u8> {
     let a = w.core();
     let bound = w.open(a, spec(owner_dir, 1));
     w.retire(a, &bound);
     drop(bound);
-    incompressible_commit(&mut w.server, 5);
-    snapshot_and_retain(&mut w.server);
+    let last = CommitId {
+        lineage: crate::ids::Lineage([0x6d; 16]),
+        position: Position(1),
+    };
+    let page_one = sqlite(Box::new([0x5a; 4096]));
+    let commit = frame::encode_commit(last, &CommitRecord {
+        db_pages_after: INDEXED_PAGES,
+        pages: vec![(1, page_one.clone())],
+    })
+    .unwrap();
+    w.server.foreign_append(PATH, &commit).unwrap();
+    let tail = publish_pages(&mut w.server, last, INDEXED_PAGES, |first, count| {
+        let mut pages = vec![0; count as usize * 4096];
+        if first == 0 && count > 0 {
+            pages[..4096].copy_from_slice(&page_one[..]);
+        }
+        pages
+    });
+    retain_at(&mut w.server, tail);
     foreign_commit(&mut w.server, 7);
-    image_of(w.server.frames(PATH).unwrap())
+    sqlite(Box::new([7; 4096])).to_vec()
+}
+
+/// The latest snapshot's whole index, as a layer that ignores `Range` answers it.
+fn snapshot_index(server: &mut ModelServer) -> Vec<u8> {
+    let head = Request::new(Method::Head, Target::Stream);
+    let Ok(crate::wire::Typed::Head {
+        stream: Some(stream),
+        ..
+    }) = server.handle(PATH, &head).parse(&head).typed
+    else {
+        panic!("no stream");
+    };
+    let snapshot = stream.snapshot().expect("a snapshot");
+    let request = Request::snapshot_read(
+        snapshot.offset,
+        server.token(PATH).unwrap(),
+        crate::wire::SnapshotPart::Chunk {
+            first: 0,
+            last: u64::MAX - 1,
+        },
+    );
+    let answer = server.handle(PATH, &request).parse(&request);
+    assert_eq!(answer.status, 206);
+    answer.body.to_vec()
 }
 
 /// The ranges of the snapshot reads `core` sent.
@@ -1638,13 +1676,14 @@ impl Transport for SnapshotReads {
     }
 }
 
-// A split build and an unsplit build install the same image. The real runtime exercises scoped
-// fan-out against the model's mutex, with more sub-ranges than workers and a final short range.
+// A split build and an unsplit build read the same index and install the same image. The real
+// runtime exercises scoped fan-out against the model's mutex, with more sub-ranges than workers
+// and a final short range.
 #[test]
 fn split_and_unsplit_snapshot_downloads_install_the_same_database() {
     let owner = TempDir::new("driver-split-owner");
     let mut w = World::new();
-    let expected = chunked_snapshot(&mut w, owner.path());
+    let expected = indexed_snapshot(&mut w, owner.path());
     let server = Arc::new(Mutex::new(w.server));
     for limit in [4096, 32 << 20] {
         let dir = TempDir::new("driver-split-runtime");
@@ -1721,7 +1760,7 @@ fn a_nonconforming_split_answer_uses_retry_or_restart() {
         let dir = TempDir::new("driver-chunk-mismatch");
         let owner = TempDir::new("driver-chunk-mismatch-owner");
         let mut w = World::new();
-        let expected = chunked_snapshot(&mut w, owner.path());
+        let expected = indexed_snapshot(&mut w, owner.path());
         let mut broken = false;
         w.rewrite = Some(Box::new(move |request, answer| {
             if broken || answer.status != 206 {
@@ -1794,30 +1833,41 @@ fn a_nonconforming_split_answer_uses_retry_or_restart() {
     }
 }
 
-// An unsplit read can install a whole body. If a layer starts ignoring Range after support was
-// proved, several oversized sub-answers remain bounded and Lost, then one unsplit retry installs
-// the whole body. A lying 206 with excess bytes is also bounded before the split can merge.
+// An unsplit read can install a whole index. If a layer starts ignoring Range on snapshot reads
+// after support was proved, several oversized sub-answers remain bounded and Lost, then one
+// unsplit retry installs the whole index. A lying 206 with excess bytes is also bounded before
+// the split can merge.
 #[test]
 fn a_whole_body_answer_to_a_ranged_read_installs_it() {
     for (after_first, partial_status) in [(false, 200), (true, 200), (true, 206)] {
         let dir = TempDir::new("driver-chunk-ignored");
         let owner = TempDir::new("driver-chunk-ignored-owner");
         let mut w = World::new();
-        let expected = chunked_snapshot(&mut w, owner.path());
+        let expected = indexed_snapshot(&mut w, owner.path());
+        let whole = snapshot_index(&mut w.server);
         let spec = chunked_spec(&mut w, dir.path());
         let mut limits = w.server.limits();
         limits.max_snapshot_bytes = Some(1 << 30);
         w.server.set_limits(limits);
         let oversized = Rc::new(Cell::new(0));
         let observed = Rc::clone(&oversized);
+        let ignoring = Rc::new(Cell::new(!after_first));
+        let ignores = Rc::clone(&ignoring);
         w.rewrite = Some(Box::new(move |request, raw| {
+            // The layer answers a snapshot read with the whole index; pack reads keep their range.
+            if !ignores.get()
+                || raw.status != 206
+                || request.method != Method::Get
+                || !matches!(request.target, Target::Snapshot { .. })
+            {
+                return;
+            }
+            raw.status = 200;
+            raw.headers.retain(|(name, _)| *name != "content-range");
+            raw.body = whole.clone();
             let Some(limit) = request.answer_limit() else {
                 return;
             };
-            assert_eq!(
-                raw.status, 200,
-                "every split sub-request gets the whole body"
-            );
             assert!(raw.body.len() as u64 > limit);
             if partial_status == 206 {
                 raw.status = 206;
@@ -1855,12 +1905,6 @@ fn a_whole_body_answer_to_a_ranged_read_installs_it() {
         let open = OpenId(w.id());
         if after_first {
             w.hold = Some(|job| matches!(job, DiskJob::Download { .. }));
-        } else {
-            w.server.inject(Scripted {
-                method: Some(Method::Get),
-                fault: Fault::IgnoreRange,
-                times: u32::MAX,
-            });
         }
         let now = w.now;
         let ios = w.c(c).open(open, spec, now);
@@ -1868,11 +1912,7 @@ fn a_whole_body_answer_to_a_ranged_read_installs_it() {
         if after_first {
             w.deliver();
             assert_eq!(w.held.len(), 1, "the first answer proved ranges");
-            w.server.inject(Scripted {
-                method: Some(Method::Get),
-                fault: Fault::IgnoreRange,
-                times: u32::MAX,
-            });
+            ignoring.set(true);
             w.release_held();
         }
         w.run_for(1_000);
@@ -1916,7 +1956,7 @@ fn a_lost_snapshot_read_retries_unsplit_with_the_whole_body_allowance() {
         let dir = TempDir::new("driver-chunk-retried");
         let owner = TempDir::new("driver-chunk-retried-owner");
         let mut w = World::new();
-        let expected = chunked_snapshot(&mut w, owner.path());
+        let expected = indexed_snapshot(&mut w, owner.path());
         let spec = chunked_spec(&mut w, dir.path());
         let mut limits = w.server.limits();
         limits.max_snapshot_bytes = Some(1 << 30);
@@ -1982,7 +2022,7 @@ fn a_416_on_every_chunk_ends_the_build_after_its_rechecks() {
     let dir = TempDir::new("driver-chunk-416");
     let owner = TempDir::new("driver-chunk-416-owner");
     let mut w = World::new();
-    chunked_snapshot(&mut w, owner.path());
+    indexed_snapshot(&mut w, owner.path());
     let spec = chunked_spec(&mut w, dir.path());
     w.rewrite = Some(Box::new(|request, answer| {
         if request.method == Method::Get && matches!(request.target, Target::Snapshot { .. }) {
@@ -2064,7 +2104,10 @@ fn a_build_that_keeps_meeting_410s_gives_up_after_its_restarts() {
     let mut installs = 0;
     let mut result = None;
     for salt in 10..200u8 {
-        w.hold = Some(|job| matches!(job, DiskJob::Download { .. }));
+        // The download of page 1's segment, after its pack read and before the tail's.
+        w.hold = Some(
+            |job| matches!(job, DiskJob::Download { bytes, .. } if !bytes.starts_with(b"USS4")),
+        );
         w.run_for(100);
         if let Some(r) = w.c(c).take_opened(open) {
             result = Some(r);
@@ -2080,7 +2123,19 @@ fn a_build_that_keeps_meeting_410s_gives_up_after_its_restarts() {
             w.release_held();
         }
     }
-    let e = kind(result.expect("the open resolved"));
+    let e = kind(result.unwrap_or_else(|| {
+        let sent: Vec<_> = w
+            .sent
+            .iter()
+            .filter(|s| s.core == c)
+            .map(|s| (s.request.method, &s.request.target))
+            .collect();
+        panic!(
+            "the open never resolved: {installs} installs in {} ms, last requests {:?}",
+            w.now - started,
+            &sent[sent.len().saturating_sub(12)..]
+        )
+    }));
     assert!(
         matches!(
             *e,
