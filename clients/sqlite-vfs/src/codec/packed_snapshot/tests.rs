@@ -110,3 +110,13 @@ proptest! {
         prop_assert_eq!(Index::decode(&index.encode().unwrap()).unwrap(), index);
     }
 }
+
+#[test]
+fn the_reconcile_prefix_refuses_uss3_in_the_012_line() {
+    let mut prefix = sample(1).encode().unwrap();
+    prefix[..4].copy_from_slice(b"USS3");
+    assert!(matches!(
+        crate::codec::snapshot::read_prefix(&prefix),
+        Err(crate::codec::snapshot::SnapshotError::Magic { .. })
+    ));
+}

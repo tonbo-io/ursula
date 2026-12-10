@@ -218,6 +218,8 @@ pub struct StreamHead {
     max_request_bytes: u64,
     max_snapshot_bytes: Option<u64>,
     max_packed_snapshot_bytes: Option<u64>,
+    max_pending_packs: Option<u64>,
+    max_pending_pack_bytes: Option<u64>,
 }
 
 impl StreamHead {
@@ -245,6 +247,8 @@ impl StreamHead {
             max_request_bytes,
             max_snapshot_bytes: None,
             max_packed_snapshot_bytes: None,
+            max_pending_packs: None,
+            max_pending_pack_bytes: None,
         })
     }
 
@@ -282,6 +286,26 @@ impl StreamHead {
     ) -> Self {
         self.max_packed_snapshot_bytes = max_packed_snapshot_bytes;
         self
+    }
+
+    /// Pending-pack bounds advertised by a packed-snapshot server.
+    #[must_use]
+    pub const fn with_pending_pack_limits(
+        mut self,
+        packs: Option<u64>,
+        bytes: Option<u64>,
+    ) -> Self {
+        self.max_pending_packs = packs;
+        self.max_pending_pack_bytes = bytes;
+        self
+    }
+
+    pub const fn max_pending_packs(&self) -> Option<u64> {
+        self.max_pending_packs
+    }
+
+    pub const fn max_pending_pack_bytes(&self) -> Option<u64> {
+        self.max_pending_pack_bytes
     }
 
     /// The history the stream began from. The inherited offset must be at
@@ -363,6 +387,8 @@ impl StreamHead {
             max_request,
             max_snapshot,
             max_packed,
+            pending_packs,
+            pending_bytes,
         ] = fields::collect(headers, [
             names::STREAM_INCARNATION,
             names::STREAM_NEXT_OFFSET,
@@ -375,6 +401,8 @@ impl StreamHead {
             names::URSULA_MAX_REQUEST_BYTES,
             names::URSULA_MAX_SNAPSHOT_BYTES,
             names::URSULA_MAX_PACKED_SNAPSHOT_BYTES,
+            names::URSULA_MAX_PENDING_PACKS,
+            names::URSULA_MAX_PENDING_PACK_BYTES,
         ])?;
         let inherited = fields::pair(
             (
@@ -418,6 +446,10 @@ impl StreamHead {
             names::URSULA_MAX_PACKED_SNAPSHOT_BYTES,
             max_packed,
         )?)
+        .with_pending_pack_limits(
+            fields::decimal(names::URSULA_MAX_PENDING_PACKS, pending_packs)?,
+            fields::decimal(names::URSULA_MAX_PENDING_PACK_BYTES, pending_bytes)?,
+        )
         .with_inherited(inherited)
     }
 
@@ -460,6 +492,17 @@ impl StreamHead {
                 names::URSULA_MAX_PACKED_SNAPSHOT_BYTES,
                 &max_packed_snapshot_bytes.to_string(),
             );
+        }
+        for (name, value) in [
+            (names::URSULA_MAX_PENDING_PACKS, self.max_pending_packs),
+            (
+                names::URSULA_MAX_PENDING_PACK_BYTES,
+                self.max_pending_pack_bytes,
+            ),
+        ] {
+            if let Some(value) = value {
+                emit(name, &value.to_string());
+            }
         }
     }
 }
@@ -668,6 +711,7 @@ mod tests {
             .unwrap()
             .with_max_snapshot_bytes(Some(1_073_741_824))
             .with_max_packed_snapshot_bytes(Some(25_769_803_776))
+            .with_pending_pack_limits(Some(4096), Some(25_769_803_776))
             .with_inherited(Some(Inherited {
                 previous_incarnation: token(4_503_599_627_370_496),
                 offset: offset(6000),

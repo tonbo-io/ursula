@@ -656,6 +656,10 @@ impl ModelServer {
         .with_inherited(stream.inherited(self.history))
         .expect("the inherited offset is at most the tail, under another token");
         head.with_max_packed_snapshot_bytes(Some(self.packed_limit()))
+            .with_pending_pack_limits(
+                Some(ursula_headers::MAX_PENDING_PACKS),
+                Some(self.packed_limit()),
+            )
             .render(answer.emit());
         answer.header(CONTENT_TYPE, stream.content_type.clone());
         answer

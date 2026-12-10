@@ -538,71 +538,23 @@ Tests: `replicator/tests/world.rs` `the_replicator_keeps_its_properties_against_
 
 ### Snapshots
 
-A snapshot is due when the frame bytes acknowledged since the latest one exceed `max(database
-size, 8 MiB)`. The snapshot thread:
+A snapshot is due when acknowledged frame bytes since the last snapshot exceed `max(8 MiB, min(new, 64 MiB))`, where `new` estimates dirty compressed segment bytes from the last published index, falling back to uncompressed segment sizes. `URSULA_VFS_SNAPSHOT_DUE_BYTES` overrides this threshold for tests. The constants await the runner measurements; this rule bounds the replay tail independently of database size.
 
-1. Opens its private connection through the `ursula` VFS and checkpoints passively.
-2. Opens the window once no logged commit is undecided and no other connection checkpoints
-   (commit points wait while it is open, at most a second).
-3. Takes `k`, the last logged commit, and asks the replicator for a batch ending exactly at `k`.
-4. Checkpoints every frame, begins a read that sees exactly `k` and closes the window.
-5. Copies the pages into a temp file 256 pages at a time, fsyncs the db and appends BASE(`k`).
-6. Waits for `k`'s acknowledgement, whose receipt names `W`, fsyncs ACK(`k`, `W`) before the
-   publish, and writes the `USS3` body to a temp file while its digest is computed.
-7. Publishes, keyed by `(W, digest)`: a body of at most `L` in one `PUT {stream}/snapshot/{W}`, a
-   larger one in parts when HEAD's `Ursula-Max-Snapshot-Bytes` holds it in at most 4096 parts of
-   size `L`.
-8. Moves retention to the snapshot the stream held before, one behind, monotonic, after the `204`.
+The snapshot thread checkpoints, opens the commit window at `k`, asks the driver for its exact batch boundary, and opens a private read transaction at `k`. It captures the page map before releasing the window. The db and map are synced before BASE(`k`); ACK(`k`, `W`) is synced before publication. Dirty segments are read through the private connection's `xRead`, which fills absent pages through the driver. Encoded segments spill to a private temporary file; memory holds one segment and an output pack, rather than a full database image.
 
-`USS3` is a 56-byte header (`"USS3" | u64 W | u64 highest epoch claimed before W | [16] lineage |
-u64 last position | u32 pages | u32 crc32c(image) | u32 crc32c(header)`) that verifies on its own,
-then the zstd image. ACK(`k`, `W`) is durable first, so the owner's own snapshot never runs ahead
-of the durable acknowledged position the `410` rule compares with.
+The snapshot body is a `USS4` index: a 56-byte independently checksummed prefix, a 64-page segment declaration, segment entries and the server's `UPKL` pack trailer. Each segment is one content-sized, checksummed zstd frame with a window of at most 2²². Its entry carries the pack slot, byte offset, length, page count and crc32c. Production opens and the `410` prefix reader accept only USS4. The legacy full-image encoder remains available to its wire-format tests.
 
-- **Parts.** Each part is staged with `POST {stream}/snapshot/{W}/parts` and answered `201` with a
-  part id the server mints. A part whose answer was lost is staged again under a new id. The
-  commit `PUT {stream}/snapshot/{W}` carries `Stream-Snapshot-Parts` and the digest and lists its
-  ids. A `400` stages every part again once. A `429` to a part is the stream's staged-parts limit:
-  the attempt discards the stream's staged parts (`DELETE {stream}/snapshot/parts`) and fails as
-  transient. An attempt that fails before its commit is decided discards them too, once, best
-  effort. Nothing of a staging survives the attempt.
-- **Answers.** Only a `204` naming `W` and the digest, or a `409` naming them as the latest,
-  confirms. A commit whose answer is lost or retryable (a timeout, `502`, `503`) is repeated
-  unchanged for up to 30 minutes, and its answer head may take its parts' copy longer (see
-  Transport). A `409` with a later offset means superseded. One at `W` with another digest stops
-  snapshots (`stream_state`).
-- **Not published.** A body above `Ursula-Max-Snapshot-Bytes`, or above `L` on a server without a
-  cold store (parts answered `501`), is not published, and status reports `snapshot.error`.
-- **Failures** wait before the next attempt from 100 ms, doubling, up to five minutes, or an hour
-  when the body is too large. An attempt a `401` failed starts again at once when the bearer token
-  changes ([Transport](#transport)). Requests carry the binding's current token, so snapshots go on
-  after a re-key.
-- **Builds** read the first snapshot range at HEAD's request limit, clamped between 4 KiB and 32 MiB. After an answer proves ranges and names the total, each next machine read covers up to 32 MiB, fetched as request-limit-sized sub-ranges with at most four in flight. The machine keeps one read in flight and writes each chunk before requesting the next. Sub-answers merge only when every answer is a contiguous `206` naming the same total, snapshot offset and digest, stream incarnation and ETag; the merged body covers their union and keeps the first answer's other headers. Each split sub-answer buffers at most its range length: a whole-body `200` or an answer for another range is lost without reading the body, and an overflowing `206` is lost after a one-byte stack probe beyond the bound. Only the unsplit path can buffer a whole snapshot body. Other non-conforming answers go back to the machine, or the attempt is lost if any sub-request got no answer (`NotSent` only when all were unsent). A retry stays a single request sized from HEAD's limit and waits for a whole snapshot body, so a server that strips `Range` still works. A chunk that does not continue the download restarts the build; the streamed digest check is unchanged.
+A page-map reference `R` names the token, snapshot and log position whose image equalled the generation's state. Reuse requires the current token, `W_R ≤ W_B ≤ W`, a reference position at or before `k`, and a checked latest USS4 index `B`. A segment is rewritten when its `last_written` is later than the reference, its page count differs, or compaction selects its pack. A missing or invalid reference rewrites every segment. Size-change tracking, main-db writes and durable map replay use the generation's F2 and fill-lock path.
 
-Tests:
+Compaction counts each kept pack's physical size from a one-byte ranged read's `Content-Range`, including dead suffix bytes. It rewrites live segments in packs less than half full, then the smallest packs to repay at least twice the bytes this publish leaves dead in kept packs and to reduce the pack count toward `2 · ceil(live / 8 MiB) + 16`. Packs are assembled in index order near 8 MiB, reduced to fit the advertised request, batch and pending-byte bounds. Every part and control manifest fits the request limit. Conservative manifest sizing uses the protocol's 64-byte part-id maximum.
 
-- Boundaries and the ACK: `driver/tests.rs`
-  `a_boundary_seals_a_batch_ending_at_k_and_hands_back_its_receipt_end`,
-  `a_410_with_our_lineages_snapshot_past_the_durable_ack_rebuilds`.
-- Publishing: `driver/tests.rs`
-  `publishes_keep_retention_one_snapshot_behind_and_refuse_bodies_above_the_limit`,
-  `a_body_above_the_request_limit_publishes_in_parts`,
-  `a_part_whose_answer_is_lost_is_staged_again_under_a_new_id`,
-  `a_commit_is_repeated_until_a_definite_answer`,
-  `a_commit_answered_400_stages_its_parts_again_once`,
-  `a_part_past_the_staged_limit_discards_the_parts_and_a_later_attempt_publishes`,
-  `a_publish_behind_a_later_snapshot_is_superseded`,
-  `snapshots_publish_under_the_new_token_and_a_stale_token_is_transient`, and `test/core.e2e.ts`
-  "publishes snapshots, keeps retention one behind, and a fresh directory builds from the latest",
-  "publishes a snapshot body above the request limit in parts with a cold store, and reports it in
-  snapshot.error without one".
-- Backoff: `snapshotter.rs` `failures_double_the_wait_up_to_their_kinds_limit`,
-  `a_failure_holds_the_next_attempt_back_until_its_wait_ends_or_the_database_shrinks`,
-  `a_token_change_brings_an_attempt_a_401_failed_forward`.
-- Ranged builds: `driver/tests.rs` `split_and_unsplit_snapshot_downloads_install_the_same_database`, `a_nonconforming_split_answer_uses_retry_or_restart`, `a_whole_body_answer_to_a_ranged_read_installs_it`, `a_lost_snapshot_read_retries_unsplit_with_the_whole_body_allowance` and `a_416_on_every_chunk_ends_the_build_after_its_rechecks`.
-- The body: `codec/snapshot/tests.rs` `every_header_bit_flip_is_refused`,
-  `a_streamed_body_checks_its_digest_header_and_offset`, and `codec/vectors/mod.rs`
-  `the_snapshot_header_is_frozen`.
+A batch stages one output pack and is keyed by fresh random 16-byte hex. Its receipt supplies the only new logical pack id the index may name. Batch and packed-commit requests repeat unchanged after unknown outcomes or retryable `503` answers, honoring `Retry-After`, for at most 30 minutes. A `400` restages once. `409 consumed` abandons the publish and restarts with new parts and keys after any requested wait. `412` takes the history path; each `413` retains its named request, snapshot, packed-snapshot or pending-pack bound. A stale base re-reads HEAD on the next attempt. A later offset supersedes this boundary; another snapshot at this offset conflicts. If HEAD already names this exact boundary after a crash following `204`, its checked index restores the local reference without minting new packs at the same offset.
+
+Before committing, the writer checks that every trailer id belongs to the checked base or this attempt's receipts, removes unused packs and rechecks HEAD. The server checks membership and the base again at apply. Only a confirmed publication moves the live map's reference to `k`; the map is atomically written and fsynced before retention moves one snapshot behind. A crash before that write preserves the older reference and a conservative dirty superset. Pending packs from abandoned publications expire on the server.
+
+HEAD supplies request, batch, packed-snapshot, pending-pack count and pending-pack byte bounds. A capacity refusal leaves the database usable and its tail growing, and status reports the failure with the existing backoff. Imports publish their first index and packs through the same writer, with or without a cold store.
+
+Tests in `snapshotter/packed/tests.rs` pin V3 across reuse, shrink/regrowth, invalid references and a crash before reference movement, P2/P5 pack membership and batch retries, physical-size compaction, typed refusals and request bounds. The USS4/UPM1 codec vectors pin the wire formats. The runner size benchmark owns the M1–M7 performance evidence; these tests make no size-promise claim.
 
 ### Transport
 
@@ -2040,7 +1992,7 @@ file the first snapshot of a new stream, page for page:
 3. The create, then a claim of epoch 1 with the reserved import activation (`ursula-import-v1`),
    resent unchanged until a definite answer. Its receipt must start at offset 0. Its end is `W`,
    above 0, since builds skip a snapshot at offset 0, and the first open then claims above epoch 1.
-4. The `USS3` body at `W`, epoch 1, a fresh lineage, position 0.
+4. The `USS4` index and packs at `W`, epoch 1, a fresh lineage, position 0.
 5. A HEAD naming the tail `W`, the publish of [Snapshots](#snapshots) (one `PUT`, or parts with a
    cold store, otherwise refused naming the limit), then a HEAD again. The import is done only on
    a `204` naming `(W, digest)` and a HEAD naming that snapshot with the tail still at `W`. Bytes
@@ -2476,7 +2428,7 @@ runs every e2e suite against one real node with an in-memory cold store and agai
 | | format |
 | --- | --- |
 | stream frames | `USQ2` ([Frames](#frames)), and the reserved import activation `ursula-import-v1` ([Import](#import)) |
-| snapshot bodies | `USS3` ([Snapshots](#snapshots)), digest BLAKE3 of the length-prefixed content type and the body |
+| snapshot bodies | `USS4` ([Snapshots](#snapshots)), digest BLAKE3 of the length-prefixed content type and the body |
 | local state | generation directories ([Layout](#layout)), `USL1` log segments ([Log](#log)), the page-1 marker ([Marker](#marker)), `db-uwal`, `manifest.json` |
 | host directory | `dir-<key>` records, the JSON of `ursula-vfs-host inspect`, and the JSON of `ursula-vfs-host prune`, whose keys and their order are fixed within its `v` ([Hosts](#hosts)) |
 | producer | `Producer-Id: sqlite-ursula-vfs/2`, `Producer-Digest`, receipt contiguity |

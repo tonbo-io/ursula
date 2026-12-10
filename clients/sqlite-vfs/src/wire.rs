@@ -356,6 +356,7 @@ impl Request {
             (Method::Put, Target::Stream) => Some(WriteKind::Create),
             // A snapshot publish or a parts commit.
             (Method::Put, Target::Snapshot { .. }) => Some(WriteKind::Publish),
+            (Method::Put, Target::PackBatch) => Some(WriteKind::PackBatch),
             (Method::Post, Target::SnapshotParts { .. }) => Some(WriteKind::PartStage),
             (Method::Delete, Target::StagedParts) => Some(WriteKind::PartsDiscard),
             (Method::Put, Target::Retention { .. }) => Some(WriteKind::Retention),
@@ -393,10 +394,20 @@ impl Request {
     /// the same allowance to its own base, which stays below the VFS's, so the VFS waits longer
     /// than a gateway in front of the node.
     pub(crate) fn answer_wait(&self) -> Duration {
-        ursula_headers::answer_allowance(
-            u64::try_from(self.body.len()).unwrap_or(u64::MAX),
-            self.parts.as_ref().map(|commit| commit.parts),
-        )
+        let count = if self.packed.is_some() {
+            ursula_headers::IndexManifest::parse(&self.body)
+                .ok()
+                .map(|manifest| manifest.parts().count())
+        } else if self.pack_batch.is_some() {
+            ursula_headers::PackBatchManifest::parse(&self.body)
+                .ok()
+                .and_then(|manifest| {
+                    ursula_headers::PartCount::try_from(manifest.parts().count()).ok()
+                })
+        } else {
+            self.parts.as_ref().map(|commit| commit.parts)
+        };
+        ursula_headers::answer_allowance(u64::try_from(self.body.len()).unwrap_or(u64::MAX), count)
     }
 
     /// A read from `from`, expecting up to `answer_bytes` (the read's chunk) in the answer.
@@ -531,6 +542,11 @@ pub(crate) enum Typed {
     /// `413`, with the limit it applied when a layer that implements the size refusals
     /// (extensions: Server Metadata) sent it.
     TooLarge(Option<SizeLimit>),
+    PendingPacksFull(ursula_headers::PendingPacksLimit),
+    PackBatchConsumed(ursula_headers::PackBatchConsumed),
+    PacksStaged {
+        incarnation: Incarnation,
+    },
     /// `307` or `503` of a node that does not lead the stream's group.
     Routing(RoutingAnswer),
     /// A `HEAD`: the server's identity on every answer (extensions: Server Metadata), and the
@@ -541,7 +557,9 @@ pub(crate) enum Typed {
         stream: Option<StreamHead>,
     },
     /// `201` or `200` to a create: the stream exists with this token.
-    Created { incarnation: Incarnation },
+    Created {
+        incarnation: Incarnation,
+    },
     /// `204` or `409` to a snapshot publish or a parts commit.
     Snapshot(SnapshotPublishAnswer),
     /// `201` to a part staged: its id.
@@ -566,7 +584,9 @@ pub(crate) enum Typed {
     /// read and on the `404` of a snapshot that is not the latest, and none when no stream exists
     /// (extensions: Snapshot Metadata on HEAD and Stream Incarnation). These come before the
     /// `412`, so a token other than the request's means the read went to another history.
-    ReadRefused { incarnation: Option<Incarnation> },
+    ReadRefused {
+        incarnation: Option<Incarnation>,
+    },
     /// `200` to a read: the bytes in the body end at `next`.
     Read {
         next: Offset,
@@ -574,7 +594,9 @@ pub(crate) enum Typed {
         closed: bool,
     },
     /// `204` to a retention request: the stream retains from `offset` on.
-    Retained { offset: Offset },
+    Retained {
+        offset: Offset,
+    },
 }
 
 /// An answer, parsed.
@@ -734,6 +756,12 @@ where I: IntoIterator<Item = (&'a str, &'a [u8])> + Clone {
     if let Some(routing) = RoutingAnswer::parse(status, headers.clone())? {
         return Ok(Typed::Routing(routing));
     }
+    if let Some(limit) = ursula_headers::PendingPacksLimit::parse(status, headers.clone())? {
+        return Ok(Typed::PendingPacksFull(limit));
+    }
+    if let Some(consumed) = ursula_headers::PackBatchConsumed::parse(status, headers.clone())? {
+        return Ok(Typed::PackBatchConsumed(consumed));
+    }
     if status == SizeLimit::STATUS {
         return Ok(Typed::TooLarge(SizeLimit::parse(status, headers)?));
     }
@@ -772,6 +800,9 @@ where I: IntoIterator<Item = (&'a str, &'a [u8])> + Clone {
             }
         }
         (Method::Put, Target::Stream) if matches!(status, 200 | 201) => Typed::Created {
+            incarnation: required(names::STREAM_INCARNATION, headers, Incarnation::parse)?,
+        },
+        (Method::Put, Target::PackBatch) if status == 201 => Typed::PacksStaged {
             incarnation: required(names::STREAM_INCARNATION, headers, Incarnation::parse)?,
         },
         (Method::Put, Target::Snapshot { .. }) => {
