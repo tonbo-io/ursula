@@ -284,16 +284,79 @@ impl StreamStateMachine {
             .into_iter()
             .partition(|pending| pending.expires_at_ms <= now_ms);
         slot.packs.pending = kept;
-        if expired.is_empty() {
-            return StreamResponse::PendingPacksExpired { released: 0 };
+        let released = self.release_taken(&stream_id, expired, now_ms);
+        StreamResponse::PendingPacksExpired { released }
+    }
+
+    /// `ReleasePendingPacks`: releases the named packs that are pending, as
+    /// their expiry would, and skips the others: a visible pack, one a
+    /// release or an expiry took, and an id never staged. Up to
+    /// [`MAX_PENDING_PACKS`] ids, each a pack id.
+    pub(super) fn release_pending_packs(
+        &mut self,
+        stream_id: BucketStreamId,
+        pack_ids: Vec<String>,
+        now_ms: u64,
+    ) -> StreamResponse {
+        if let Err(response) = self.validate_stream_scope(&stream_id) {
+            return response;
         }
-        let released = u64::try_from(expired.len()).unwrap_or(u64::MAX);
-        let batches = expired
+        if pack_ids.is_empty()
+            || pack_ids.len() > MAX_PENDING_PACKS
+            || pack_ids
+                .iter()
+                .any(|id| !ursula_headers::PackId::valid(id.as_bytes()))
+        {
+            return invalid(format!(
+                "a pack release names 1 to {MAX_PENDING_PACKS} pack ids"
+            ));
+        }
+        let Some(stream) = self.stream_metadata(&stream_id) else {
+            return StreamResponse::error(
+                StreamErrorCode::StreamNotFound,
+                format!("stream '{stream_id}' does not exist"),
+            );
+        };
+        if stream_is_expired(stream, now_ms) {
+            return StreamResponse::error(
+                StreamErrorCode::StreamNotFound,
+                format!("stream '{stream_id}' does not exist"),
+            );
+        }
+        let named = pack_ids.into_iter().collect::<BTreeSet<_>>();
+        let slot = self
+            .stream_slot_mut(&stream_id)
+            .expect("stream existence checked before releasing packs");
+        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut slot.packs.pending)
+            .into_iter()
+            .partition(|pending| named.contains(&pending.pack.id));
+        slot.packs.pending = kept;
+        let released = self.release_taken(&stream_id, taken, now_ms);
+        StreamResponse::PendingPacksReleased { released }
+    }
+
+    /// Releases pending packs already taken out of `stream_id`'s pending
+    /// list: consumes the batches they emptied, deletes their objects after
+    /// the grace, and recounts the stream's bytes. Answers how many.
+    fn release_taken(
+        &mut self,
+        stream_id: &BucketStreamId,
+        taken: Vec<PendingPack>,
+        now_ms: u64,
+    ) -> u64 {
+        if taken.is_empty() {
+            return 0;
+        }
+        let released = u64::try_from(taken.len()).unwrap_or(u64::MAX);
+        let batches = taken
             .iter()
             .map(|pending| pending.batch.clone())
             .collect::<BTreeSet<_>>();
-        slot.packs.consume_emptied(batches, now_ms);
-        let paths = expired
+        self.stream_slot_mut(stream_id)
+            .expect("the stream holds the packs it released")
+            .packs
+            .consume_emptied(batches, now_ms);
+        let paths = taken
             .iter()
             .filter_map(|pending| pending.pack.object_path())
             .map(str::to_owned)
@@ -305,8 +368,8 @@ impl StreamStateMachine {
                 now_ms.saturating_add(RETENTION_COLD_GC_GRACE_MS),
             );
         }
-        self.usage_on_size_change(&stream_id);
-        StreamResponse::PendingPacksExpired { released }
+        self.usage_on_size_change(stream_id);
+        released
     }
 
     /// Checks the pack rules of a packed publish against `stream_id`'s

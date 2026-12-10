@@ -1,5 +1,6 @@
 //! Packed snapshots (docs/architecture/packed-snapshots.md): the apply rules
-//! of `StagePacks`, `ExpirePendingPacks` and `PublishSnapshotPacked`, which
+//! of `StagePacks`, `ExpirePendingPacks`, `ReleasePendingPacks` and
+//! `PublishSnapshotPacked`, which
 //! replicas must agree on, and the bytes they release.
 
 use super::*;
@@ -655,4 +656,138 @@ fn inline_visible_bytes_include_the_index_at_the_exact_boundary() {
         )),
         Some(StreamErrorCode::SnapshotTooLarge)
     );
+}
+
+fn release(machine: &mut StreamStateMachine, ids: &[&str], now_ms: u64) -> StreamResponse {
+    machine.apply(StreamCommand::ReleasePendingPacks {
+        stream_id: stream(),
+        pack_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+        now_ms,
+    })
+}
+
+/// P2: a released pack is never named again. A commit naming it after the
+/// release is refused and publishes nothing; its batch is consumed.
+#[test]
+fn a_released_pack_fails_a_later_commit_and_publishes_nothing() {
+    let mut machine = fresh_machine();
+    stage(
+        &mut machine,
+        &key(1),
+        vec![object_pack("p1", 7)],
+        LATE_PART_MS,
+        20,
+    );
+    assert_eq!(
+        release(&mut machine, &["p1"], 30),
+        StreamResponse::PendingPacksReleased { released: 1 }
+    );
+    assert!(pending_ids(&machine).is_empty());
+    assert_eq!(gc_paths(&machine), vec![(
+        "_packs/p1.bin".to_owned(),
+        30 + GRACE
+    )]);
+    assert_eq!(
+        code(&publish(&mut machine, 4, "d1", None, &["p1"], 31)),
+        Some(StreamErrorCode::SnapshotConflict)
+    );
+    assert!(visible_ids(&machine).is_empty());
+    assert!(
+        machine
+            .stream_slot(&stream())
+            .expect("stream")
+            .visible_snapshot
+            .is_none()
+    );
+    assert_eq!(
+        code(&stage(
+            &mut machine,
+            &key(1),
+            vec![object_pack("p2", 1)],
+            LATE_PART_MS,
+            32
+        )),
+        Some(StreamErrorCode::PackBatchConsumed)
+    );
+    // A repeat of the release finds nothing pending and changes nothing.
+    assert_eq!(
+        release(&mut machine, &["p1"], 33),
+        StreamResponse::PendingPacksReleased { released: 0 }
+    );
+    assert_eq!(gc_paths(&machine).len(), 1);
+}
+
+/// A release that applies after the commit naming its packs skips them,
+/// as it skips ids never staged, and releases only what is still pending.
+#[test]
+fn a_release_after_an_applied_commit_skips_the_visible_packs() {
+    let mut machine = fresh_machine();
+    stage(
+        &mut machine,
+        &key(1),
+        vec![object_pack("p1", 7)],
+        LATE_PART_MS,
+        20,
+    );
+    stage(
+        &mut machine,
+        &key(2),
+        vec![object_pack("p2", 5), object_pack("p3", 3)],
+        LATE_PART_MS,
+        21,
+    );
+    assert!(matches!(
+        publish(&mut machine, 4, "d1", None, &["p1"], 22),
+        StreamResponse::SnapshotPublished { .. }
+    ));
+    assert_eq!(
+        release(&mut machine, &["p1", "p2", "never-staged"], 23),
+        StreamResponse::PendingPacksReleased { released: 1 }
+    );
+    assert_eq!(visible_ids(&machine), vec!["p1".to_owned()]);
+    assert_eq!(pending_ids(&machine), vec!["p3".to_owned()]);
+    assert_eq!(gc_paths(&machine), vec![(
+        "_packs/p2.bin".to_owned(),
+        23 + GRACE
+    )]);
+    // The rest of a partly released batch still publishes; its key no
+    // longer repeats.
+    assert_eq!(
+        code(&stage(&mut machine, &key(2), Vec::new(), LATE_PART_MS, 24)),
+        Some(StreamErrorCode::PackBatchConsumed)
+    );
+    append(&mut machine, 25);
+    assert!(matches!(
+        publish(&mut machine, 6, "d2", Some(4), &["p1", "p3"], 26),
+        StreamResponse::SnapshotPublished { .. }
+    ));
+}
+
+#[test]
+fn a_release_names_one_to_the_pending_bound_of_pack_ids() {
+    let mut machine = fresh_machine();
+    stage(
+        &mut machine,
+        &key(1),
+        vec![object_pack("p1", 7)],
+        LATE_PART_MS,
+        20,
+    );
+    let too_many = (0..=MAX_PENDING_PACKS)
+        .map(|n| format!("x{n}"))
+        .collect::<Vec<_>>();
+    for ids in [
+        Vec::new(),
+        vec!["a/b".to_owned()],
+        vec![String::new()],
+        too_many,
+    ] {
+        let response = machine.apply(StreamCommand::ReleasePendingPacks {
+            stream_id: stream(),
+            pack_ids: ids,
+            now_ms: 30,
+        });
+        assert_eq!(code(&response), Some(StreamErrorCode::InvalidSnapshot));
+    }
+    assert_eq!(pending_ids(&machine), vec!["p1".to_owned()]);
 }

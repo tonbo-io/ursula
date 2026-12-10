@@ -77,6 +77,11 @@ pub enum StreamResponse {
     PendingPacksExpired {
         released: u64,
     },
+    /// How many of the named packs a release found pending and released;
+    /// the rest were skipped.
+    PendingPacksReleased {
+        released: u64,
+    },
     RetentionAdvanced {
         retained_offset: u64,
     },

@@ -128,6 +128,14 @@ pub enum StreamCommand {
         stream_id: BucketStreamId,
         now_ms: u64,
     },
+    /// Releases the named pending packs at once, as their expiry would: a
+    /// publisher gives back the packs of an attempt no commit names. An id
+    /// that is not pending (visible, released or never staged) is skipped.
+    ReleasePendingPacks {
+        stream_id: BucketStreamId,
+        pack_ids: Vec<String>,
+        now_ms: u64,
+    },
     /// Publishes a packed snapshot: an index, inline in `index` or staged as
     /// the cold-tier `index_object` with the digest its proposer computed,
     /// and the packs its trailer lists, pending or kept from `base`.
@@ -341,7 +349,10 @@ impl StreamCommand {
             Self::StageInlineSnapshotPart {
                 payload, part_id, ..
             } => len_u64(payload.len()).saturating_add(len_u64(part_id.len())),
-            Self::RemoveInlineSnapshotParts { part_ids, .. } => part_ids
+            Self::RemoveInlineSnapshotParts { part_ids, .. }
+            | Self::ReleasePendingPacks {
+                pack_ids: part_ids, ..
+            } => part_ids
                 .iter()
                 .map(|id| len_u64(id.len()))
                 .fold(0, u64::saturating_add),
@@ -467,6 +478,11 @@ impl fmt::Display for StreamCommand {
             Self::ExpirePendingPacks { stream_id, now_ms } => {
                 write!(f, "expire_pending_packs:{stream_id}:now_ms={now_ms}")
             }
+            Self::ReleasePendingPacks {
+                stream_id,
+                pack_ids,
+                ..
+            } => write!(f, "release_pending_packs:{stream_id}:{}", pack_ids.len()),
             Self::PublishSnapshotPacked {
                 stream_id,
                 snapshot_offset,
