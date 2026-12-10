@@ -1240,23 +1240,27 @@ fn publish_pages(
     tail
 }
 
-/// Publishes a one-page packed snapshot at the stream's tail through `transport`, as a binding of
-/// `cluster_id` under `token`.
-fn publish_packed(
-    server: &Arc<Mutex<ModelServer>>,
-    transport: &dyn Transport,
-    cluster_id: &str,
-    token: ursula_headers::Incarnation,
-) -> Result<crate::snapshotter::Outcome, crate::snapshotter::SnapshotFailure> {
+/// The fields of a snapshot at the stream's tail, whose last commit is `(1..1, 2)`.
+fn tail_fields(server: &Arc<Mutex<ModelServer>>) -> crate::codec::snapshot::SnapshotFields {
     let bytes = server.lock().unwrap().frames(PATH).unwrap().to_vec();
-    let fields = crate::codec::snapshot::SnapshotFields {
+    crate::codec::snapshot::SnapshotFields {
         offset: ursula_headers::Offset::from_u64(bytes.len() as u64),
         epoch: highest_claim(&bytes),
         last: CommitId {
             lineage: crate::ids::Lineage([1; 16]),
             position: Position(2),
         },
-    };
+    }
+}
+
+/// Publishes a one-page packed snapshot of `fields` through `transport`, as a binding of
+/// `cluster_id` under `token`.
+fn publish_packed(
+    fields: crate::codec::snapshot::SnapshotFields,
+    transport: &dyn Transport,
+    cluster_id: &str,
+    token: ursula_headers::Incarnation,
+) -> Result<crate::snapshotter::Outcome, crate::snapshotter::SnapshotFailure> {
     let snapper = crate::snapshotter::Snapper::default();
     let spool = TempDir::new("driver-publish-spool");
     let image = vec![0x5a; 4096];
@@ -2399,13 +2403,13 @@ fn snapshots_publish_under_the_new_token_and_a_stale_token_is_transient() {
         .unwrap();
     let new = server.lock().unwrap().token(PATH).unwrap();
     let transport = ModelTransport::new(Arc::clone(&server), PATH);
-    let stale = publish_packed(&server, &transport, "cluster-a", old).unwrap_err();
+    let stale = publish_packed(tail_fields(&server), &transport, "cluster-a", old).unwrap_err();
     assert!(
         matches!(stale, crate::snapshotter::SnapshotFailure::TokenChanged),
         "{stale}"
     );
     assert!(!stale.stops());
-    let misrouted = publish_packed(&server, &transport, "cluster-b", new).unwrap_err();
+    let misrouted = publish_packed(tail_fields(&server), &transport, "cluster-b", new).unwrap_err();
     assert!(
         matches!(
             misrouted,
@@ -2414,7 +2418,7 @@ fn snapshots_publish_under_the_new_token_and_a_stale_token_is_transient() {
         "{misrouted}"
     );
     assert!(!misrouted.stops());
-    let published = publish_packed(&server, &transport, "cluster-a", new).unwrap();
+    let published = publish_packed(tail_fields(&server), &transport, "cluster-a", new).unwrap();
     assert!(matches!(
         published,
         crate::snapshotter::Outcome::Published { .. }
@@ -2441,7 +2445,7 @@ fn a_snapshot_head_of_another_line_or_without_identity_publishes_nothing() {
             raw
         },
     };
-    let e = publish_packed(&server, &other_line, "cluster-a", token).unwrap_err();
+    let e = publish_packed(tail_fields(&server), &other_line, "cluster-a", token).unwrap_err();
     assert!(
         matches!(
             e,
@@ -2461,7 +2465,7 @@ fn a_snapshot_head_of_another_line_or_without_identity_publishes_nothing() {
             raw
         },
     };
-    let e = publish_packed(&server, &anonymous, "cluster-a", token).unwrap_err();
+    let e = publish_packed(tail_fields(&server), &anonymous, "cluster-a", token).unwrap_err();
     assert!(
         matches!(e, crate::snapshotter::SnapshotFailure::NoServerIdentity),
         "{e}"
