@@ -248,6 +248,19 @@ impl World {
     }
 
     fn exchange(&mut self, core: usize, request: &Request) -> Exchange {
+        if let Some(requests) = crate::transport::split_requests(request, Default::default()) {
+            let exchanges = requests
+                .iter()
+                .map(|(part, _)| {
+                    self.sent.push(Sent {
+                        core,
+                        request: part.clone(),
+                    });
+                    self.exchange(core, part)
+                })
+                .collect();
+            return crate::transport::merge(&requests, exchanges);
+        }
         if self.down[core] {
             return Exchange::NoAnswer(NoAnswer::NotSent {
                 reason: "down".to_owned(),
@@ -273,7 +286,7 @@ impl World {
             let Delivered::Answered { answer, .. } = delivered else {
                 panic!("the other deployment answers");
             };
-            return Exchange::Answered(Box::new(answer.parse(request)));
+            return answer.received(request);
         }
         let delivered = self.server.exchange(PATH, request);
         if request.method == Method::Head {
@@ -291,7 +304,7 @@ impl World {
                 if let Some(rewrite) = &mut self.rewrite {
                     rewrite(request, &mut answer);
                 }
-                Exchange::Answered(Box::new(answer.parse(request)))
+                answer.received(request)
             }
             Delivered::Unreachable => Exchange::NoAnswer(NoAnswer::NotSent {
                 reason: "unreachable".to_owned(),
@@ -326,10 +339,12 @@ impl World {
                     Vec::new()
                 }
                 Io::Http(io) => {
-                    self.sent.push(Sent {
-                        core,
-                        request: io.request.clone(),
-                    });
+                    if io.request.split.is_none() {
+                        self.sent.push(Sent {
+                            core,
+                            request: io.request.clone(),
+                        });
+                    }
                     let exchange = self.exchange(core, &io.request);
                     self.c(core).completed(io.id, exchange, now)
                 }
@@ -2122,177 +2137,354 @@ fn chunked_spec(w: &mut World, dir: &Path) -> OpenSpec {
     }
 }
 
-// A fresh build reads the snapshot in chunks of the request limit, each from where the last
-// ended, and installs it once whole: the image, and no downloaded body left in the generation.
-#[test]
-fn a_build_reads_the_snapshot_in_chunks_of_the_request_limit() {
-    let dir = TempDir::new("driver-chunks");
-    let owner = TempDir::new("driver-chunks-owner");
-    let mut w = World::new();
-    let expected = chunked_snapshot(&mut w, owner.path());
-    let c = w.core();
-    let spec = chunked_spec(&mut w, dir.path());
-    let bound = w.open(c, spec);
-    assert_eq!(
-        std::fs::read(bound.handle.generation.db()).unwrap(),
-        on_disk(bound.handle.generation.lineage, expected)
-    );
-    assert!(!bound.handle.generation.dir.join("snapshot.body").exists());
-    let ranges = snapshot_ranges(&w, c);
-    assert!(ranges.len() >= 5, "{ranges:?}");
-    for (i, range) in ranges.iter().enumerate() {
-        let first = 4096 * i as u64;
-        let Some(ursula_headers::ByteRange::Bounded { first: f, last }) = *range else {
-            panic!("{range:?}");
-        };
-        assert_eq!(f, first, "{ranges:?}");
-        // Every chunk asks for 4 KiB, the last one up to the body's end.
-        assert!(last <= first + 4095, "{ranges:?}");
-        assert_eq!(last == first + 4095, i + 1 < ranges.len(), "{ranges:?}");
+/// Records the requests a real blocking runtime sends through the model transport.
+struct SnapshotReads {
+    inner: ModelTransport,
+    sent: Mutex<Vec<Request>>,
+}
+
+impl Transport for SnapshotReads {
+    fn send(&self, request: &Request, attempt: crate::transport::Attempt) -> Exchange {
+        self.sent.lock().unwrap().push(request.clone());
+        self.inner.send(request, attempt)
     }
 }
 
-// A `206` whose `Content-Range` does not continue the download: what was downloaded is not
-// trusted, the build deletes its `.tmp` and starts over from the HEAD, then completes.
+// A split build and an unsplit build install the same image. The real runtime exercises scoped
+// fan-out against the model's mutex, with more sub-ranges than workers and a final short range.
 #[test]
-fn a_chunk_that_does_not_continue_the_download_restarts_the_build() {
-    let dir = TempDir::new("driver-chunk-mismatch");
-    let owner = TempDir::new("driver-chunk-mismatch-owner");
+fn split_and_unsplit_snapshot_downloads_install_the_same_database() {
+    let owner = TempDir::new("driver-split-owner");
     let mut w = World::new();
     let expected = chunked_snapshot(&mut w, owner.path());
-    let mut broken = false;
-    w.rewrite = Some(Box::new(move |request, answer| {
-        if broken || answer.status != 206 {
-            return;
-        }
-        let Some(ursula_headers::ByteRange::Bounded { first: 8192, last }) = request.range else {
-            return;
+    let server = Arc::new(Mutex::new(w.server));
+    for limit in [4096, 32 << 20] {
+        let dir = TempDir::new("driver-split-runtime");
+        let mut model = server.lock().unwrap();
+        let limits = crate::model::Limits {
+            max_request_bytes: limit,
+            ..model.limits()
         };
-        // The second chunk's bytes, named as if they were the first's.
-        broken = true;
-        let total = answer
-            .headers
+        model.set_limits(limits);
+        drop(model);
+        let transport = Arc::new(SnapshotReads {
+            inner: ModelTransport::new(Arc::clone(&server), PATH),
+            sent: Mutex::new(Vec::new()),
+        });
+        let observed = Arc::clone(&transport);
+        let transports: Transports =
+            Arc::new(move |_url: &str| Arc::clone(&observed) as Arc<dyn Transport>);
+        let driver = Driver::start(transports, [5; 32]);
+        let open = driver.open(reader_spec(dir.path())).unwrap();
+        let bound = driver
+            .wait_open(open, Duration::from_secs(10))
+            .expect("the ranged build resolved without a worker deadlock")
+            .unwrap();
+        assert_eq!(
+            db_bytes(&bound),
+            on_disk(bound.handle.generation.lineage, expected.clone())
+        );
+        assert!(!bound.handle.generation.dir.join("snapshot.body").exists());
+        let sent = transport.sent.lock().unwrap();
+        let mut reads: Vec<_> = sent
             .iter()
-            .find(|(name, _)| *name == "content-range")
-            .and_then(|(_, value)| value.rsplit('/').next())
-            .unwrap()
-            .to_owned();
-        answer.headers.retain(|(name, _)| *name != "content-range");
-        answer.header("content-range", format!("bytes 0-{}/{total}", last - 8192));
-    }));
-    let c = w.core();
-    let spec = chunked_spec(&mut w, dir.path());
-    let bound = w.open(c, spec);
-    assert_eq!(
-        std::fs::read(bound.handle.generation.db()).unwrap(),
-        on_disk(bound.handle.generation.lineage, expected)
-    );
-    let ranges = snapshot_ranges(&w, c);
-    let starts: Vec<u64> = ranges
-        .iter()
-        .map(|r| match r {
-            Some(ursula_headers::ByteRange::Bounded { first, .. }) => *first,
+            .filter(|r| matches!(r.target, Target::Snapshot { .. }))
+            .collect();
+        reads.sort_by_key(|r| match r.range {
+            Some(ursula_headers::ByteRange::Bounded { first, .. }) => first,
             other => panic!("{other:?}"),
-        })
-        .collect();
-    // Two chunks, the broken third, then the whole body again from its first byte.
-    assert_eq!(&starts[..4], &[0, 4096, 8192, 0], "{starts:?}");
-    let heads = w
-        .sent
-        .iter()
-        .filter(|s| s.core == c && s.request.method == Method::Head)
-        .count();
-    assert_eq!(
-        heads, 3,
-        "the open's HEAD, the build's, and the restarted build's"
-    );
+        });
+        if limit == 4096 {
+            assert!(
+                reads.len() > 4,
+                "the split spans more requests than workers"
+            );
+        } else {
+            assert_eq!(reads.len(), 1, "the body fits an unsplit read");
+        }
+        let mut at = 0;
+        for request in reads {
+            assert_eq!(
+                request.split, None,
+                "the transport receives individual requests"
+            );
+            let Some(ursula_headers::ByteRange::Bounded { first, last }) = request.range else {
+                panic!("{:?}", request.range);
+            };
+            assert_eq!(first, at);
+            assert_eq!(request.answer_bytes, last - first + 1);
+            assert!(request.answer_bytes <= limit);
+            at = last + 1;
+        }
+    }
 }
 
-// A server that ignores `Range` answers `200` with the whole body: the build installs it at
-// once, at the first read or after chunks were downloaded.
+// A sub-answer that names another range, snapshot, incarnation or validator cannot be merged:
+// an invalid range retries unsplit without reading its body; another identity restarts the build.
+#[test]
+fn a_nonconforming_split_answer_uses_retry_or_restart() {
+    for changed in [
+        "content-range",
+        "stream-snapshot-digest",
+        "stream-snapshot-offset",
+        "stream-incarnation",
+        "etag",
+    ] {
+        let dir = TempDir::new("driver-chunk-mismatch");
+        let owner = TempDir::new("driver-chunk-mismatch-owner");
+        let mut w = World::new();
+        let expected = chunked_snapshot(&mut w, owner.path());
+        let mut broken = false;
+        w.rewrite = Some(Box::new(move |request, answer| {
+            if broken || answer.status != 206 {
+                return;
+            }
+            let Some(ursula_headers::ByteRange::Bounded { first: 8192, last }) = request.range
+            else {
+                return;
+            };
+            broken = true;
+            let replacement = match changed {
+                "content-range" => {
+                    let total = answer
+                        .headers
+                        .iter()
+                        .find(|(name, _)| *name == "content-range")
+                        .and_then(|(_, value)| value.rsplit('/').next())
+                        .unwrap();
+                    format!("bytes 0-{}/{total}", last - 8192)
+                }
+                "stream-snapshot-digest" => {
+                    ursula_headers::SnapshotDigest::from_bytes([0x7a; 32]).to_string()
+                }
+                "stream-snapshot-offset" => {
+                    answer
+                        .headers
+                        .retain(|(name, _)| *name != "stream-next-offset");
+                    let offset = ursula_headers::Offset::from_u64(1).to_string();
+                    answer.header("stream-next-offset", offset.clone());
+                    offset
+                }
+                "stream-incarnation" => (1_u64 << 52).to_string(),
+                "etag" => "\"another-snapshot\"".to_owned(),
+                _ => panic!("unknown header {changed}"),
+            };
+            answer.headers.retain(|(name, _)| *name != changed);
+            answer.header(changed, replacement);
+        }));
+        let c = w.core();
+        let spec = chunked_spec(&mut w, dir.path());
+        let bound = w.open(c, spec);
+        assert_eq!(
+            db_bytes(&bound),
+            on_disk(bound.handle.generation.lineage, expected),
+            "{changed}"
+        );
+        let starts: Vec<u64> = snapshot_ranges(&w, c)
+            .iter()
+            .map(|r| match r {
+                Some(ursula_headers::ByteRange::Bounded { first, .. }) => *first,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(&starts[..3], &[0, 4096, 8192], "{changed}: {starts:?}");
+        assert_eq!(
+            starts.iter().filter(|&&at| at == 0).count(),
+            if changed == "content-range" { 1 } else { 2 },
+            "{changed}: {starts:?}"
+        );
+        let heads = w
+            .sent
+            .iter()
+            .filter(|s| s.core == c && s.request.method == Method::Head)
+            .count();
+        assert_eq!(
+            heads,
+            if changed == "content-range" { 2 } else { 3 },
+            "{changed}: an invalid range retries unsplit; another identity restarts"
+        );
+    }
+}
+
+// An unsplit read can install a whole body. If a layer starts ignoring Range after support was
+// proved, several oversized sub-answers remain bounded and Lost, then one unsplit retry installs
+// the whole body. A lying 206 with excess bytes is also bounded before the split can merge.
 #[test]
 fn a_whole_body_answer_to_a_ranged_read_installs_it() {
-    for after_chunks in [0, 2] {
+    for (after_first, partial_status) in [(false, 200), (true, 200), (true, 206)] {
         let dir = TempDir::new("driver-chunk-ignored");
         let owner = TempDir::new("driver-chunk-ignored-owner");
         let mut w = World::new();
         let expected = chunked_snapshot(&mut w, owner.path());
+        let spec = chunked_spec(&mut w, dir.path());
+        let mut limits = w.server.limits();
+        limits.max_snapshot_bytes = Some(1 << 30);
+        w.server.set_limits(limits);
+        let oversized = Rc::new(Cell::new(0));
+        let observed = Rc::clone(&oversized);
+        w.rewrite = Some(Box::new(move |request, raw| {
+            let Some(limit) = request.answer_limit() else {
+                return;
+            };
+            assert_eq!(
+                raw.status, 200,
+                "every split sub-request gets the whole body"
+            );
+            assert!(raw.body.len() as u64 > limit);
+            if partial_status == 206 {
+                raw.status = 206;
+                let Some(ursula_headers::ByteRange::Bounded { first, last }) = request.range else {
+                    panic!("the split has a bounded range");
+                };
+                raw.header(
+                    "content-range",
+                    format!("bytes {first}-{last}/{}", raw.body.len()),
+                );
+            }
+            // This is the reader used by both transports. A 200 consumes no body; a matching
+            // 206 reads its limit plus one stack byte, never buffering the rest of the snapshot.
+            let head = crate::wire::parse_answer(
+                request,
+                raw.status,
+                raw.headers
+                    .iter()
+                    .map(|(name, value)| (*name, value.as_bytes())),
+                Vec::new(),
+            );
+            let mut body = std::io::Cursor::new(raw.body.as_slice());
+            let received = crate::transport::read_split_answer(request, head, limit, &mut body);
+            assert!(matches!(
+                received,
+                Exchange::NoAnswer(NoAnswer::Lost { .. })
+            ));
+            assert_eq!(
+                body.position(),
+                if partial_status == 200 { 0 } else { limit + 1 }
+            );
+            observed.set(observed.get() + 1);
+        }));
         let c = w.core();
         let open = OpenId(w.id());
-        if after_chunks == 0 {
-            w.server.inject(Scripted {
-                method: Some(Method::Get),
-                fault: Fault::IgnoreRange,
-                times: 1,
-            });
-            let now = w.now;
-            let spec = chunked_spec(&mut w, dir.path());
-            let ios = w.c(c).open(open, spec, now);
-            w.queue_ios(c, ios);
-        } else {
+        if after_first {
             w.hold = Some(|job| matches!(job, DiskJob::Download { .. }));
-            let now = w.now;
-            let spec = chunked_spec(&mut w, dir.path());
-            let ios = w.c(c).open(open, spec, now);
-            w.queue_ios(c, ios);
-            // Each chunk's disk job runs alone, so the fault meets the read after the last.
-            for _ in 0..after_chunks {
-                w.deliver();
-                let (core, DiskIo { id, job }) = w.held.pop().unwrap();
-                let done = job.run();
-                let now = w.now;
-                let ios = w.c(core).disk_done(id, done, now);
-                w.queue_ios(core, ios);
-            }
-            w.hold = None;
+        } else {
             w.server.inject(Scripted {
                 method: Some(Method::Get),
                 fault: Fault::IgnoreRange,
-                times: 1,
+                times: u32::MAX,
             });
+        }
+        let now = w.now;
+        let ios = w.c(c).open(open, spec, now);
+        w.queue_ios(c, ios);
+        if after_first {
             w.deliver();
+            assert_eq!(w.held.len(), 1, "the first answer proved ranges");
+            w.server.inject(Scripted {
+                method: Some(Method::Get),
+                fault: Fault::IgnoreRange,
+                times: u32::MAX,
+            });
+            w.release_held();
         }
         w.run_for(1_000);
         let bound = w.c(c).take_opened(open).unwrap().unwrap();
         assert_eq!(
-            std::fs::read(bound.handle.generation.db()).unwrap(),
+            db_bytes(&bound),
             on_disk(bound.handle.generation.lineage, expected)
         );
-        assert_eq!(snapshot_ranges(&w, c).len(), after_chunks + 1);
+        let reads: Vec<_> = w
+            .sent
+            .iter()
+            .filter(|s| s.core == c && matches!(s.request.target, Target::Snapshot { .. }))
+            .map(|s| &s.request)
+            .collect();
+        if after_first {
+            assert!(
+                oversized.get() >= 4,
+                "several sub-requests were refused before buffering whole bodies"
+            );
+            let retries: Vec<_> = reads.iter().filter(|r| r.answer_bytes == 1 << 30).collect();
+            assert_eq!(
+                retries.len(),
+                1,
+                "one whole-body retry completes the download"
+            );
+            assert!(!retries[0].split_part);
+            assert_eq!(retries[0].split, None);
+            assert!(reads.iter().filter_map(|r| r.answer_limit()).sum::<u64>() <= 32 << 20);
+        } else {
+            assert_eq!(oversized.get(), 0);
+            assert_eq!(reads.len(), 1);
+        }
     }
 }
 
-// A chunk read that got no answer is sent again waiting for an answer body as large as the
-// whole snapshot may be (the HEAD's snapshot limit): a layer that strips `Range` answers the
-// whole body, in the time it takes. The read after it is back to one chunk.
+// A lost first read or split sub-request is retried as a single request with the whole-body
+// allowance. A successful retry proves ranges again, and the next read can split.
 #[test]
-fn a_retried_chunk_read_waits_for_the_whole_body() {
-    let dir = TempDir::new("driver-chunk-retried");
-    let owner = TempDir::new("driver-chunk-retried-owner");
-    let mut w = World::new();
-    let expected = chunked_snapshot(&mut w, owner.path());
-    let spec = chunked_spec(&mut w, dir.path());
-    let mut limits = w.server.limits();
-    limits.max_snapshot_bytes = Some(1 << 30);
-    w.server.set_limits(limits);
-    w.server.inject(Scripted {
-        method: Some(Method::Get),
-        fault: Fault::DropRequest,
-        times: 1,
-    });
-    let c = w.core();
-    let bound = w.open(c, spec);
-    assert_eq!(
-        std::fs::read(bound.handle.generation.db()).unwrap(),
-        on_disk(bound.handle.generation.lineage, expected)
-    );
-    let waits: Vec<u64> = w
-        .sent
-        .iter()
-        .filter(|s| s.core == c && matches!(s.request.target, Target::Snapshot { .. }))
-        .map(|s| s.request.answer_bytes)
-        .collect();
-    assert_eq!(&waits[..3], &[4096, 1 << 30, 4096], "{waits:?}");
+fn a_lost_snapshot_read_retries_unsplit_with_the_whole_body_allowance() {
+    for after_first in [false, true] {
+        let dir = TempDir::new("driver-chunk-retried");
+        let owner = TempDir::new("driver-chunk-retried-owner");
+        let mut w = World::new();
+        let expected = chunked_snapshot(&mut w, owner.path());
+        let spec = chunked_spec(&mut w, dir.path());
+        let mut limits = w.server.limits();
+        limits.max_snapshot_bytes = Some(1 << 30);
+        w.server.set_limits(limits);
+        let c = w.core();
+        let open = OpenId(w.id());
+        if after_first {
+            w.hold = Some(|job| matches!(job, DiskJob::Download { .. }));
+        }
+        let now = w.now;
+        let ios = w.c(c).open(open, spec, now);
+        w.queue_ios(c, ios);
+        if after_first {
+            w.deliver();
+            assert_eq!(w.held.len(), 1, "the first range proved support");
+            w.hold = None;
+        }
+        w.server.inject(Scripted {
+            method: Some(Method::Get),
+            fault: Fault::DropRequest,
+            times: 1,
+        });
+        w.release_held();
+        w.run_for(1_000);
+        let bound = w
+            .c(c)
+            .take_opened(open)
+            .expect("the retried read completes")
+            .unwrap();
+        assert_eq!(
+            db_bytes(&bound),
+            on_disk(bound.handle.generation.lineage, expected)
+        );
+        let reads: Vec<_> = w
+            .sent
+            .iter()
+            .filter(|s| s.core == c && matches!(s.request.target, Target::Snapshot { .. }))
+            .map(|s| &s.request)
+            .collect();
+        let retries: Vec<_> = reads
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.answer_bytes == 1 << 30)
+            .collect();
+        assert_eq!(retries.len(), 1);
+        let (retry_at, retry) = retries[0];
+        assert_eq!(retry.split, None);
+        assert_eq!(
+            retry.range,
+            Some(ursula_headers::ByteRange::Bounded {
+                first: if after_first { 4096 } else { 0 },
+                last: if after_first { 8191 } else { 4095 },
+            })
+        );
+        assert!(reads[retry_at + 1..].iter().all(|r| r.answer_bytes <= 4096));
+    }
 }
 
 // A server that answers `416` to every read its HEAD asks for: each `416` sends the HEAD again

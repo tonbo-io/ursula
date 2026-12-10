@@ -8,7 +8,9 @@
 //!
 //! Each stream has two request queues, each with its worker: reads (the reconcile's, a build's,
 //! the `synced()` probe) and everything else, so a stream's probe never waits behind its append,
-//! and no stream waits behind another's. Each disk job runs on a thread of its own, so one
+//! and no stream waits behind another's. A split snapshot read fans out inside its blocking
+//! worker on at most four scoped threads, which call the transport directly and never wait on
+//! the driver's queues. Each disk job runs on a thread of its own, so one
 //! database's catch-up never stalls the others. A panic in the core is contained: inside a
 //! binding's step it resets that binding `internal`.
 //!
@@ -522,7 +524,11 @@ impl Threads {
             .spawn(move || {
                 while let Ok(io) = queue.recv() {
                     let exchange = guard::contain("driver_http", lost, || {
-                        transports(&io.url).send(&io.request, io.attempt)
+                        crate::transport::send(
+                            transports(&io.url).as_ref(),
+                            &io.request,
+                            io.attempt,
+                        )
                     });
                     let done = Command::Completed {
                         io: io.id,
