@@ -478,9 +478,7 @@ impl Job {
         // above): these bytes were read under the history before it, so the fill reads again
         // under the new token and nothing resets.
         if self.handle.incarnation() != self.token {
-            return Err(FetchError::Unavailable(
-                "the binding re-keyed since this segment was read".into(),
-            ));
+            return Err(FetchError::Reset(ResetKind::Rewound));
         }
         let map = cache
             .map
