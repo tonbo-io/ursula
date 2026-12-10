@@ -463,9 +463,11 @@ impl CoreWorker {
                 debug_assert_eq!(placement.core_id, self.core_id);
                 let command = match admission {
                     Some(incoming_bytes) => {
-                        if let Some(err) =
-                            self.early_raft_uncommitted_backpressure(placement, incoming_bytes)
-                        {
+                        if let Some(err) = self.early_raft_uncommitted_backpressure(
+                            placement,
+                            incoming_bytes,
+                            command.admitted_whole_when_idle(),
+                        ) {
                             command.send_error(err);
                             return;
                         }
@@ -515,16 +517,22 @@ impl CoreWorker {
         }
     }
 
+    /// Refuses, retryable, a command whose bytes would take the group's
+    /// uncommitted bytes past the cap. A command whose body arrives whole
+    /// (`GroupCommand::admitted_whole_when_idle`) is admitted on a group with
+    /// nothing uncommitted however large it is, so a body above the cap that
+    /// the node's other limits allow is not refused forever.
     fn early_raft_uncommitted_backpressure(
         &self,
         placement: ShardPlacement,
         incoming_bytes: u64,
+        whole_when_idle: bool,
     ) -> Option<RuntimeError> {
         let limit = self
             .raft_uncommitted_admission
             .max_uncommitted_bytes_per_group?;
         let current = self.raft_uncommitted_bytes.load(placement.raft_group_id);
-        if current.saturating_add(incoming_bytes) <= limit {
+        if current.saturating_add(incoming_bytes) <= limit || (whole_when_idle && current == 0) {
             return None;
         }
         Some(RuntimeError::GroupEngine {

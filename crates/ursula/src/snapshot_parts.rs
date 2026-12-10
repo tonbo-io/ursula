@@ -112,13 +112,19 @@ const COPY_FIXED_PIECES: u64 = 1 + COLD_OBJECT_WRITE_CONCURRENCY as u64;
 
 /// The charge of a copy at the fewest pieces in flight: what the in-flight
 /// body budget must hold besides one request, which configuration checks
-/// (`ursula_config::ServerConfig::MIN_INFLIGHT_BODY_SIZE_WITH_COLD`).
+/// (`ursula_config::ServerConfig::MIN_INFLIGHT_BODY_SIZE`).
 pub(crate) const MIN_COPY_BYTES: u64 =
     COLD_SNAPSHOT_READ_PIECE_BYTES * (MIN_PIECES_IN_FLIGHT + COPY_FIXED_PIECES);
 
 const _: () = assert!(
+    limits::MAX_REQUEST_BYTES + ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES
+        <= ursula_config::ServerConfig::MIN_INFLIGHT_BODY_SIZE,
+    "without a cold store, the smallest budget configuration admits must hold a request and a whole inline assembly"
+);
+
+const _: () = assert!(
     limits::MAX_REQUEST_BYTES + MIN_COPY_BYTES
-        <= ursula_config::ServerConfig::MIN_INFLIGHT_BODY_SIZE_WITH_COLD,
+        <= ursula_config::ServerConfig::MIN_INFLIGHT_BODY_SIZE,
     "the smallest budget configuration admits must hold a request and a copy"
 );
 

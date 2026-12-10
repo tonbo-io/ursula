@@ -260,7 +260,13 @@ impl GroupCounts {
             .filter(|(group, count)| self.leader_term(**group) == Some(count.term))
             .map(|(group, count)| {
                 let mut buckets = BTreeMap::<String, u64>::new();
-                for stream in count.streams.values().filter(|stream| stream.parts > 0) {
+                // A replicated (inline) count holds a bucket's bytes with no
+                // part count, so a count with bytes reports them too.
+                for stream in count
+                    .streams
+                    .values()
+                    .filter(|stream| stream.parts > 0 || stream.bytes > 0)
+                {
                     let bytes = buckets.entry(stream.bucket_id.clone()).or_default();
                     *bytes = bytes.saturating_add(stream.bytes);
                 }

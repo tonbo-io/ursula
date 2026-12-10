@@ -517,6 +517,22 @@ macro_rules! group_operations {
 
 crate::ops::runtime_operations!(group_operations);
 
+impl GroupCommand {
+    /// Whether the command's body arrives whole and cannot be split: a
+    /// single-PUT snapshot, a staged set of packs, or one inline part. Such a
+    /// command is admitted on a group with nothing uncommitted even above
+    /// the per-group cap, which it would otherwise exceed forever; while
+    /// anything else is uncommitted it waits, retryable, like any write.
+    pub(crate) fn admitted_whole_when_idle(&self) -> bool {
+        matches!(
+            self,
+            Self::PublishSnapshot { .. }
+                | Self::StagePacks { .. }
+                | Self::StageInlineSnapshotPart { .. }
+        )
+    }
+}
+
 pub(crate) struct GroupActor {
     pub(crate) deferred: Option<Traced<GroupCommand>>,
     pub(crate) placement: ShardPlacement,
