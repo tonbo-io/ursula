@@ -989,7 +989,7 @@ mod tests {
                 Request {
                     keys: precondition(),
                     snapshot_digest: Some(digest),
-                    body: Arc::from(b"USS3".to_vec()),
+                    body: Arc::from(b"USS4".to_vec()),
                     ..Request::new(Method::Put, Target::Snapshot { offset })
                 },
                 Some(WriteKind::Publish),

@@ -10,14 +10,11 @@
 //!   [`COMMIT`] cuts into.
 //! - [`SEGMENT`]: a `USL1` segment header and one record of each kind, and [`FRESH_HEADER`]: a
 //!   fresh build's header, with no `supersedes` and no claim.
-//! - [`SNAPSHOT_HEADER`]: a `USS3` snapshot body's 56-byte header.
 //! - [`MARKER`] and [`EMPTY_PAGE_ONE_BLAKE3`]: the page-1 marker, and page 1 of an empty
 //!   generation.
 //! - [`MANIFEST`]: a salvage's `manifest.json`.
 //! - [`HOST_RECORD`] and [`HOST_RECORD_NAME`]: a host directory's record of a cache directory, and
 //!   its name (design: Hosts), frozen within a release line.
-
-use std::io::Cursor;
 
 use ursula_headers::Epoch;
 use ursula_headers::Incarnation;
@@ -33,9 +30,6 @@ use super::segment;
 use super::segment::RecordBody;
 use super::segment::SegmentHeader;
 use super::segment::Tail;
-use super::snapshot;
-use super::snapshot::SnapshotFields;
-use super::snapshot::SnapshotHeader;
 use crate::hostdir;
 use crate::ids::Activation;
 use crate::ids::CommitId;
@@ -97,12 +91,6 @@ const FRESH_HEADER: &str = "\
     00 0000 0400 2f622f73\
     0200000000001000 0200000000000000 0200000000000000 6300000000000000 0000000000000000\
     00 37ffc760";
-
-/// The header of a snapshot at offset 4242, epoch 3, last commit `(11..11, 5)`, of one page whose
-/// bytes are all 0x5a.
-const SNAPSHOT_HEADER: &str = "\
-    55535333 9210000000000000 0300000000000000 11111111111111111111111111111111\
-    0500000000000000 01000000 498cf137 1615e289";
 
 /// The page-1 marker of lineage `11..11`.
 const MARKER: &str = "557273756c613038 1111111111111111";
@@ -326,31 +314,6 @@ fn a_fresh_builds_segment_header_is_frozen() {
     let (again, seed) = segment::encode_header(&scan.header).unwrap();
     assert_eq!(seed, scan.seed);
     assert_eq!(again, bytes);
-}
-
-#[test]
-fn the_snapshot_header_is_frozen() {
-    let bytes = unhex(SNAPSHOT_HEADER);
-    let (header, start) = snapshot::read_header(&bytes).unwrap();
-    assert_eq!(start, snapshot::HEADER);
-    assert_eq!(header, SnapshotHeader {
-        fields: SnapshotFields {
-            offset: Offset::from_u64(4242),
-            epoch: epoch(),
-            last: commit_id(),
-        },
-        pages: 1,
-        crc: crc32c::crc32c(&[0x5a; PAGE]),
-    });
-    let mut body = Vec::new();
-    let written = snapshot::write_body(
-        &header.fields,
-        &mut Cursor::new(vec![0x5a; PAGE]),
-        &mut body,
-    )
-    .unwrap();
-    assert_eq!(written, header);
-    assert_eq!(body.get(..snapshot::HEADER), Some(bytes.as_slice()));
 }
 
 #[test]

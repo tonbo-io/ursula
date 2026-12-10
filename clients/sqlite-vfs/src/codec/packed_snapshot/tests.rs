@@ -65,7 +65,6 @@ fn every_prefix_and_header_bit_is_checked() {
             .fields,
         sample(65).fields
     );
-    crate::codec::snapshot::read_header(&bytes).unwrap_err();
 }
 
 fn fix_checksums(bytes: &mut [u8]) {

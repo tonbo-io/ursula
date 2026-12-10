@@ -6,23 +6,12 @@
 //! ACK(k, W), then publishes dirty segments through [`packed`]. The UPM1 reference moves only
 //! after confirmed publication and before retention moves one snapshot behind. Fills and main-db
 //! durability belong to the generation's existing fill lock and F2 path.
-//!
-//! The full-image USS3 encoding and parts-publish helpers remain for their existing callers;
-//! the bound writer and import publish USS4.
 
 pub(crate) mod packed;
 
 use std::collections::hash_map::RandomState;
-#[cfg(test)]
-use std::fs::File;
 use std::hash::BuildHasher;
 use std::hash::Hasher;
-#[cfg(test)]
-use std::io::BufWriter;
-#[cfg(test)]
-use std::io::Write;
-#[cfg(test)]
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -44,30 +33,18 @@ use ursula_headers::Incarnation;
 use ursula_headers::IncarnationPrecondition;
 use ursula_headers::MAX_SNAPSHOT_PARTS;
 use ursula_headers::Offset;
-#[cfg(test)]
-use ursula_headers::PartsCommit;
-#[cfg(test)]
-use ursula_headers::PartsManifest;
 use ursula_headers::ProducerRequestHeaders;
 use ursula_headers::ReleaseLine;
 use ursula_headers::SizeLimit;
 use ursula_headers::SnapshotDigest;
-#[cfg(test)]
-use ursula_headers::SnapshotPublishAnswer;
 use ursula_headers::SnapshotRef;
 use ursula_headers::StreamHead;
 use ursula_headers::WriteOutcome;
 
 use crate::codec::PAGE;
-#[cfg(test)]
-use crate::codec::digest::SnapshotDigester;
-#[cfg(test)]
-use crate::codec::frame::CONTENT_TYPE;
 use crate::codec::segment::RecordBody;
 use crate::codec::snapshot::SnapshotError;
 use crate::codec::snapshot::SnapshotFields;
-#[cfg(test)]
-use crate::codec::snapshot::write_body;
 use crate::config::SnapshotHold;
 use crate::db::Binding;
 use crate::db::LogRefused;
@@ -580,11 +557,6 @@ pub(crate) enum SizeBound {
     /// The request limit `L` of a single request, which a `413` named.
     #[error("above the request limit of {0} bytes")]
     Request(u64),
-    /// Above `L`, and the stream takes no parts: no cold store (no `Ursula-Max-Snapshot-Bytes`,
-    /// or a `501`).
-    #[error("above the request limit of {request} bytes, and the stream takes no parts")]
-    #[cfg(test)]
-    NoParts { request: u64 },
     /// The snapshot limit of a commit in parts, which the HEAD or a `413` named.
     #[error("above the snapshot limit of {0} bytes")]
     Snapshot(u64),
@@ -1010,50 +982,6 @@ fn base(b: &Binding, k: Position, conn: &Private) -> Result<(), SnapshotFailure>
     Ok(())
 }
 
-/// A writer that computes the snapshot digest and counts what goes through it.
-#[cfg(test)]
-struct Digesting<W> {
-    out: W,
-    digester: SnapshotDigester,
-    len: u64,
-}
-
-#[cfg(test)]
-impl<W: Write> Write for Digesting<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.out.write(buf)?;
-        let written = buf.get(..n).unwrap_or_default();
-        self.digester.update(written);
-        self.len = self
-            .len
-            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.out.flush()
-    }
-}
-
-/// Writes the `USS3` body of the image read from `image` to `path`: its length and
-/// `Stream-Snapshot-Digest`.
-#[cfg(test)]
-pub(crate) fn write_snapshot(
-    fields: &SnapshotFields,
-    image: &mut File,
-    path: &Path,
-) -> Result<(u64, SnapshotDigest), SnapshotFailure> {
-    let file = File::create(path).map_err(io("create", path))?;
-    let mut out = Digesting {
-        out: BufWriter::new(file),
-        digester: SnapshotDigester::new(CONTENT_TYPE),
-        len: 0,
-    };
-    write_body(fields, image, &mut out)?;
-    out.flush().map_err(io("write", path))?;
-    Ok((out.len, out.digester.finalize()))
-}
-
 /// The stream as the snapshot thread reaches it: under the binding's cluster and token.
 pub(crate) struct Remote<'a> {
     pub(crate) transport: &'a dyn Transport,
@@ -1062,18 +990,6 @@ pub(crate) struct Remote<'a> {
     /// The deployment the binding's generation was built on.
     pub(crate) cluster_id: &'a str,
     pub(crate) incarnation: Incarnation,
-}
-
-/// A publish of a snapshot body written to a file.
-#[cfg(test)]
-pub(crate) struct Publish<'a> {
-    pub(crate) remote: Remote<'a>,
-    /// The replicator's request limit `L` (the latest HEAD's, a typed `413`'s, the configured).
-    pub(crate) request_limit: u64,
-    pub(crate) offset: Offset,
-    pub(crate) digest: SnapshotDigest,
-    pub(crate) body: &'a Path,
-    pub(crate) len: u64,
 }
 
 /// Attempts per request before a publish fails as an outage. A parts commit is repeated for
@@ -1223,168 +1139,6 @@ pub(crate) enum Until {
     Deadline(Instant),
 }
 
-/// How a body goes up: in one request, or in parts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(test)]
-enum Upload {
-    /// One `PUT` of the whole body, at most the request limit.
-    Single,
-    /// `count` parts of `part_bytes` (the last one shorter), then a commit.
-    Parts { part_bytes: u64, count: u32 },
-}
-
-#[cfg(test)]
-impl Upload {
-    /// How a body of `len` bytes goes up under the request limit `limit` and the HEAD's snapshot
-    /// limit `max_snapshot` (`None`: the stream takes no parts), or why it cannot.
-    fn plan(len: u64, limit: u64, max_snapshot: Option<u64>) -> Result<Self, SizeBound> {
-        if len <= limit {
-            return Ok(Self::Single);
-        }
-        let Some(max_snapshot) = max_snapshot else {
-            return Err(SizeBound::NoParts { request: limit });
-        };
-        if len > max_snapshot {
-            return Err(SizeBound::Snapshot(max_snapshot));
-        }
-        let count = len
-            .div_ceil(limit.max(1))
-            .try_into()
-            .ok()
-            .filter(|count| *count <= MAX_SNAPSHOT_PARTS);
-        match count {
-            Some(count) => Ok(Self::Parts {
-                part_bytes: limit,
-                count,
-            }),
-            None => Err(SizeBound::Parts { part_bytes: limit }),
-        }
-    }
-}
-
-/// Publishes the body (step 7 of the module docs) and moves retention one snapshot behind.
-#[cfg(test)]
-pub(crate) fn publish(p: &Publish<'_>) -> Result<Outcome, SnapshotFailure> {
-    let head = p.remote.head()?;
-    let limit = p.request_limit.min(head.max_request_bytes());
-    let upload = Upload::plan(p.len, limit, head.max_snapshot_bytes()).map_err(|bound| {
-        SnapshotFailure::TooLarge {
-            bytes: p.len,
-            bound,
-        }
-    })?;
-    let (what, answer) = match upload {
-        Upload::Single => {
-            let body = std::fs::read(p.body).map_err(io("read", p.body))?;
-            let request = Request {
-                keys: p.remote.keys(),
-                content_type: Some(CONTENT_TYPE.to_owned()),
-                snapshot_digest: Some(p.digest),
-                body: Arc::from(body),
-                ..Request::new(Method::Put, Target::Snapshot { offset: p.offset })
-            };
-            (
-                "snapshot publish",
-                p.remote.send("snapshot publish", &request)?,
-            )
-        }
-        Upload::Parts { part_bytes, count } => {
-            ("snapshot commit", publish_parts(p, part_bytes, count)?)
-        }
-    };
-    match decided(p, what, upload, limit, &answer)? {
-        Outcome::Published { .. } => {}
-        other => return Ok(other),
-    }
-    // Retention trails one snapshot behind: a host that read the previous snapshot (or whose
-    // generation is past it) still finds the frames after it. The snapshot is published whatever
-    // the move does, and a move that fails is tried again after the next snapshot.
-    let previous = head
-        .snapshot()
-        .map(|s| s.offset)
-        .filter(|previous| *previous < p.offset && *previous > head.retained_offset());
-    if let Some(previous) = previous {
-        let request = Request {
-            keys: p.remote.keys(),
-            ..Request::new(Method::Put, Target::Retention { offset: previous })
-        };
-        match p.remote.send("retention move", &request) {
-            // Moved, or already past it (monotonic).
-            Ok(answer)
-                if matches!(answer.typed, Ok(Typed::Retained { .. })) || answer.status == 409 => {}
-            Ok(answer) => log::emit(Level::Warn, "retention_failed", &[
-                ("offset", &previous),
-                ("status", &answer.status),
-            ]),
-            Err(e) => log::emit(Level::Warn, "retention_failed", &[
-                ("offset", &previous),
-                ("reason", &e),
-            ]),
-        }
-    }
-    Ok(Outcome::Published { offset: p.offset })
-}
-
-/// What a publish's or a commit's definite answer decides (S4): published only by a `204` naming
-/// our offset and digest.
-#[cfg(test)]
-fn decided(
-    p: &Publish<'_>,
-    what: &'static str,
-    upload: Upload,
-    limit: u64,
-    answer: &Answer,
-) -> Result<Outcome, SnapshotFailure> {
-    let ours = SnapshotRef {
-        offset: p.offset,
-        digest: p.digest,
-    };
-    let too_large = |bound| SnapshotFailure::TooLarge {
-        bytes: p.len,
-        bound,
-    };
-    match &answer.typed {
-        // A `409` naming our offset and digest as the latest is ours, published by an earlier
-        // attempt: checked before any other conflict.
-        Ok(Typed::Snapshot(
-            SnapshotPublishAnswer::Published { snapshot, .. }
-            | SnapshotPublishAnswer::Conflict { latest: snapshot },
-        )) if *snapshot == ours => Ok(Outcome::Published { offset: p.offset }),
-        Ok(Typed::Snapshot(conflict @ SnapshotPublishAnswer::Conflict { latest }))
-            if conflict.supersedes(p.offset) =>
-        {
-            Ok(Outcome::Superseded {
-                offset: latest.offset,
-            })
-        }
-        Ok(Typed::Snapshot(SnapshotPublishAnswer::Conflict { latest }))
-            if latest.offset == p.offset =>
-        {
-            Err(SnapshotFailure::Conflict { offset: p.offset })
-        }
-        // Below retention: retention only moves to a published snapshot, so a later one
-        // superseded this one; the HEAD names it.
-        Ok(Typed::Untyped) if answer.status == 410 => match p.remote.head()?.snapshot() {
-            Some(latest) if latest.offset > p.offset => Ok(Outcome::Superseded {
-                offset: latest.offset,
-            }),
-            Some(_) | None => Err(SnapshotFailure::Status { what, status: 410 }),
-        },
-        Ok(Typed::TooLarge(bound)) => Err(too_large(size_bound(*bound))),
-        // A commit's `501`: the stream takes no parts. A single request at or under the limit
-        // was not refused for its size.
-        Ok(Typed::Untyped) if answer.status == 501 && upload != Upload::Single => {
-            Err(too_large(SizeBound::NoParts { request: limit }))
-        }
-        Ok(Typed::IncarnationMismatch(_)) => Err(SnapshotFailure::TokenChanged),
-        Err(_malformed) => Err(SnapshotFailure::Malformed { what }),
-        Ok(_) => Err(SnapshotFailure::Status {
-            what,
-            status: answer.status,
-        }),
-    }
-}
-
 /// The bound a `413` named.
 fn size_bound(limit: Option<SizeLimit>) -> SizeBound {
     match limit {
@@ -1392,152 +1146,6 @@ fn size_bound(limit: Option<SizeLimit>) -> SizeBound {
         Some(SizeLimit::Snapshot(bytes)) => SizeBound::Snapshot(bytes),
         Some(SizeLimit::PackedSnapshot(bytes)) => SizeBound::Packed(bytes),
         None => SizeBound::Unnamed,
-    }
-}
-
-/// Stages the body in `count` parts of `part_bytes` and commits them: the commit's definite
-/// answer. A `400` stages every part again, under new ids, [`COMMIT_RESTAGES`] times.
-#[cfg(test)]
-fn publish_parts(p: &Publish<'_>, part_bytes: u64, count: u32) -> Result<Answer, SnapshotFailure> {
-    let file = File::open(p.body).map_err(io("open", p.body))?;
-    let mut restages: u32 = 0;
-    loop {
-        let manifest = stage_parts(p, &file, part_bytes, count).inspect_err(|_failed| {
-            discard_parts(p);
-        })?;
-        log::emit(Level::Info, "snapshot_parts_staged", &[
-            ("offset", &p.offset),
-            ("parts", &count),
-            ("bytes", &p.len),
-        ]);
-        let answer = commit_parts(p, &manifest).inspect_err(|_undecided| {
-            discard_parts(p);
-        })?;
-        if answer.status != 400 || restages >= COMMIT_RESTAGES {
-            return Ok(answer);
-        }
-        restages = restages.saturating_add(1);
-        log::emit(Level::Warn, "snapshot_parts_restaged", &[
-            ("offset", &p.offset),
-            ("parts", &count),
-        ]);
-    }
-}
-
-/// Stages every part, read from the body file one at a time (S6): each under the id its own
-/// `201` names, so a part whose answer was lost is staged again and gets a new id. The manifest
-/// lists this staging's ids alone, in order.
-#[cfg(test)]
-fn stage_parts(
-    p: &Publish<'_>,
-    file: &File,
-    part_bytes: u64,
-    count: u32,
-) -> Result<PartsManifest, SnapshotFailure> {
-    let what = "snapshot part";
-    let mut ids = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
-    for index in 0..count {
-        // The binding retired or reset, or an import ran out of time: no part more goes out.
-        if p.remote.snapper.stopped() {
-            return Err(SnapshotFailure::Reset);
-        }
-        let at = u64::from(index).saturating_mul(part_bytes);
-        let len = part_bytes.min(p.len.saturating_sub(at));
-        let mut bytes = vec![0; usize::try_from(len).unwrap_or(usize::MAX)];
-        file.read_exact_at(&mut bytes, at)
-            .map_err(io("read", p.body))?;
-        let request = Request {
-            keys: p.remote.keys(),
-            body: Arc::from(bytes),
-            ..Request::new(Method::Post, Target::SnapshotParts { offset: p.offset })
-        };
-        let answer = p.remote.send_until(
-            what,
-            &request,
-            Until::Attempts(PUBLISH_ATTEMPTS),
-            transient_part,
-        )?;
-        match answer.typed {
-            Ok(Typed::PartStaged(staged)) => ids.push(staged.part),
-            Ok(Typed::IncarnationMismatch(_)) => return Err(SnapshotFailure::TokenChanged),
-            Ok(Typed::TooLarge(bound)) => {
-                return Err(SnapshotFailure::TooLarge {
-                    bytes: p.len,
-                    bound: size_bound(bound),
-                });
-            }
-            // The stream's limit of staged parts: the caller discards them, and the next attempt
-            // stages again.
-            Ok(Typed::StagedPartsFull) => {
-                return Err(SnapshotFailure::StagedPartsFull {
-                    status: answer.status,
-                });
-            }
-            Ok(Typed::Untyped) if answer.status == 501 => {
-                return Err(SnapshotFailure::TooLarge {
-                    bytes: p.len,
-                    bound: SizeBound::NoParts {
-                        request: part_bytes,
-                    },
-                });
-            }
-            Err(_malformed) => return Err(SnapshotFailure::Malformed { what }),
-            Ok(_) => {
-                return Err(SnapshotFailure::Status {
-                    what,
-                    status: answer.status,
-                });
-            }
-        }
-    }
-    // Ids the server repeated break its own contract.
-    PartsManifest::new(ids).map_err(|_repeated| SnapshotFailure::Malformed { what })
-}
-
-/// Sends the commit of `manifest` until a definite answer (S4): the identical request, keyed by
-/// `(W, digest)`, after every answer that decides nothing, for up to [`COMMIT_DEADLINE`]. Its
-/// answer may wait for the server to copy its parts ([`Request::answer_wait`]).
-#[cfg(test)]
-fn commit_parts(p: &Publish<'_>, manifest: &PartsManifest) -> Result<Answer, SnapshotFailure> {
-    let request = Request {
-        keys: p.remote.keys(),
-        content_type: Some(CONTENT_TYPE.to_owned()),
-        parts: Some(Box::new(PartsCommit::for_manifest(manifest, p.digest))),
-        body: Arc::from(manifest.render().into_bytes()),
-        ..Request::new(Method::Put, Target::Snapshot { offset: p.offset })
-    };
-    let now = Instant::now();
-    let deadline = now.checked_add(COMMIT_DEADLINE).unwrap_or(now);
-    p.remote.send_until(
-        "snapshot commit",
-        &request,
-        Until::Deadline(deadline),
-        transient,
-    )
-}
-
-/// Discards the stream's staged parts (`DELETE {stream}/snapshot/parts`, under the token) after a
-/// staging or a commit that failed before its answer decided it: one attempt, best effort. The
-/// server sweeps what this leaves after a day, so nothing depends on it.
-#[cfg(test)]
-fn discard_parts(p: &Publish<'_>) {
-    let request = Request {
-        keys: p.remote.keys(),
-        ..Request::new(Method::Delete, Target::StagedParts)
-    };
-    match p
-        .remote
-        .send_until("parts discard", &request, Until::Attempts(1), transient)
-    {
-        Ok(answer) if (200..300).contains(&answer.status) => {}
-        Ok(answer) => log::emit(Level::Info, "snapshot_parts_left", &[
-            ("offset", &p.offset),
-            ("status", &answer.status),
-        ]),
-        Err(e) => log::emit(Level::Info, "snapshot_parts_left", &[
-            ("offset", &p.offset),
-            ("reason", &e),
-        ]),
     }
 }
 

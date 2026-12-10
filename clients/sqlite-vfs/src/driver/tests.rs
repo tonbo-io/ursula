@@ -1219,6 +1219,45 @@ fn publish_image(server: &mut ModelServer, last: CommitId, image: &[u8]) -> ursu
     tail
 }
 
+/// Publishes a one-page packed snapshot at the stream's tail through `transport`, as a binding of
+/// `cluster_id` under `token`.
+fn publish_packed(
+    server: &Arc<Mutex<ModelServer>>,
+    transport: &dyn Transport,
+    cluster_id: &str,
+    token: ursula_headers::Incarnation,
+) -> Result<crate::snapshotter::Outcome, crate::snapshotter::SnapshotFailure> {
+    let bytes = server.lock().unwrap().frames(PATH).unwrap().to_vec();
+    let fields = crate::codec::snapshot::SnapshotFields {
+        offset: ursula_headers::Offset::from_u64(bytes.len() as u64),
+        epoch: highest_claim(&bytes),
+        last: CommitId {
+            lineage: crate::ids::Lineage([1; 16]),
+            position: Position(2),
+        },
+    };
+    let snapper = crate::snapshotter::Snapper::default();
+    let spool = TempDir::new("driver-publish-spool");
+    let image = vec![0x5a; 4096];
+    crate::snapshotter::packed::publish(
+        &crate::snapshotter::Remote {
+            transport,
+            snapper: &snapper,
+            cluster_id,
+            incarnation: token,
+        },
+        spool.path(),
+        fields,
+        1,
+        None,
+        u64::MAX,
+        |first, count| Ok(image[first as usize * 4096..(first + count) as usize * 4096].to_vec()),
+        || Ok(()),
+        |_snapshot| Ok(()),
+    )
+    .map(|published| published.outcome)
+}
+
 /// [`snapshot_as`] by an owner of another lineage.
 fn snapshot_and_retain(server: &mut ModelServer) {
     snapshot_as(server, CommitId {
@@ -1289,98 +1328,6 @@ fn published_world() -> (Arc<Mutex<ModelServer>>, ursula_headers::Incarnation) {
     (Arc::new(Mutex::new(server)), token)
 }
 
-/// A `USS3` body file of `pages` pages at `offset`, written as the snapshot thread writes it.
-struct BodyFile {
-    _dir: TempDir,
-    path: std::path::PathBuf,
-    offset: ursula_headers::Offset,
-    len: u64,
-    digest: ursula_headers::SnapshotDigest,
-}
-
-fn body_file(offset: u64, pages: usize) -> BodyFile {
-    let dir = TempDir::new("driver-publish-body");
-    let image_path = dir.path().join("image");
-    // Bytes that do not compress, so the body spans about as many bytes as the image.
-    let mut state = 0x2545_f491_4f6c_dd1d_u64 ^ offset;
-    let image: Vec<u8> = (0..pages * 4096)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect();
-    std::fs::write(&image_path, &image).unwrap();
-    let mut image = std::fs::File::open(&image_path).unwrap();
-    let fields = crate::codec::snapshot::SnapshotFields {
-        offset: ursula_headers::Offset::from_u64(offset),
-        epoch: Epoch::try_from(1).unwrap(),
-        last: CommitId {
-            lineage: crate::ids::Lineage([1; 16]),
-            position: Position(2),
-        },
-    };
-    let path = dir.path().join("body");
-    let (len, digest) = crate::snapshotter::write_snapshot(&fields, &mut image, &path).unwrap();
-    BodyFile {
-        _dir: dir,
-        path,
-        offset: fields.offset,
-        len,
-        digest,
-    }
-}
-
-/// Publishes `body` under `request_limit` through the model transport.
-fn publish_file(
-    server: &Arc<Mutex<ModelServer>>,
-    token: ursula_headers::Incarnation,
-    request_limit: u64,
-    body: &BodyFile,
-) -> Result<crate::snapshotter::Outcome, crate::snapshotter::SnapshotFailure> {
-    let transport = ModelTransport::new(Arc::clone(server), PATH);
-    publish_through(&transport, token, request_limit, body)
-}
-
-/// Publishes `body` under `request_limit` through `transport`.
-fn publish_through(
-    transport: &dyn Transport,
-    token: ursula_headers::Incarnation,
-    request_limit: u64,
-    body: &BodyFile,
-) -> Result<crate::snapshotter::Outcome, crate::snapshotter::SnapshotFailure> {
-    let snapper = crate::snapshotter::Snapper::default();
-    crate::snapshotter::publish(&crate::snapshotter::Publish {
-        remote: crate::snapshotter::Remote {
-            transport,
-            snapper: &snapper,
-            cluster_id: "cluster-a",
-            incarnation: token,
-        },
-        request_limit,
-        offset: body.offset,
-        digest: body.digest,
-        body: &body.path,
-        len: body.len,
-    })
-}
-
-/// Publishes a body of `pages` pages at the stream's tail under `request_limit`.
-fn publish_at_tail(
-    server: &Arc<Mutex<ModelServer>>,
-    token: ursula_headers::Incarnation,
-    request_limit: u64,
-    pages: usize,
-) -> Result<crate::snapshotter::Outcome, crate::snapshotter::SnapshotFailure> {
-    let tail = tail_of(server);
-    publish_file(server, token, request_limit, &body_file(tail, pages))
-}
-
-fn tail_of(server: &Arc<Mutex<ModelServer>>) -> u64 {
-    server.lock().unwrap().frames(PATH).unwrap().len() as u64
-}
-
 /// The stream's retained offset and latest snapshot offset, from a HEAD.
 fn retention(server: &Arc<Mutex<ModelServer>>) -> (u64, Option<u64>) {
     let request = Request::new(Method::Head, Target::Stream);
@@ -1400,258 +1347,6 @@ fn retention(server: &Arc<Mutex<ModelServer>>) -> (u64, Option<u64>) {
     }
 }
 
-/// Appends an unkeyed frame of bytes so the tail moves, as another commit would.
-fn grow(server: &Arc<Mutex<ModelServer>>) {
-    let commit = frame::encode_commit(
-        CommitId {
-            lineage: crate::ids::Lineage([1; 16]),
-            position: Position(3),
-        },
-        &CommitRecord {
-            db_pages_after: 1,
-            pages: vec![(1, sqlite(Box::new([5; 4096])))],
-        },
-    )
-    .unwrap();
-    server
-        .lock()
-        .unwrap()
-        .foreign_append(PATH, &commit)
-        .unwrap();
-}
-
-// A publish names the digest; retention moves to the snapshot before it, one behind, and
-// never before a first snapshot.
-#[test]
-fn publishes_keep_retention_one_snapshot_behind() {
-    let (server, token) = published_world();
-    let first = server.lock().unwrap().frames(PATH).unwrap().len() as u64;
-    let outcome = publish_at_tail(&server, token, 32 << 20, 2).unwrap();
-    assert_eq!(outcome, crate::snapshotter::Outcome::Published {
-        offset: ursula_headers::Offset::from_u64(first),
-    });
-    assert_eq!(retention(&server), (0, Some(first)));
-    // Publishing the same body again is a repeat: still published.
-    assert!(matches!(
-        publish_at_tail(&server, token, 32 << 20, 2),
-        Ok(crate::snapshotter::Outcome::Published { .. })
-    ));
-    grow(&server);
-    let second = server.lock().unwrap().frames(PATH).unwrap().len() as u64;
-    publish_at_tail(&server, token, 32 << 20, 2).unwrap();
-    assert_eq!(retention(&server), (first, Some(second)));
-    grow(&server);
-    let third = server.lock().unwrap().frames(PATH).unwrap().len() as u64;
-    publish_at_tail(&server, token, 32 << 20, 2).unwrap();
-    assert_eq!(retention(&server), (second, Some(third)));
-    // Another body at the same offset conflicts: snapshots stop with stream_state.
-    let e = publish_at_tail(&server, token, 32 << 20, 3).unwrap_err();
-    assert!(
-        matches!(e, crate::snapshotter::SnapshotFailure::Conflict { .. }),
-        "{e}"
-    );
-    assert!(e.to_string().starts_with("stream_state: "));
-}
-
-/// A change to the server before a parts commit reaches it.
-type CommitHook = Box<dyn FnMut(&mut ModelServer) + Send>;
-
-/// A transport to the model that runs a hook on the server before each parts commit it sends.
-struct BeforeCommit {
-    server: Arc<Mutex<ModelServer>>,
-    inner: ModelTransport,
-    hook: Mutex<CommitHook>,
-    commits: Mutex<u32>,
-}
-
-impl BeforeCommit {
-    fn new(
-        server: &Arc<Mutex<ModelServer>>,
-        hook: impl FnMut(&mut ModelServer) + Send + 'static,
-    ) -> Self {
-        Self {
-            server: Arc::clone(server),
-            inner: ModelTransport::new(Arc::clone(server), PATH),
-            hook: Mutex::new(Box::new(hook)),
-            commits: Mutex::new(0),
-        }
-    }
-}
-
-impl Transport for BeforeCommit {
-    fn send(&self, request: &Request, attempt: crate::transport::Attempt) -> Exchange {
-        if request.parts.is_some() {
-            *self.commits.lock().unwrap() += 1;
-            (self.hook.lock().unwrap())(&mut self.server.lock().unwrap());
-        }
-        self.inner.send(request, attempt)
-    }
-}
-
-/// A published world whose stream takes snapshots in parts (a cold store's limit).
-fn cold_world() -> (Arc<Mutex<ModelServer>>, ursula_headers::Incarnation) {
-    let (server, token) = published_world();
-    let mut limits = server.lock().unwrap().limits();
-    limits.max_snapshot_bytes = Some(1 << 30);
-    server.lock().unwrap().set_limits(limits);
-    (server, token)
-}
-
-/// The latest snapshot's body on the model.
-fn snapshot_body(server: &Arc<Mutex<ModelServer>>, token: ursula_headers::Incarnation) -> Vec<u8> {
-    let (_, Some(offset)) = retention(server) else {
-        panic!("no snapshot");
-    };
-    let request = Request::snapshot_read(
-        ursula_headers::Offset::from_u64(offset),
-        token,
-        crate::wire::SnapshotPart::Chunk {
-            first: 0,
-            last: u64::MAX - 1,
-        },
-    );
-    let answer = server
-        .lock()
-        .unwrap()
-        .handle(PATH, &request)
-        .parse(&request);
-    assert_eq!(answer.status, 206);
-    answer.body
-}
-
-// A body above the request limit, on a stream with a cold store, is staged in parts of the limit
-// read from the file and committed: published once the 204 names it, the parts consumed, the
-// assembled body the file, and retention one behind as for a single request.
-#[test]
-fn a_body_above_the_request_limit_publishes_in_parts() {
-    let (server, token) = cold_world();
-    let first = tail_of(&server);
-    let body = body_file(first, 4);
-    assert!(body.len > 4 * 4096);
-    let outcome = publish_file(&server, token, 4096, &body).unwrap();
-    assert_eq!(outcome, crate::snapshotter::Outcome::Published {
-        offset: ursula_headers::Offset::from_u64(first),
-    });
-    assert_eq!(
-        snapshot_body(&server, token),
-        std::fs::read(&body.path).unwrap()
-    );
-    assert_eq!(server.lock().unwrap().staged_parts(), 0);
-    assert_eq!(retention(&server), (0, Some(first)));
-    grow(&server);
-    let second = tail_of(&server);
-    publish_at_tail(&server, token, 4096, 3).unwrap();
-    assert_eq!(retention(&server), (first, Some(second)));
-    // More parts than a commit lists, or above the snapshot limit: not published.
-    let e = publish_at_tail(&server, token, 1, 2).unwrap_err();
-    assert!(
-        matches!(e, crate::snapshotter::SnapshotFailure::TooLarge {
-            bound: crate::snapshotter::SizeBound::Parts { part_bytes: 1 },
-            ..
-        }),
-        "{e}"
-    );
-    let mut limits = server.lock().unwrap().limits();
-    limits.max_snapshot_bytes = Some(4096);
-    server.lock().unwrap().set_limits(limits);
-    let e = publish_at_tail(&server, token, 4096, 2).unwrap_err();
-    assert!(
-        matches!(e, crate::snapshotter::SnapshotFailure::TooLarge {
-            bound: crate::snapshotter::SizeBound::Snapshot(4096),
-            ..
-        }),
-        "{e}"
-    );
-}
-
-// A part whose 201 is lost is staged again under a new id (S6); the commit lists only the ids
-// its staging got, and the lost one is left to the sweep.
-#[test]
-fn a_part_whose_answer_is_lost_is_staged_again_under_a_new_id() {
-    let (server, token) = cold_world();
-    server.lock().unwrap().inject(Scripted {
-        method: Some(Method::Post),
-        fault: Fault::DropAnswer,
-        times: 1,
-    });
-    let body = body_file(tail_of(&server), 3);
-    assert!(matches!(
-        publish_file(&server, token, 4096, &body),
-        Ok(crate::snapshotter::Outcome::Published { .. })
-    ));
-    assert_eq!(
-        snapshot_body(&server, token),
-        std::fs::read(&body.path).unwrap()
-    );
-    assert_eq!(server.lock().unwrap().staged_parts(), 1, "the orphan");
-}
-
-// A commit that meets answers deciding nothing is repeated unchanged (S4): a 503 because the
-// node runs it or other commits, a 502, and a lost answer, after which the repeat is answered
-// 204 from the key with the parts gone.
-#[test]
-fn a_commit_is_repeated_until_a_definite_answer() {
-    let (server, token) = cold_world();
-    for fault in [
-        Fault::CommitRefused(crate::model::faults::CommitRefusal::Busy),
-        Fault::Status {
-            status: 502,
-            retry_after: None,
-        },
-        Fault::DropRequest,
-        Fault::DropAnswer,
-    ] {
-        server.lock().unwrap().inject(Scripted {
-            method: Some(Method::Put),
-            fault,
-            times: 1,
-        });
-    }
-    let body = body_file(tail_of(&server), 3);
-    let transport = BeforeCommit::new(&server, |_| {});
-    assert!(matches!(
-        publish_through(&transport, token, 4096, &body),
-        Ok(crate::snapshotter::Outcome::Published { .. })
-    ));
-    assert_eq!(*transport.commits.lock().unwrap(), 5);
-    assert_eq!(
-        snapshot_body(&server, token),
-        std::fs::read(&body.path).unwrap()
-    );
-    assert_eq!(server.lock().unwrap().staged_parts(), 0);
-}
-
-// A commit answered 400 (its parts were swept) stages every part again, once: published; a second
-// 400 fails the attempt.
-#[test]
-fn a_commit_answered_400_stages_its_parts_again_once() {
-    let (server, token) = cold_world();
-    let sweep = |server: &mut ModelServer| server.advance(24 * 60 * 60 * 1000);
-    let mut swept = false;
-    let transport = BeforeCommit::new(&server, move |server| {
-        if !std::mem::replace(&mut swept, true) {
-            sweep(server);
-        }
-    });
-    let body = body_file(tail_of(&server), 3);
-    assert!(matches!(
-        publish_through(&transport, token, 4096, &body),
-        Ok(crate::snapshotter::Outcome::Published { .. })
-    ));
-    assert_eq!(*transport.commits.lock().unwrap(), 2);
-    grow(&server);
-    let always = BeforeCommit::new(&server, sweep);
-    let e = publish_through(&always, token, 4096, &body_file(tail_of(&server), 3)).unwrap_err();
-    assert!(
-        matches!(e, crate::snapshotter::SnapshotFailure::Status {
-            status: 400,
-            ..
-        }),
-        "{e}"
-    );
-    assert_eq!(*always.commits.lock().unwrap(), 2);
-}
-
 /// A transport to the model that rewrites the answers `rewrite` picks.
 struct Rewrite {
     server: Arc<Mutex<ModelServer>>,
@@ -1663,208 +1358,6 @@ impl Transport for Rewrite {
         let raw = self.server.lock().unwrap().handle(PATH, request);
         Exchange::Answered(Box::new((self.rewrite)(request, raw).parse(request)))
     }
-}
-
-/// `raw` when `request` is not a publish or commit, else `status` alone.
-fn publish_answered(request: &Request, raw: RawAnswer, status: u16) -> RawAnswer {
-    match (request.method, request.target.clone()) {
-        (Method::Put, Target::Snapshot { .. }) => RawAnswer::new(status),
-        _ => raw,
-    }
-}
-
-// A 409 that names our offset and digest as the latest is an earlier attempt's publish: ours,
-// checked before any other conflict, single or in parts.
-#[test]
-fn a_409_naming_our_snapshot_is_published() {
-    let (server, token) = cold_world();
-    let conflict = |request: &Request, raw: RawAnswer| {
-        let answer = raw.parse(request);
-        match (request.method, answer.typed) {
-            (
-                Method::Put,
-                Ok(crate::wire::Typed::Snapshot(
-                    ursula_headers::SnapshotPublishAnswer::Published { snapshot, .. },
-                )),
-            ) => {
-                let latest = ursula_headers::SnapshotPublishAnswer::Conflict { latest: snapshot };
-                let mut raw = RawAnswer::new(latest.status());
-                latest.render(raw.emit());
-                raw
-            }
-            _ => raw,
-        }
-    };
-    for limit in [32 << 20, 4096] {
-        grow(&server);
-        let transport = Rewrite {
-            server: Arc::clone(&server),
-            rewrite: conflict,
-        };
-        let body = body_file(tail_of(&server), 3);
-        assert_eq!(
-            publish_through(&transport, token, limit, &body).unwrap(),
-            crate::snapshotter::Outcome::Published {
-                offset: body.offset
-            },
-            "limit {limit}"
-        );
-    }
-}
-
-// A 501 to a single request at or under the limit is no size refusal: the stream answered 501.
-// To a commit it means the stream takes no parts.
-#[test]
-fn a_501_is_a_size_refusal_only_for_parts() {
-    let (server, token) = cold_world();
-    let transport = Rewrite {
-        server: Arc::clone(&server),
-        rewrite: |request, raw| publish_answered(request, raw, 501),
-    };
-    let e =
-        publish_through(&transport, token, 32 << 20, &body_file(tail_of(&server), 1)).unwrap_err();
-    assert!(
-        matches!(e, crate::snapshotter::SnapshotFailure::Status {
-            status: 501,
-            ..
-        }),
-        "{e}"
-    );
-    assert!(!e.to_string().contains("request limit"), "{e}");
-    let e = publish_through(&transport, token, 4096, &body_file(tail_of(&server), 3)).unwrap_err();
-    assert!(
-        matches!(e, crate::snapshotter::SnapshotFailure::TooLarge {
-            bound: crate::snapshotter::SizeBound::NoParts { request: 4096 },
-            ..
-        }),
-        "{e}"
-    );
-}
-
-// A 413 to a part names the limit it met: not published, too large.
-#[test]
-fn a_413_to_a_part_is_too_large() {
-    let (server, token) = cold_world();
-    let transport = Rewrite {
-        server: Arc::clone(&server),
-        rewrite: |request, raw| match request.target {
-            Target::SnapshotParts { .. } => {
-                let mut raw = RawAnswer::new(ursula_headers::SizeLimit::STATUS);
-                ursula_headers::SizeLimit::Request(2048).render(raw.emit());
-                raw
-            }
-            _ => raw,
-        },
-    };
-    let e = publish_through(&transport, token, 4096, &body_file(tail_of(&server), 3)).unwrap_err();
-    assert!(
-        matches!(e, crate::snapshotter::SnapshotFailure::TooLarge {
-            bound: crate::snapshotter::SizeBound::Request(2048),
-            ..
-        }),
-        "{e}"
-    );
-}
-
-// A part past the stream's limit of staged parts (429) ends the attempt at once: the staged parts
-// are discarded (DELETE), and a later attempt stages again and publishes.
-#[test]
-fn a_part_past_the_staged_limit_discards_the_parts_and_a_later_attempt_publishes() {
-    let (server, token) = cold_world();
-    let mut limits = server.lock().unwrap().limits();
-    limits.max_staged_parts = 2;
-    server.lock().unwrap().set_limits(limits);
-    let body = body_file(tail_of(&server), 4);
-    let e = publish_file(&server, token, 4096, &body).unwrap_err();
-    assert!(
-        matches!(e, crate::snapshotter::SnapshotFailure::StagedPartsFull {
-            status: 429
-        }),
-        "{e}"
-    );
-    assert_eq!(server.lock().unwrap().staged_parts(), 0, "discarded");
-    assert_eq!(retention(&server).1, None);
-    limits.max_staged_parts = crate::model::MAX_STAGED_PARTS;
-    server.lock().unwrap().set_limits(limits);
-    assert_eq!(
-        publish_file(&server, token, 4096, &body).unwrap(),
-        crate::snapshotter::Outcome::Published {
-            offset: body.offset
-        }
-    );
-    assert_eq!(server.lock().unwrap().staged_parts(), 0);
-}
-
-// A 429 to a part that names no limit of staged parts (a gateway's rate limit) is sent again like
-// any transient answer: the publish goes on and nothing is discarded.
-#[test]
-fn a_rate_limited_part_is_sent_again() {
-    let (server, token) = cold_world();
-    server.lock().unwrap().inject(Scripted {
-        method: Some(Method::Post),
-        fault: Fault::Status {
-            status: 429,
-            retry_after: None,
-        },
-        times: 2,
-    });
-    let body = body_file(tail_of(&server), 4);
-    assert_eq!(
-        publish_file(&server, token, 4096, &body).unwrap(),
-        crate::snapshotter::Outcome::Published {
-            offset: body.offset
-        }
-    );
-    assert_eq!(
-        snapshot_body(&server, token),
-        std::fs::read(&body.path).unwrap()
-    );
-}
-
-// A binding that stops while its parts go up sends no part more, and discards the ones staged.
-#[test]
-fn a_stopped_snapshot_thread_stages_no_more_parts() {
-    let (server, token) = cold_world();
-    let body = body_file(tail_of(&server), 4);
-    let transport = ModelTransport::new(Arc::clone(&server), PATH);
-    let snapper = crate::snapshotter::Snapper::default();
-    snapper.stop();
-    let e = crate::snapshotter::publish(&crate::snapshotter::Publish {
-        remote: crate::snapshotter::Remote {
-            transport: &transport,
-            snapper: &snapper,
-            cluster_id: "cluster-a",
-            incarnation: token,
-        },
-        request_limit: 4096,
-        offset: body.offset,
-        digest: body.digest,
-        body: &body.path,
-        len: body.len,
-    })
-    .unwrap_err();
-    assert!(
-        matches!(e, crate::snapshotter::SnapshotFailure::Reset),
-        "{e}"
-    );
-    assert_eq!(server.lock().unwrap().staged_parts(), 0);
-    assert_eq!(retention(&server).1, None);
-}
-
-// A publish behind a later snapshot is superseded, and moves nothing.
-#[test]
-fn a_publish_behind_a_later_snapshot_is_superseded() {
-    let (server, token) = published_world();
-    let stale = server.lock().unwrap().frames(PATH).unwrap().len() as u64;
-    grow(&server);
-    let later = server.lock().unwrap().frames(PATH).unwrap().len() as u64;
-    publish_at_tail(&server, token, 32 << 20, 1).unwrap();
-    // A body for the earlier offset, published after the later one.
-    let outcome = publish_file(&server, token, 32 << 20, &body_file(stale, 1)).unwrap();
-    assert_eq!(outcome, crate::snapshotter::Outcome::Superseded {
-        offset: ursula_headers::Offset::from_u64(later),
-    });
-    assert_eq!(retention(&server), (0, Some(later)));
 }
 
 /// Commits a transaction writing pages `pgnos` (of a db of `size` pages) with `salt`.
@@ -2850,29 +2343,14 @@ fn snapshots_publish_under_the_new_token_and_a_stale_token_is_transient() {
         .history_event(HistoryEvent::NewHistory)
         .unwrap();
     let new = server.lock().unwrap().token(PATH).unwrap();
-    let body = body_file(tail_of(&server), 1);
-    let stale = publish_file(&server, old, 1 << 20, &body).unwrap_err();
+    let transport = ModelTransport::new(Arc::clone(&server), PATH);
+    let stale = publish_packed(&server, &transport, "cluster-a", old).unwrap_err();
     assert!(
         matches!(stale, crate::snapshotter::SnapshotFailure::TokenChanged),
         "{stale}"
     );
     assert!(!stale.stops());
-    let transport = ModelTransport::new(Arc::clone(&server), PATH);
-    let snapper = crate::snapshotter::Snapper::default();
-    let misrouted = crate::snapshotter::publish(&crate::snapshotter::Publish {
-        remote: crate::snapshotter::Remote {
-            transport: &transport,
-            snapper: &snapper,
-            cluster_id: "cluster-b",
-            incarnation: new,
-        },
-        request_limit: 1 << 20,
-        offset: body.offset,
-        digest: body.digest,
-        body: &body.path,
-        len: body.len,
-    })
-    .unwrap_err();
+    let misrouted = publish_packed(&server, &transport, "cluster-b", new).unwrap_err();
     assert!(
         matches!(
             misrouted,
@@ -2881,7 +2359,7 @@ fn snapshots_publish_under_the_new_token_and_a_stale_token_is_transient() {
         "{misrouted}"
     );
     assert!(!misrouted.stops());
-    let published = publish_file(&server, new, 1 << 20, &body).unwrap();
+    let published = publish_packed(&server, &transport, "cluster-a", new).unwrap();
     assert!(matches!(
         published,
         crate::snapshotter::Outcome::Published { .. }
@@ -2894,7 +2372,6 @@ fn snapshots_publish_under_the_new_token_and_a_stale_token_is_transient() {
 #[test]
 fn a_snapshot_head_of_another_line_or_without_identity_publishes_nothing() {
     let (server, token) = published_world();
-    let body = body_file(tail_of(&server), 1);
     let before = retention(&server);
     let other_line = Rewrite {
         server: Arc::clone(&server),
@@ -2909,7 +2386,7 @@ fn a_snapshot_head_of_another_line_or_without_identity_publishes_nothing() {
             raw
         },
     };
-    let e = publish_through(&other_line, token, 1 << 20, &body).unwrap_err();
+    let e = publish_packed(&server, &other_line, "cluster-a", token).unwrap_err();
     assert!(
         matches!(
             e,
@@ -2929,7 +2406,7 @@ fn a_snapshot_head_of_another_line_or_without_identity_publishes_nothing() {
             raw
         },
     };
-    let e = publish_through(&anonymous, token, 1 << 20, &body).unwrap_err();
+    let e = publish_packed(&server, &anonymous, "cluster-a", token).unwrap_err();
     assert!(
         matches!(e, crate::snapshotter::SnapshotFailure::NoServerIdentity),
         "{e}"
