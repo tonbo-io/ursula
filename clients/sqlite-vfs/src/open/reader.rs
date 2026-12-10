@@ -193,10 +193,7 @@ impl Opening {
             if let Some(from) = catch_up.rekey_from {
                 // This catch-up started without pending commits and every applied read was
                 // acknowledged before BASE. Refresh the open-time summary for the takeover.
-                m.recovered.acked = m.log.acked();
-                m.recovered.acked_offset = m.log.acknowledged_offset();
-                m.recovered.log_bytes = m.log.log_bytes();
-                m.recovered.records.clear();
+                refresh(&mut m);
                 return self.takeover(
                     m,
                     catch_up.cluster_id,
@@ -275,8 +272,13 @@ impl Opening {
                         jitter_ms,
                     }
                 }
-                // A `412` or `404`: the HEAD decides again, by the reader rows.
+                // A `412` or `404`: the HEAD decides again, by the reader rows. A catch-up before a
+                // re-key decides on what it acknowledged so far, as a reopen after a crash would.
                 Failure::Restart => {
+                    let mut m = m;
+                    if catch_up.rekey_from.is_some() {
+                        refresh(&mut m);
+                    }
                     let Some(prepared) = &mut self.prepared else {
                         return OpenStep::Fail(OpenError::Panicked);
                     };
@@ -351,6 +353,15 @@ impl Opening {
             attach,
         }))
     }
+}
+
+/// The open-time summary of `m` refreshed from its log, after a catch-up that started without
+/// pending commits and acknowledged every read it applied.
+fn refresh(m: &mut Materialized) {
+    m.recovered.acked = m.log.acked();
+    m.recovered.acked_offset = m.log.acknowledged_offset();
+    m.recovered.log_bytes = m.log.log_bytes();
+    m.recovered.records.clear();
 }
 
 /// The token `head` names and what its history inherited, for a reader bound from it.

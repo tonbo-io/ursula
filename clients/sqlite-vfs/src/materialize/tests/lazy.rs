@@ -2691,6 +2691,110 @@ fn a_readers_fill_after_a_restore_of_the_token_before_past_what_it_inherited_res
     assert!(!present(&bound.handle, 129), "nothing installed");
 }
 
+/// A sparse owner closes cleanly, and the stream moves to a history that inherits it and has a
+/// snapshot past the generation's acknowledged offset: the reopen catches up to that snapshot
+/// before it re-keys (packed snapshots: Re-key of a generation with absent pages, case 3). The
+/// catch-up logs what it reads under the old token, so it does so only when the snapshot lies
+/// within what the new history inherited: a commit and a snapshot under the old token before the
+/// event re-key (`rekeyed`). A commit and a snapshot under the new token after the event lie past
+/// it, bytes only the new history holds, so the reopen rebuilds and salvages instead.
+#[test]
+fn a_sparse_reopen_catches_up_before_its_rekey_only_within_the_inherited_offset() {
+    use crate::driver::Attach;
+    use crate::driver::DriverEvent;
+    use crate::driver::Holder;
+    use crate::driver::OpenId;
+    use crate::driver::core::Core;
+
+    for beyond in [false, true] {
+        let (mut server, mut image, offset) = source(129, 1);
+        publish(&mut server, &image, offset, 1, None);
+        let dir = TempDir::new("sparse-reopen-catch-up");
+        let mut core = Core::new([1; 32]);
+        let mut now = 0;
+        let bound = open_core(
+            &mut core,
+            &mut server,
+            owner_spec(dir.path(), 30_000),
+            &mut now,
+        );
+        assert!(bound.handle.fill.lock().unwrap().absent_pages() > 0);
+        assert!(bound.handle.disconnect(Holder::Host), "the last connection");
+        let ios = core.retire(bound.binding, now);
+        run_core(
+            &mut core,
+            &mut server,
+            ios,
+            &mut now,
+            |_| false,
+            |core| {
+                core.events_since(0).0.iter().any(
+                    |e| matches!(e, DriverEvent::Retired { binding } if *binding == bound.binding),
+                )
+            },
+        );
+        drop(bound);
+
+        let page = super::image(1, 0x5c);
+        let commit = encode_commit(
+            CommitId {
+                lineage: LINEAGE,
+                position: Position(2),
+            },
+            &CommitRecord {
+                db_pages_after: 129,
+                pages: vec![(1, page.clone())],
+            },
+        )
+        .unwrap();
+        image[..PAGE].copy_from_slice(&page[..]);
+        if beyond {
+            server
+                .history_event(crate::model::HistoryEvent::NewHistory)
+                .unwrap();
+        }
+        let tail = server.foreign_append(PATH, &commit).unwrap();
+        publish(&mut server, &image, tail, 2, None);
+        if !beyond {
+            server
+                .history_event(crate::model::HistoryEvent::NewHistory)
+                .unwrap();
+        }
+        let token = server.token(PATH).unwrap();
+        let inherited = inherited(&mut server).unwrap();
+        assert_eq!(tail <= inherited.offset, !beyond, "beyond: {beyond}");
+
+        let ios = core.open(OpenId(2), owner_spec(dir.path(), 30_000), now);
+        let mut opened = None;
+        run_core(
+            &mut core,
+            &mut server,
+            ios,
+            &mut now,
+            |_| false,
+            |core| {
+                opened = opened.take().or_else(|| core.take_opened(OpenId(2)));
+                opened.is_some()
+            },
+        );
+        let reopened = opened.unwrap().unwrap();
+        assert_eq!(reopened.handle.incarnation(), token, "beyond: {beyond}");
+        assert_eq!(reopened.handle.reset(), None, "beyond: {beyond}");
+        if beyond {
+            assert!(
+                matches!(reopened.handle.attach, Attach::Built {
+                    salvaged: Some(crate::salvage::Reason::HistoryChanged),
+                    ..
+                }),
+                "{:?}",
+                reopened.handle.attach
+            );
+        } else {
+            assert_eq!(reopened.handle.attach, Attach::ReKeyed);
+        }
+    }
+}
+
 fn rebound(root: Arc<Root>, m: Materialized, token: Incarnation) -> Arc<BindingHandle> {
     handle(
         root,

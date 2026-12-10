@@ -2440,14 +2440,33 @@ impl Opening {
                         Ok(None) => false,
                         Err(e) => return OpenStep::Fail(crate::open::local(LocalError::from(e))),
                     };
-                if sparse
-                    && head
-                        .snapshot()
-                        .is_some_and(|s| s.offset > local.log.acknowledged_offset())
-                {
+                let snapshot = head.snapshot().map(|s| s.offset);
+                if !sparse || snapshot.is_none_or(|s| s <= local.log.acknowledged_offset()) {
+                    self.takeover(local, cluster_id, &head, None, Attach::ReKeyed, Some(from))
+                } else if snapshot.is_some_and(|s| s <= from.offset) {
+                    // The catch-up logs and acknowledges what it reads under the old token, whose
+                    // segment the log still names until the re-key rolls it: only bytes the new
+                    // history inherited, which are the old token's too. So a restart or a crash
+                    // before the re-key leaves a generation of the old token, and the next HEAD
+                    // decides on it as on any other.
                     self.catch_up_before_rekey(local, cluster_id, head, from)
                 } else {
-                    self.takeover(local, cluster_id, &head, None, Attach::ReKeyed, Some(from))
+                    // The snapshot lies past what the new history inherited: catching up to it
+                    // would log bytes only the new history holds under the old token, which a
+                    // later restore of that token need not hold. The generation is rebuilt and
+                    // salvaged instead, as when the log is not retained (packed snapshots: Re-key
+                    // of a generation with absent pages, case 3).
+                    let fate = if holds_data(&local) {
+                        Fate::Salvage(salvage_manifest(
+                            &local,
+                            Reason::HistoryChanged,
+                            Some(head.incarnation()),
+                        ))
+                    } else {
+                        Fate::Trash
+                    };
+                    drop(local);
+                    self.build(lineage, cluster_id, head, fate)
                 }
             }
             OpenRow::Build {
