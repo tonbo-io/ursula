@@ -129,6 +129,10 @@ use crate::transport::Attempt;
 use crate::wire::Exchange;
 use crate::wire::Request;
 
+/// How long the background filler waits before looking again at a binding whose sparse re-key is
+/// preparing its source.
+const REKEY_RECHECK_MS: u64 = 1_000;
+
 /// A local operation that failed: the binding resets `local_damage`.
 #[derive(Debug, thiserror::Error)]
 enum LocalFailure {
@@ -1667,6 +1671,10 @@ impl Core {
             handle.retire_fills();
             handle.snapshots.snapper.stop();
         }
+        // A re-key's donor goes with it, and with the donor its hold on the root. A donor disk job
+        // still out refuses under the fence, and its result finds no re-key.
+        self.rekeys.remove(&binding);
+        self.rekey_ready.remove(&binding);
         // Fenced: a fill disk job still out runs under the fill lock `retire_fills` took and
         // refuses, so the root goes now and an open of the stream in this process can take it.
         // Its result finds no binding and is dropped.
@@ -1780,6 +1788,14 @@ impl Core {
             let count;
             {
                 let cache = handle.fill.lock().unwrap_or_else(PoisonError::into_inner);
+                if cache.rekeying {
+                    // A sparse re-key is preparing its source: a fill now would only wait out its
+                    // deadline and count a failure that is not one. It looks again later.
+                    if let Some(bg) = self.background.get_mut(&binding) {
+                        bg.retry_at = now_ms.saturating_add(REKEY_RECHECK_MS);
+                    }
+                    continue;
+                }
                 let Some(map) = cache.map.as_ref().filter(|_| cache.invalid.is_none()) else {
                     self.background.remove(&binding);
                     continue;
@@ -1863,6 +1879,8 @@ impl Core {
             Step::Wait { at_ms, jitter_ms } => {
                 work.donor.wake_at = Some(at_ms.saturating_add(self.rng.up_to(jitter_ms)))
             }
+            // Retirement fenced the donor's disk job: the binding is going, nothing retries.
+            Step::Done(Err(crate::lazy::FetchError::Retired)) => return,
             Step::Done(Err(crate::lazy::FetchError::Reset(kind))) => {
                 return self.reset(binding, kind, now_ms);
             }
@@ -1879,6 +1897,10 @@ impl Core {
                     ..
                 } = work;
                 drop(donor);
+                // The background filler skipped the binding while it re-keyed; it resumes now.
+                if let Some(bg) = self.background.get_mut(&binding) {
+                    bg.retry_at = now_ms;
+                }
                 self.rekey_ready.insert(binding);
                 self.execute(binding, actions, now_ms, ios);
                 let keys: Vec<_> = self
@@ -1901,6 +1923,7 @@ impl Core {
                                 fill.deadline = old.deadline;
                                 fill.waiters = old.waiters;
                                 fill.background = old.background;
+                                fill.reserved = old.reserved;
                                 if self.segment_disk_pending(key.0, key.1) {
                                     // As in `fetch_page`: the disk job still out answers it.
                                     self.fills.insert(key, fill);
@@ -1911,6 +1934,14 @@ impl Core {
                             }
                             Err(e) => {
                                 if e != crate::lazy::FetchError::Retired {
+                                    // As `fill_step` counts it: a background fill's own failure.
+                                    if old.background && old.waiters.is_empty() {
+                                        old.handle
+                                            .fill
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner)
+                                            .failed(e.clone());
+                                    }
                                     self.background_failed(key.0, key.1, now_ms);
                                 }
                                 for waiter in old.waiters {
