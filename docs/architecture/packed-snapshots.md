@@ -178,6 +178,8 @@ page map = "UPM1" | [16] lineage | u64 base_offset | [32] base_digest
          | u32 crc32c(body)
 ```
 
+All integers are little-endian. Page 1 uses the least significant bit of the first bitmap byte; the bitmap is exactly `ceil(pages / 8)` bytes with zero padding bits, and the segment array has `ceil(pages / 64)` entries. `has_ref` is 0 or 1; when 0, all reference fields are zero. `fetch_limit` is at most `pages`, and every page above it is present. The header checksum covers the bytes before it; the body checksum covers the bitmap and segment array.
+
 - **present**: the db file holds the page's bytes for the generation's current state. A page SQLite writes (`xWrite` on the main db), the Applier applies or zero-fills (materialize, catch-up, build tail), or the filler stores, is present.
 - **fetch_limit**: the lowest page count the database had since its base snapshot. A page above it is never fetched.
 - **base**: the snapshot the generation was built from. **ref**: the reference `R`.
