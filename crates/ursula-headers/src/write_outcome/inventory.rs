@@ -387,7 +387,6 @@ pub const INVENTORY: &[Row] = {
         "too-large", Node, Append, 413, S::SizeLimit, Some(C::RequestTooLarge), Refused(C::RequestTooLarge);
         "producer-limit", Node, ProducerAppend, 429, S::Plain, Some(C::ProducerLimit), Refused(C::ProducerLimit);
         "staged-parts-limit", Node, PartStage, 429, S::StagedPartsLimit, Some(C::StagedPartsLimit), Refused(C::StagedPartsLimit);
-        "no-cold-store", Node, PartStage, 501, S::Plain, Some(C::NoColdStore), Refused(C::NoColdStore);
         "no-leader-before-body", Node, ProducerAppend, 503, S::NoLeader, Some(C::NoLeader), Refused(C::NoLeader);
         "no-leader-before-proposal", Node, ProducerAppend, 503, S::NoLeader, Some(C::NoLeader), Refused(C::NoLeader);
         "leadership-lost-after-proposal", Node, ProducerAppend, 503, S::Plain, Some(C::OutcomeUnknown), Unknown;

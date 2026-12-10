@@ -316,7 +316,10 @@ async fn packed_flow(
         Request::put(format!("{STREAM}/snapshot/4"))
             .header(CONTENT_TYPE, OCTET)
             .header(names::STREAM_SNAPSHOT_PACKS, "1")
-            .header(names::STREAM_SNAPSHOT_BASE, "3")
+            .header(
+                names::STREAM_SNAPSHOT_BASE,
+                ursula_headers::value::Offset::from_u64(3).to_string(),
+            )
             .header(names::STREAM_SNAPSHOT_DIGEST, next_digest.finalize())
             .body(Body::from(format!("index 1\n{index_part}\n")))
             .unwrap(),
