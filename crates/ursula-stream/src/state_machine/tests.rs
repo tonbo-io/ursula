@@ -2634,6 +2634,7 @@ fn snapshot_entry(
         external_segments: Vec::new(),
         visible_snapshot: None,
         packs: crate::model::StreamPackState::default(),
+        inline_parts: Vec::new(),
         producer_states,
         retired_epoch_watermark: None,
         history: 0,

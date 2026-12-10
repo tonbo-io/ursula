@@ -155,7 +155,7 @@ pub(crate) fn incarnation_token(created_at_ms: u64, history: u64) -> Incarnation
 pub(crate) struct Limits {
     /// `Ursula-Max-Request-Bytes`, for every request body.
     pub(crate) max_request_bytes: u64,
-    /// `Ursula-Max-Snapshot-Bytes`: `Some` with a cold store.
+    /// Cold-backed assembled limit; `None` selects the 32 MiB inline limit.
     pub(crate) max_snapshot_bytes: Option<u64>,
     /// The most bytes one read returns.
     pub(crate) read_chunk: u64,
@@ -652,7 +652,7 @@ impl ModelServer {
         .with_closed(stream.closed)
         .with_snapshot(stream.snapshot.as_ref().map(|s| s.snapshot))
         .expect("a published snapshot is at most the tail")
-        .with_max_snapshot_bytes(self.limits.max_snapshot_bytes)
+        .with_max_snapshot_bytes(Some(self.batch_limit()))
         .with_inherited(stream.inherited(self.history))
         .expect("the inherited offset is at most the tail, under another token");
         head.with_max_packed_snapshot_bytes(Some(self.packed_limit()))
@@ -902,7 +902,7 @@ impl ModelServer {
 
     /// `POST {stream}/snapshot/{offset}/parts` (extensions: Publish Snapshot): `201` naming a part
     /// id minted for this request alone, bound to the stream and its token, never to the offset.
-    /// Not idempotent: a repeat stages another part. Parts are inline without a cold store. The bound is per
+    /// Not idempotent: a repeat stages another part. Without a cold store the byte bound is 32 MiB. The bound is per
     /// stream id: the parts of earlier incarnations count until they are deleted, and a part
     /// deletes those staged more than [`RETIRED_MIN_AGE_MS`] ago. A part past either bound is `429
     /// STAGED_PARTS_LIMIT` naming it, with the stream's token and no `Retry-After`.

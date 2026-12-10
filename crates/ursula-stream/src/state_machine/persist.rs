@@ -53,6 +53,7 @@ impl StreamStateMachine {
                     retained_offset: slot.retained_offset,
                     visible_snapshot: slot.visible_snapshot.clone(),
                     packs: slot.packs.clone(),
+                    inline_parts: slot.inline_parts.values().cloned().collect(),
                     producer_states,
                     retired_epoch_watermark: slot.retired_epoch_watermark,
                     history: slot.history,
@@ -341,6 +342,9 @@ impl StreamStateMachine {
             if machine.registry.contains_key(&stream_id) {
                 return Err(StreamSnapshotError::DuplicateStream(stream_id));
             }
+            if !super::inline_parts::valid_snapshot_parts(&entry.inline_parts) {
+                return Err(StreamSnapshotError::InvalidInlineSnapshotParts(stream_id));
+            }
             let producer_states = restore_producer_states(&stream_id, entry.producer_states)?;
             let shared_cold_paths = entry
                 .cold_chunks
@@ -369,6 +373,11 @@ impl StreamStateMachine {
                 retained_offset: entry.retained_offset,
                 visible_snapshot: entry.visible_snapshot,
                 packs: entry.packs,
+                inline_parts: entry
+                    .inline_parts
+                    .into_iter()
+                    .map(|part| (part.id.clone(), part))
+                    .collect(),
                 producers: producer_states,
                 retired_epoch_watermark: entry.retired_epoch_watermark,
                 history: entry.history,

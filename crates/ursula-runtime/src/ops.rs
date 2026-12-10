@@ -135,7 +135,7 @@ macro_rules! runtime_operations {
             op PublishSnapshot {
                 fields { request: PublishSnapshotRequest }
                 reply { response_tx: PublishSnapshotResponse }
-                guard { none }
+                guard { raft_uncommitted }
                 handle {
                     call publish_snapshot(
                         engine,
@@ -146,14 +146,42 @@ macro_rules! runtime_operations {
                         placement
                     )
                 }
-                client { pub stream fn publish_snapshot }
+                client { pub stream fn publish_snapshot, admit: u64::try_from(request.payload.len()).unwrap_or(u64::MAX) }
+            }
+            op ReadInlineSnapshotParts {
+                fields { request: crate::request::ReadInlineSnapshotPartsRequest }
+                reply { response_tx: ursula_stream::InlineSnapshotParts }
+                guard { none }
+                handle { call read_inline_snapshot_parts(engine, metrics, request, placement) }
+                client { pub stream fn read_inline_snapshot_parts }
+            }
+            op StageInlineSnapshotPart {
+                fields { request: crate::request::StageInlineSnapshotPartRequest }
+                reply { response_tx: crate::request::StageInlineSnapshotPartResponse }
+                guard { raft_uncommitted }
+                handle { call stage_inline_snapshot_part(engine, metrics, request, placement) }
+                client { pub stream fn stage_inline_snapshot_part, admit: u64::try_from(request.payload.len()).unwrap_or(u64::MAX) }
+            }
+            op RemoveInlineSnapshotParts {
+                fields { request: crate::request::RemoveInlineSnapshotPartsRequest }
+                reply { response_tx: crate::request::RemoveInlineSnapshotPartsResponse }
+                guard { none }
+                handle { call remove_inline_snapshot_parts(engine, metrics, request, placement) }
+                client { pub stream fn remove_inline_snapshot_parts }
+            }
+            op InlineSnapshotPartUsage {
+                fields {}
+                reply { response_tx: Option<std::collections::BTreeMap<String, u64>> }
+                guard { none }
+                handle { call inline_snapshot_part_usage(engine, placement) }
+                client { pub group fn inline_snapshot_part_usage }
             }
             op StagePacks {
                 fields { request: StagePacksRequest }
                 reply { response_tx: StagePacksResponse }
-                guard { none }
+                guard { raft_uncommitted }
                 handle { call stage_packs(engine, metrics, request, placement) }
-                client { pub stream fn stage_packs }
+                client { pub stream fn stage_packs, admit: request.packs.iter().map(ursula_stream::PackRef::inline_len).fold(0, u64::saturating_add) }
             }
             op AdvanceRetention {
                 fields { request: AdvanceRetentionRequest }

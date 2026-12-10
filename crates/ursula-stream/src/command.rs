@@ -94,6 +94,25 @@ pub enum StreamCommand {
         now_ms: u64,
         expected_incarnation: Option<u64>,
     },
+    /// Acknowledges a part only once its bounded inline payload is replicated.
+    StageInlineSnapshotPart {
+        stream_id: BucketStreamId,
+        part_id: String,
+        payload: Bytes,
+        staged_at_ms: u64,
+        now_ms: u64,
+    },
+    /// Removes an exact bounded selection, preserving parts staged later.
+    RemoveInlineSnapshotParts {
+        stream_id: BucketStreamId,
+        part_ids: Vec<String>,
+        now_ms: u64,
+    },
+    /// Expires parts using their original staging times.
+    ExpireInlineSnapshotParts {
+        stream_id: BucketStreamId,
+        now_ms: u64,
+    },
     /// Turns staged parts the proposer assembled into a batch's pending
     /// packs (docs/architecture/packed-snapshots.md). `oldest_part_ms` is
     /// the earliest staging time of the parts the batch names.
@@ -319,6 +338,13 @@ impl StreamCommand {
             Self::Append { payload, .. } | Self::PublishSnapshot { payload, .. } => {
                 len_u64(payload.len())
             }
+            Self::StageInlineSnapshotPart {
+                payload, part_id, ..
+            } => len_u64(payload.len()).saturating_add(len_u64(part_id.len())),
+            Self::RemoveInlineSnapshotParts { part_ids, .. } => part_ids
+                .iter()
+                .map(|id| len_u64(id.len()))
+                .fold(0, u64::saturating_add),
             Self::StagePacks { packs, .. } => packs
                 .iter()
                 .map(|pack| pack.inline_len().saturating_add(CHUNK_REF_LOG_BYTES))
@@ -333,8 +359,9 @@ impl StreamCommand {
                 .saturating_mul(CHUNK_REF_LOG_BYTES),
             // Each stream's allowance, hot payload, inline snapshot body and
             // chunk references: a restored group's import is one entry. The
-            // bodies are `Vec<u8>`, which MessagePack writes as an array of
-            // integers, two bytes for each byte from 0x80 up. The rest of a
+            // `Vec<u8>` bodies encode as arrays of integers, two bytes for
+            // each byte from 0x80 up. Binary staged parts use the same
+            // conservative allowance. The rest of a
             // stream, such as its names and producer receipts, has only the
             // allowance, so many streams with small bodies weigh less than
             // they encode to.
@@ -351,7 +378,14 @@ impl StreamCommand {
                     });
                     let bodies = len_u64(stream.payload.len())
                         .saturating_add(visible)
-                        .saturating_add(stream.packs.pending_inline_bytes());
+                        .saturating_add(stream.packs.pending_inline_bytes())
+                        .saturating_add(
+                            stream
+                                .inline_parts
+                                .iter()
+                                .map(|part| len_u64(part.payload.len()))
+                                .fold(0, u64::saturating_add),
+                        );
                     COMMAND_LOG_OVERHEAD_BYTES
                         .saturating_add(bodies.saturating_mul(2))
                         .saturating_add(
@@ -413,6 +447,17 @@ impl fmt::Display for StreamCommand {
                 "publish_snapshot_external:{stream_id}:{snapshot_offset}:{} bytes",
                 object.payload_len
             ),
+            Self::StageInlineSnapshotPart {
+                stream_id, part_id, ..
+            } => write!(f, "stage_inline_part:{stream_id}:{part_id}"),
+            Self::RemoveInlineSnapshotParts {
+                stream_id,
+                part_ids,
+                ..
+            } => write!(f, "remove_inline_parts:{stream_id}:{}", part_ids.len()),
+            Self::ExpireInlineSnapshotParts { stream_id, now_ms } => {
+                write!(f, "expire_inline_parts:{stream_id}:{now_ms}")
+            }
             Self::StagePacks {
                 stream_id,
                 batch,

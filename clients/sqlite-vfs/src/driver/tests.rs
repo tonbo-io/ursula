@@ -1410,11 +1410,10 @@ fn grow(server: &Arc<Mutex<ModelServer>>) {
         .unwrap();
 }
 
-// A body at or under the request limit is published, its 204 naming the digest; retention moves
-// to the snapshot before it, one behind, and never before a first one; a body above the limit is
-// not sent.
+// A publish names the digest; retention moves to the snapshot before it, one behind, and
+// never before a first snapshot.
 #[test]
-fn publishes_keep_retention_one_snapshot_behind_and_refuse_bodies_above_the_limit() {
+fn publishes_keep_retention_one_snapshot_behind() {
     let (server, token) = published_world();
     let first = server.lock().unwrap().frames(PATH).unwrap().len() as u64;
     let outcome = publish_at_tail(&server, token, 32 << 20, 2).unwrap();
@@ -1442,20 +1441,6 @@ fn publishes_keep_retention_one_snapshot_behind_and_refuse_bodies_above_the_limi
         "{e}"
     );
     assert!(e.to_string().starts_with("stream_state: "));
-    // Above the request limit, on a stream without a cold store: not published, reported as
-    // request_too_large.
-    grow(&server);
-    let e = publish_at_tail(&server, token, 100, 2).unwrap_err();
-    assert!(
-        matches!(e, crate::snapshotter::SnapshotFailure::TooLarge {
-            bound: crate::snapshotter::SizeBound::NoParts { request: 100 },
-            ..
-        }),
-        "{e}"
-    );
-    assert!(e.to_string().starts_with("request_too_large: "));
-    assert!(e.to_string().contains("not published"), "{e}");
-    assert_eq!(retention(&server), (second, Some(third)));
 }
 
 /// A change to the server before a parts commit reaches it.

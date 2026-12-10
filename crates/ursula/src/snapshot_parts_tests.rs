@@ -449,37 +449,53 @@ async fn a_part_needs_its_stream_and_fits_one_request() {
     );
 }
 
-/// Without a cold store, a part and a commit answer `501`, and HEAD sends
-/// no snapshot limit: a snapshot must fit one request.
+/// Without a cold store, ordinary parts commits and discard share the protocol.
 #[tokio::test]
-async fn a_node_without_a_cold_store_takes_no_parts() {
-    let app = router(ShardRuntime::spawn(RuntimeConfig::new(1, 1)).expect("runtime"));
+async fn a_node_without_a_cold_store_commits_and_discards_parts() {
+    let state = HttpState::new(ShardRuntime::spawn(RuntimeConfig::new(1, 1)).expect("runtime"));
+    let mut ended = state.snapshot_commits.ended();
+    let app = router_with_http_state(state);
     create(&app, "/parts/s").await;
+    let part = stage(&app, "/parts/s", b"inline".to_vec()).await;
     let response = send(
         &app,
-        Request::post("/parts/s/snapshot/3/parts")
-            .body(Body::from("part"))
+        commit_request("/parts/s", &[part], digest_of(b"inline")),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    ended.wait_for(|count| *count >= 1).await.unwrap();
+    let read = send(
+        &app,
+        Request::get("/parts/s/snapshot/3")
+            .body(Body::empty())
             .unwrap(),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(read.status(), StatusCode::OK);
     assert_eq!(
-        crate::render::error_code_of(response).await,
-        ursula_headers::ErrorCode::NoColdStore
+        to_bytes(read.into_body(), usize::MAX).await.unwrap(),
+        b"inline".as_slice()
     );
-    let part = PartId::new(format!("{:032x}-{:016x}.part", 1, 2)).unwrap();
-    let response = send(&app, commit_request("/parts/s", &[part], digest_of(b"x"))).await;
-    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(
-        crate::render::error_code_of(response).await,
-        ursula_headers::ErrorCode::NoColdStore
-    );
+    let part = stage(&app, "/parts/s", b"unused".to_vec()).await;
+    let discarded = send(
+        &app,
+        Request::delete("/parts/s/snapshot/parts")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(discarded.status(), StatusCode::NO_CONTENT);
+    let response = send(
+        &app,
+        commit_request("/parts/s", &[part], digest_of(b"unused")),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
     let response = send(&app, Request::head("/parts/s").body(Body::empty()).unwrap()).await;
+    let head = StreamHead::parse(pairs(&response)).unwrap();
     assert_eq!(
-        StreamHead::parse(pairs(&response))
-            .expect("head")
-            .max_snapshot_bytes(),
-        None
+        head.max_snapshot_bytes(),
+        Some(ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES)
     );
 }
 

@@ -608,3 +608,51 @@ fn a_delete_releases_pending_and_visible_packs() {
         "{released:?}"
     );
 }
+
+/// The visible inline bound includes the index, separately from pending bytes.
+#[test]
+fn inline_visible_bytes_include_the_index_at_the_exact_boundary() {
+    let mut machine = fresh_machine();
+    let index_len = "index-a".len();
+    let pack = PackRef {
+        id: "inline".to_owned(),
+        body: PackBody::Inline(vec![
+            0x80;
+            usize::try_from(MAX_INLINE_PACKED_BYTES).unwrap()
+                - index_len
+        ]),
+    };
+    assert_eq!(
+        stage(&mut machine, &key(1), vec![pack], LATE_PART_MS, 10),
+        staged(&["inline"])
+    );
+    assert!(matches!(
+        publish(&mut machine, 4, "a", None, &["inline"], 11),
+        StreamResponse::SnapshotPublished { .. }
+    ));
+    append(&mut machine, 12);
+    assert_eq!(
+        stage(
+            &mut machine,
+            &key(2),
+            vec![PackRef {
+                id: "extra".to_owned(),
+                body: PackBody::Inline(vec![1])
+            }],
+            LATE_PART_MS,
+            13
+        ),
+        staged(&["extra"])
+    );
+    assert_eq!(
+        code(&publish(
+            &mut machine,
+            6,
+            "b",
+            Some(4),
+            &["inline", "extra"],
+            14
+        )),
+        Some(StreamErrorCode::SnapshotTooLarge)
+    );
+}

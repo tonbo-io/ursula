@@ -514,14 +514,18 @@ impl HttpState {
 
     /// Counts the staged parts of the groups this node leads, off the
     /// request path: seeds a group's totals when the node starts to lead
-    /// it, woken by its Raft metrics. `None` without a cold store. Dropping
+    /// it, woken by its Raft metrics. Inline counts come from replicated state. Dropping
     /// the guard ends the task.
     pub(crate) fn spawn_staged_part_counting(&self) -> Option<AbortOnDrop> {
-        let cold_store = self.runtime.cold_store()?;
+        let cold_store = self.runtime.cold_store();
         let state = self.clone();
         Some(AbortOnDrop(tokio::spawn(async move {
             loop {
-                state.count_staged_parts_once(&cold_store).await;
+                if let Some(cold_store) = cold_store.as_ref() {
+                    state.count_staged_parts_once(cold_store).await;
+                } else {
+                    state.staged_parts.count_inline_parts(&state.runtime).await;
+                }
                 state.counting_wakeup().await;
             }
         })))
@@ -2343,16 +2347,20 @@ pub(crate) async fn bucket_usage(State(state): State<HttpState>) -> Response {
                 write_unit_bytes: ursula_runtime::COMMITTED_WRITE_UNIT_BYTES,
                 groups,
                 raft_group_count: state.runtime.raft_group_count(),
-                staged_snapshot_parts: state
-                    .staged_part_report()
-                    .into_iter()
-                    .map(|group| ursula_proto::admin::GroupStagedParts {
-                        raft_group_id: group.raft_group_id,
-                        term: group.term,
-                        counting_finished: group.counting_finished,
-                        bytes: group.buckets,
-                    })
-                    .collect(),
+                staged_snapshot_parts: {
+                    if state.runtime.cold_store().is_none() {
+                        state.staged_parts.count_inline_parts(&state.runtime).await;
+                    }
+                    state.staged_part_report()
+                }
+                .into_iter()
+                .map(|group| ursula_proto::admin::GroupStagedParts {
+                    raft_group_id: group.raft_group_id,
+                    term: group.term,
+                    counting_finished: group.counting_finished,
+                    bytes: group.buckets,
+                })
+                .collect(),
             })
             .into_response()
         }
@@ -4684,7 +4692,7 @@ impl PublishTarget {
                     && err.stream_error_code() == Some(StreamErrorCode::SnapshotTooLarge) =>
             {
                 limits::size_refusal(ursula_headers::SizeLimit::PackedSnapshot(
-                    ursula_headers::MAX_PACKED_SNAPSHOT_BYTES,
+                    limits::packed_snapshot_bytes(state.runtime.has_cold_store()),
                 ))
             }
             Err(err) => runtime_error_after_body(state, err),

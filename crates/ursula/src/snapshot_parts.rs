@@ -1,38 +1,19 @@
 //! Snapshots uploaded in parts (#581 section 3.1, W4; extensions Section
 //! 2.2).
 //!
-//! Every request body is at most the request limit, so a snapshot above it
-//! goes up in parts, on a node with a cold store:
+//! Every request is bounded by the request limit. A part belongs to one stream
+//! incarnation: a cold `.part` object when a cold store is configured, or
+//! acknowledged bytes replicated with their original staging age otherwise.
+//! Both modes share routing, incarnation and key checks, manifests, digest and
+//! trailer validation, node-owned assembly tasks and final-answer cleanup.
+//! Inline staging, pending packs and visible indexes plus packs each have a
+//! separate 32 MiB bound. The leader's tidy pass expires replicated staging;
+//! cold orphan sweeping reclaims unreferenced objects.
 //!
-//! - `POST {stream}/snapshot/{offset}/parts` stages one part and answers
-//!   `201` with its id. Nothing is proposed. The part's object lives in the
-//!   group's part directory of the stream's bucket, named by its id and a
-//!   hash of the stream and its token, so only a commit on the same
-//!   incarnation of the same stream finds it. Its name ends in `.part`,
-//!   which no object that replicated state references does, so deleting a
-//!   part can never remove data.
-//! - `PUT {stream}/snapshot/{offset}` with `Stream-Snapshot-Parts` commits:
-//!   its body lists the distinct part ids in order. Before it reads the body
-//!   the leader answers from the key `(offset, digest)` alone when the
-//!   stream's latest snapshot decides it: `204` for the same snapshot, `409`
-//!   naming the latest when another one is there or a later one supersedes
-//!   it. Otherwise it resolves the ids, checks their sizes concurrently,
-//!   copies the parts in order into one new object, a few pieces read ahead
-//!   while it hashes and writes in order, checks the digest, and proposes
-//!   `PublishSnapshotExternal` as a single-request publish of a large body
-//!   does. Once the commit's answer is final for its key it deletes the
-//!   parts; after a retryable answer it keeps them for the repeat.
-//!
-//! A node copies at most [`SNAPSHOT_ASSEMBLIES`] commits at once, and each
-//! charges its copy buffers against the in-flight body budget. The server
-//! keeps no upload session: the orphan sweep reclaims every part older than
-//! its grace (a day by default), the parts of a deleted stream included. A
-//! stream holds a bounded number of unused parts, and a part past the bound
-//! answers `429` before its body ([`crate::staged_parts`]).
-//! `DELETE {stream}/snapshot/parts` discards them. A node runs one commit or
-//! discard per stream incarnation at a time, so two commits never spend the
-//! same parts. Without a cold store, a part, a commit or a discard answers
-//! `501`.
+//! A node runs at most [`SNAPSHOT_ASSEMBLIES`] assemblies and one commit or
+//! discard per stream incarnation at a time. Assembly buffers stay charged
+//! through proposal. Cleanup removes exactly the selected ids after a final
+//! answer; retryable or unknown outcomes keep their parts.
 
 use std::collections::HashSet;
 use std::io;
@@ -131,13 +112,19 @@ const COPY_FIXED_PIECES: u64 = 1 + COLD_OBJECT_WRITE_CONCURRENCY as u64;
 
 /// The charge of a copy at the fewest pieces in flight: what the in-flight
 /// body budget must hold besides one request, which configuration checks
-/// (`ursula_config::ServerConfig::MIN_INFLIGHT_BODY_SIZE_WITH_COLD`).
+/// (`ursula_config::ServerConfig::MIN_INFLIGHT_BODY_SIZE`).
 pub(crate) const MIN_COPY_BYTES: u64 =
     COLD_SNAPSHOT_READ_PIECE_BYTES * (MIN_PIECES_IN_FLIGHT + COPY_FIXED_PIECES);
 
 const _: () = assert!(
+    limits::MAX_REQUEST_BYTES + ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES
+        <= ursula_config::ServerConfig::MIN_INFLIGHT_BODY_SIZE,
+    "without a cold store, the smallest budget configuration admits must hold a request and a whole inline assembly"
+);
+
+const _: () = assert!(
     limits::MAX_REQUEST_BYTES + MIN_COPY_BYTES
-        <= ursula_config::ServerConfig::MIN_INFLIGHT_BODY_SIZE_WITH_COLD,
+        <= ursula_config::ServerConfig::MIN_INFLIGHT_BODY_SIZE,
     "the smallest budget configuration admits must hold a request and a copy"
 );
 
@@ -246,9 +233,10 @@ impl Drop for RunningCommit {
 /// anything.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PartsRefusal {
-    /// The node has no cold store to stage parts in (`501`).
-    #[error("this node has no cold backend, so it takes no snapshot parts")]
-    NoColdStore,
+    #[error("replicated snapshot parts: {0}")]
+    Runtime(#[source] ursula_runtime::RuntimeError),
+    #[error("the inline snapshot is above its bound")]
+    InlineTooLarge,
     /// A commit's headers or manifest are malformed, or the manifest repeats
     /// a part (`400`).
     #[error("malformed parts commit: {0}")]
@@ -307,7 +295,17 @@ pub(crate) enum PartsRefusal {
 impl IntoResponse for PartsRefusal {
     fn into_response(self) -> Response {
         let (status, code) = match &self {
-            Self::NoColdStore => (StatusCode::NOT_IMPLEMENTED, ErrorCode::NoColdStore),
+            Self::Runtime(_) => {
+                if let Self::Runtime(err) = self {
+                    return crate::runtime_error_response(err);
+                }
+                unreachable!("matched runtime refusal");
+            }
+            Self::InlineTooLarge => {
+                return limits::size_refusal(ursula_headers::SizeLimit::Snapshot(
+                    ursula_stream::MAX_INLINE_SNAPSHOT_PART_BYTES,
+                ));
+            }
             Self::SnapshotTooLarge => return limits::size_refusal(limits::SNAPSHOT_LIMIT),
             Self::PartTooLarge => return limits::size_refusal(limits::REQUEST_LIMIT),
             Self::Malformed(_) | Self::ManifestTooLarge => {
@@ -422,10 +420,9 @@ impl Commit {
 }
 
 /// The commit a publish carries: `None` for a publish whose body is the
-/// snapshot itself. A commit on a node without a cold store is refused
-/// with `501`, like a part.
+/// snapshot itself. Both storage modes share the same HTTP contract.
 pub(crate) fn parts_commit(
-    state: &HttpState,
+    _state: &HttpState,
     headers: &HeaderMap,
 ) -> Result<Option<Commit>, PartsRefusal> {
     let fields = || {
@@ -438,9 +435,6 @@ pub(crate) fn parts_commit(
         Some(packed) => Some(Commit::Packed(packed)),
         None => PartsCommit::parse(fields())?.map(Commit::Parts),
     };
-    if commit.is_some() && !state.runtime.has_cold_store() {
-        return Err(PartsRefusal::NoColdStore);
-    }
     Ok(commit)
 }
 
@@ -598,9 +592,7 @@ pub(crate) async fn commit(
         Ok(manifest) => manifest,
         Err(err) => return PartsRefusal::from(err).into_response(),
     };
-    let Some(cold_store) = target.state.runtime.cold_store() else {
-        return PartsRefusal::NoColdStore.into_response();
-    };
+    let cold_store = target.state.runtime.cold_store();
     let commits = target.state.snapshot_commits.clone();
     let Some(running) = commits.claim(CommitKey {
         stream_id: target.stream_id.clone(),
@@ -628,7 +620,7 @@ pub(crate) async fn commit(
         let _running = running;
         let _slot = slot;
         let (response, spent) = run_commit(
-            &cold_store,
+            cold_store.as_ref(),
             &target,
             &commit,
             &manifest,
@@ -644,22 +636,21 @@ pub(crate) async fn commit(
             );
         }
         if let Some(parts) = spent {
-            let paths = parts.into_iter().map(|part| part.path).collect();
-            target
-                .state
-                .staged_parts
-                .delete_spent(
-                    &cold_store,
-                    &target.stream_id,
-                    target
+            cleanup_parts(
+                &target.state,
+                PartOwner {
+                    stream_id: &target.stream_id,
+                    raft_group_id: target
                         .state
                         .runtime
                         .locate(&target.stream_id)
                         .raft_group_id
                         .0,
-                    paths,
-                )
-                .await;
+                    incarnation,
+                },
+                parts,
+            )
+            .await;
         }
     });
     match answered.await {
@@ -683,7 +674,7 @@ pub(crate) async fn commit(
 /// copy consumed them. The parts of a refusal that copied nothing, or of a
 /// retryable answer, stay for the repeat.
 async fn run_commit(
-    cold_store: &ColdStoreHandle,
+    cold_store: Option<&ColdStoreHandle>,
     target: &PublishTarget,
     commit: &Commit,
     manifest: &PartsManifest,
@@ -701,7 +692,7 @@ async fn run_commit(
             .0,
         incarnation: target.if_incarnation.unwrap_or(0),
     };
-    let parts = match resolve(cold_store, owner, manifest.parts(), MAX_SNAPSHOT_BYTES).await {
+    let parts = match resolve_parts(&target.state, owner, manifest.parts()).await {
         Ok(parts) => parts,
         // A part is gone: a commit of the same key may have published the
         // snapshot and deleted its parts after this one's key check.
@@ -710,11 +701,27 @@ async fn run_commit(
         }
         Err(refusal) => return (refusal.into_response(), None),
     };
-    let (pieces, charge) = copy_plan(budget.map_or(u64::MAX, BodyBudget::capacity));
+    let (pieces, charge) = if cold_store.is_some() {
+        copy_plan(budget.map_or(u64::MAX, BodyBudget::capacity))
+    } else {
+        (
+            1,
+            parts
+                .iter()
+                .map(ResolvedPart::size)
+                .fold(0, u64::saturating_add),
+        )
+    };
     // A copy never takes the room of the node's next request: on the 64 MiB
     // floor one copy runs at a time, beside a request of the full limit.
     let charged = match budget
-        .map(|budget| budget.reserve_leaving(charge, limits::MAX_REQUEST_BYTES))
+        .map(|budget| {
+            if cold_store.is_some() {
+                budget.reserve_leaving(charge, limits::MAX_REQUEST_BYTES)
+            } else {
+                budget.reserve(charge)
+            }
+        })
         .transpose()
     {
         Ok(charged) => charged,
@@ -727,8 +734,21 @@ async fn run_commit(
             return (PartsRefusal::Busy.into_response(), None);
         }
     };
-    let assembled = assemble(cold_store, target, &parts, commit.digest(), pieces, fence).await;
-    drop(charged);
+    let assembled = match cold_store {
+        Some(cold) => assemble(cold, target, &parts, commit.digest(), pieces, fence)
+            .await
+            .map(SnapshotUpload::Cold),
+        None => assemble_inline(&parts).and_then(|bytes| {
+            let mut digest = SnapshotDigest::new(&target.content_type);
+            digest.update(&bytes);
+            let assembled = DigestValue::parse(names::STREAM_SNAPSHOT_DIGEST, &digest.finalize())
+                .map_err(PartsRefusal::Invariant)?;
+            if assembled != commit.digest() {
+                return Err(PartsRefusal::DigestMismatch { assembled });
+            }
+            Ok(SnapshotUpload::Inline(bytes))
+        }),
+    };
     let assembled = match assembled {
         Ok(assembled) => assembled,
         // A part went away during the copy: a concurrent identical commit
@@ -743,23 +763,26 @@ async fn run_commit(
     };
     let packed = match commit {
         Commit::Parts(_) => None,
-        Commit::Packed(packed) => match read_trailer(cold_store, &assembled.object, packed).await {
-            Ok(pack_ids) => Some(PackedPublishRequest {
-                base: packed.base.map(|base| base.get()),
-                pack_ids,
-                digest: assembled.digest.clone(),
-            }),
-            // The copy consumed the parts, as a digest mismatch's does.
-            Err(refusal) => {
-                delete_object(cold_store, &assembled.object.s3_path).await;
-                let spent = matches!(refusal, PartsRefusal::InvalidTrailer(_)).then_some(parts);
-                return (refusal.into_response(), spent);
+        Commit::Packed(packed) => {
+            match read_trailer(IndexSource::of(cold_store, &assembled), packed).await {
+                Ok(pack_ids) => Some(PackedPublishRequest {
+                    base: packed.base.map(|base| base.get()),
+                    pack_ids,
+                    digest: commit.digest().to_string(),
+                }),
+                // The copy consumed the parts, as a digest mismatch's does.
+                Err(refusal) => {
+                    if let (Some(cold), SnapshotUpload::Cold(body)) = (cold_store, &assembled) {
+                        delete_object(cold, &body.object.s3_path).await;
+                    }
+                    let spent = matches!(refusal, PartsRefusal::InvalidTrailer(_)).then_some(parts);
+                    return (refusal.into_response(), spent);
+                }
             }
-        },
+        }
     };
-    let response = target
-        .publish(SnapshotUpload::Cold(assembled), packed)
-        .await;
+    let response = target.publish(assembled, packed).await;
+    drop(charged);
     let response = match parts.first() {
         Some(part) => untokened(response, sent_token, &part.id),
         None => response,
@@ -813,8 +836,27 @@ impl PartOwner<'_> {
 /// One part a manifest names: its id, object and size.
 pub(crate) struct ResolvedPart {
     pub(crate) id: PartId,
-    pub(crate) path: String,
-    pub(crate) size: u64,
+    pub(crate) body: PartBody,
+}
+
+pub(crate) enum PartBody {
+    Object { path: String, size: u64 },
+    Inline(Bytes),
+}
+
+impl ResolvedPart {
+    pub(crate) fn size(&self) -> u64 {
+        match &self.body {
+            PartBody::Object { size, .. } => *size,
+            PartBody::Inline(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        }
+    }
+    fn object_path(&self) -> &str {
+        match &self.body {
+            PartBody::Object { path, .. } => path,
+            PartBody::Inline(_) => unreachable!("cold copy only reads object parts"),
+        }
+    }
 }
 
 /// Resolves every id of `manifest` for `owner` alone, so that a manifest
@@ -843,7 +885,10 @@ pub(crate) async fn resolve(
             let cold_store = cold_store.clone();
             async move {
                 match cold_store.object_size(&path).await {
-                    Ok(size) => Ok(ResolvedPart { id, path, size }),
+                    Ok(size) => Ok(ResolvedPart {
+                        id,
+                        body: PartBody::Object { path, size },
+                    }),
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {
                         Err(PartsRefusal::UnknownPart { part: id })
                     }
@@ -858,11 +903,118 @@ pub(crate) async fn resolve(
         .collect::<Result<Vec<_>, _>>()?;
     parts.iter().try_fold(0_u64, |total, part| {
         total
-            .checked_add(part.size)
+            .checked_add(part.size())
             .filter(|total| *total <= limit)
             .ok_or(PartsRefusal::SnapshotTooLarge)
     })?;
     Ok(parts)
+}
+
+/// Resolves through the active storage implementation after shared admission.
+pub(crate) async fn resolve_parts(
+    state: &HttpState,
+    owner: PartOwner<'_>,
+    names: &[PartId],
+) -> Result<Vec<ResolvedPart>, PartsRefusal> {
+    if let Some(cold) = state.runtime.cold_store() {
+        return resolve(&cold, owner, names, MAX_SNAPSHOT_BYTES).await;
+    }
+    let read = state
+        .runtime
+        .read_inline_snapshot_parts(ursula_runtime::ReadInlineSnapshotPartsRequest {
+            stream_id: owner.stream_id.clone(),
+            incarnation: owner.incarnation,
+            part_ids: Some(names.iter().map(ToString::to_string).collect()),
+            now_ms: state.unix_time_ms(),
+        })
+        .await
+        .map_err(|err| {
+            // Resolve raced a recreate: use the shared key/receipt recheck so
+            // untokened clients get UnknownPart and tokened clients keep 412.
+            if err.stream_error_code() == Some(ursula_stream::StreamErrorCode::IncarnationMismatch)
+                && let Some(part) = names.first()
+            {
+                return PartsRefusal::UnknownPart { part: part.clone() };
+            }
+            if err.stream_error_code() == Some(ursula_stream::StreamErrorCode::SnapshotPartNotFound)
+                && let Some(id) =
+                    err.stream_error_context()
+                        .iter()
+                        .find_map(|context| match context {
+                            ursula_stream::StreamErrorContext::SnapshotPart { part_id } => {
+                                PartId::new(part_id.clone()).ok()
+                            }
+                            _ => None,
+                        })
+            {
+                return PartsRefusal::UnknownPart { part: id };
+            }
+            PartsRefusal::Runtime(err)
+        })?;
+    read.parts
+        .into_iter()
+        .map(|part| {
+            Ok(ResolvedPart {
+                id: PartId::new(part.id).map_err(PartsRefusal::Invariant)?,
+                body: PartBody::Inline(part.payload),
+            })
+        })
+        .collect()
+}
+
+/// Deletes exactly the ids a final answer consumed. A later upload survives.
+pub(crate) async fn cleanup_parts(
+    state: &HttpState,
+    owner: PartOwner<'_>,
+    parts: Vec<ResolvedPart>,
+) {
+    if let Some(cold) = state.runtime.cold_store() {
+        let paths = parts
+            .into_iter()
+            .filter_map(|part| match part.body {
+                PartBody::Object { path, .. } => Some(path),
+                PartBody::Inline(_) => None,
+            })
+            .collect();
+        state
+            .staged_parts
+            .delete_spent(&cold, owner.stream_id, owner.raft_group_id, paths)
+            .await;
+    } else if let Err(err) = state
+        .runtime
+        .remove_inline_snapshot_parts(ursula_runtime::RemoveInlineSnapshotPartsRequest {
+            stream_id: owner.stream_id.clone(),
+            incarnation: owner.incarnation,
+            part_ids: parts.into_iter().map(|part| part.id.to_string()).collect(),
+            now_ms: state.unix_time_ms(),
+        })
+        .await
+    {
+        tracing::debug!(error = %err, "inline parts cleanup incomplete; replicated expiry reclaims them");
+    }
+}
+
+/// One bounded assembly buffer, charged by its caller through proposal.
+pub(crate) fn assemble_inline(parts: &[ResolvedPart]) -> Result<Bytes, PartsRefusal> {
+    assemble_inline_body(parts).map(Bytes::from)
+}
+
+pub(crate) fn assemble_inline_body(parts: &[ResolvedPart]) -> Result<Vec<u8>, PartsRefusal> {
+    let size = parts
+        .iter()
+        .map(ResolvedPart::size)
+        .fold(0_u64, u64::saturating_add);
+    if size > ursula_stream::MAX_INLINE_SNAPSHOT_PART_BYTES {
+        return Err(PartsRefusal::InlineTooLarge);
+    }
+    let mut assembled = Vec::with_capacity(usize::try_from(size).unwrap_or(usize::MAX));
+    for part in parts {
+        match &part.body {
+            PartBody::Inline(bytes) => assembled.extend_from_slice(bytes),
+            PartBody::Object { .. } => unreachable!("inline assembly only reads replicated parts"),
+        }
+    }
+    Ok(assembled)
 }
 
 /// Copies `parts` in order into one new object under the stream's external
@@ -921,13 +1073,13 @@ pub(crate) async fn copy_parts(
     let pieces = parts
         .iter()
         .flat_map(|part| {
-            (0..part.size).step_by(piece_bytes).map(move |start| {
+            (0..part.size()).step_by(piece_bytes).map(move |start| {
                 (
                     part.id.clone(),
-                    part.path.clone(),
-                    part.size,
+                    part.object_path().to_owned(),
+                    part.size(),
                     start,
-                    piece_len(part.size.saturating_sub(start)),
+                    piece_len(part.size().saturating_sub(start)),
                 )
             })
         })
@@ -954,24 +1106,59 @@ pub(crate) async fn copy_parts(
     }
 }
 
-/// The packs the trailer of the index in `object` lists: its last
+enum IndexSource<'a> {
+    Object(&'a ColdStoreHandle, &'a ExternalPayloadRef),
+    Inline(&'a Bytes),
+}
+impl<'a> IndexSource<'a> {
+    fn of(cold: Option<&'a ColdStoreHandle>, upload: &'a SnapshotUpload) -> Self {
+        match upload {
+            SnapshotUpload::Cold(body) => {
+                Self::Object(cold.expect("cold upload has a store"), &body.object)
+            }
+            SnapshotUpload::Inline(bytes) => Self::Inline(bytes),
+        }
+    }
+    fn len(&self) -> u64 {
+        match self {
+            Self::Object(_, object) => object.payload_len,
+            Self::Inline(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        }
+    }
+    async fn range(&self, start: u64, len: u64) -> Result<Bytes, PartsRefusal> {
+        match self {
+            Self::Object(cold, object) => read_range(cold, object, start, len).await,
+            Self::Inline(bytes) => {
+                let start = usize::try_from(start).unwrap_or(usize::MAX);
+                let len = usize::try_from(len).unwrap_or(usize::MAX);
+                let end = start.saturating_add(len);
+                if bytes.get(start..end).is_some() {
+                    Ok(bytes.slice(start..end))
+                } else {
+                    Err(PartsRefusal::InvalidTrailer("short read".to_owned()))
+                }
+            }
+        }
+    }
+}
+
+/// The packs the trailer of the index source lists: its last
 /// [`PACK_TRAILER_FIXED_BYTES`], then the entries before them, and nothing
 /// else of the index. Their number must be the commit's
 /// `Stream-Snapshot-Packs`.
 async fn read_trailer(
-    cold_store: &ColdStoreHandle,
-    object: &ExternalPayloadRef,
+    source: IndexSource<'_>,
     commit: &PackedCommit,
 ) -> Result<Vec<String>, PartsRefusal> {
     let invalid = |err: HeaderError| PartsRefusal::InvalidTrailer(err.to_string());
-    let index_len = object.payload_len;
+    let index_len = source.len();
     let fixed = PACK_TRAILER_FIXED_BYTES as u64;
     let Some(end_start) = index_len.checked_sub(fixed) else {
         return Err(PartsRefusal::InvalidTrailer(
             "the index is shorter than a trailer".to_owned(),
         ));
     };
-    let end = read_range(cold_store, object, end_start, fixed).await?;
+    let end = source.range(end_start, fixed).await?;
     let end = <[u8; PACK_TRAILER_FIXED_BYTES]>::try_from(end.as_ref())
         .map_err(|_short| PartsRefusal::InvalidTrailer("short read".to_owned()))?;
     let located = PackTrailer::locate(&end, index_len).map_err(invalid)?;
@@ -982,13 +1169,9 @@ async fn read_trailer(
         )));
     }
     let entries_len = u64::from(located.entries_len);
-    let entries = read_range(
-        cold_store,
-        object,
-        end_start.saturating_sub(entries_len),
-        entries_len,
-    )
-    .await?;
+    let entries = source
+        .range(end_start.saturating_sub(entries_len), entries_len)
+        .await?;
     let trailer = PackTrailer::parse(located, &entries).map_err(invalid)?;
     Ok(trailer
         .packs()
@@ -1059,15 +1242,7 @@ pub(crate) async fn stage_snapshot_part(
             return crate::answer_before_body(*response, version, &headers, body).await;
         }
     };
-    let Some(cold_store) = state.runtime.cold_store() else {
-        return crate::answer_before_body(
-            PartsRefusal::NoColdStore.into_response(),
-            version,
-            &headers,
-            body,
-        )
-        .await;
-    };
+    let cold_store = state.runtime.cold_store();
     let request_target = crate::request_target(&uri);
     let decision =
         front_door::route_before_body(&state, &stream_id, &request_target, None, None).await;
@@ -1105,6 +1280,19 @@ pub(crate) async fn stage_snapshot_part(
     let Some(term) = front_door::leader_term(&state, raft_group_id) else {
         let answer = front_door::not_leading(&state, &stream_id, &request_target).await;
         return crate::answer_before_body(answer, version, &headers, body).await;
+    };
+    let Some(cold_store) = cold_store else {
+        return stage_inline_part(
+            &state,
+            &stream_id,
+            incarnation,
+            &request_target,
+            version,
+            headers,
+            admission,
+            body,
+        )
+        .await;
     };
     // The stream's staged parts are an answer of the leader's own state,
     // decided before the pressure checks, so a listing holds no budget.
@@ -1207,9 +1395,7 @@ pub(crate) async fn discard_snapshot_parts(
         Ok(if_incarnation) => if_incarnation,
         Err(response) => return *response,
     };
-    let Some(cold_store) = state.runtime.cold_store() else {
-        return PartsRefusal::NoColdStore.into_response();
-    };
+    let cold_store = state.runtime.cold_store();
     let request_target = crate::request_target(&uri);
     if let HeadDecision::Answer(answer) =
         front_door::route_before_body(&state, &stream_id, &request_target, None, None).await
@@ -1249,6 +1435,42 @@ pub(crate) async fn discard_snapshot_parts(
             .fetch_add(1, Ordering::Relaxed);
         return PartsRefusal::InProgress.into_response();
     };
+    let Some(cold_store) = cold_store else {
+        let read = state
+            .runtime
+            .read_inline_snapshot_parts(ursula_runtime::ReadInlineSnapshotPartsRequest {
+                stream_id: stream_id.clone(),
+                incarnation,
+                part_ids: None,
+                now_ms: anchor_ms,
+            })
+            .await;
+        return match read {
+            Ok(read) => {
+                match state
+                    .runtime
+                    .remove_inline_snapshot_parts(
+                        ursula_runtime::RemoveInlineSnapshotPartsRequest {
+                            stream_id: stream_id.clone(),
+                            incarnation,
+                            part_ids: read.parts.into_iter().map(|part| part.id).collect(),
+                            now_ms: state.unix_time_ms(),
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        let mut headers = HeaderMap::new();
+                        insert_default_response_headers(&mut headers);
+                        crate::render::insert_incarnation(&mut headers, incarnation);
+                        (StatusCode::NO_CONTENT, headers).into_response()
+                    }
+                    Err(err) => crate::runtime_error_after_body(&state, err),
+                }
+            }
+            Err(err) => crate::runtime_error_after_body(&state, err),
+        };
+    };
     let discarded = state
         .staged_parts
         .discard(
@@ -1278,6 +1500,127 @@ pub(crate) async fn discard_snapshot_parts(
     }
 }
 
+/// Stages replicated bytes after the common route and incarnation admission.
+async fn stage_inline_part(
+    state: &HttpState,
+    stream_id: &BucketStreamId,
+    incarnation: u64,
+    request_target: &str,
+    version: Version,
+    headers: HeaderMap,
+    admission: PendingAdmission,
+    body: Body,
+) -> Response {
+    let counts = state
+        .runtime
+        .read_inline_snapshot_parts(ursula_runtime::ReadInlineSnapshotPartsRequest {
+            stream_id: stream_id.clone(),
+            incarnation,
+            part_ids: Some(Vec::new()),
+            now_ms: state.unix_time_ms(),
+        })
+        .await;
+    let counts = match counts {
+        Ok(counts) => counts,
+        Err(err) => {
+            let response =
+                crate::write_error_or_leader_redirect_async(state, err, request_target).await;
+            return crate::answer_before_body(response, version, &headers, body).await;
+        }
+    };
+    let count_limit = ursula_stream::MAX_STAGED_SNAPSHOT_PARTS as u64;
+    let byte_limit = ursula_stream::MAX_INLINE_SNAPSHOT_PART_BYTES;
+    let limit = if counts.staged_parts >= count_limit {
+        Some(StagedPartsLimit::Parts(count_limit))
+    } else if counts
+        .staged_bytes
+        .saturating_add(part_reservation(&headers, &body))
+        > byte_limit
+    {
+        Some(StagedPartsLimit::Bytes(byte_limit))
+    } else {
+        None
+    };
+    if let Some(limit) = limit {
+        return crate::answer_before_body(
+            staged_limit_response(limit, incarnation),
+            version,
+            &headers,
+            body,
+        )
+        .await;
+    }
+    let _permit = match admission
+        .0
+        .map(crate::admission::DeferredAdmission::admit)
+        .transpose()
+    {
+        Ok(permit) => permit,
+        Err(refusal) => {
+            return crate::answer_before_body(refusal.into_response(), version, &headers, body)
+                .await;
+        }
+    };
+    let payload = match axum::body::to_bytes(
+        body,
+        usize::try_from(limits::MAX_REQUEST_BYTES).unwrap_or(usize::MAX),
+    )
+    .await
+    {
+        Ok(payload) => payload,
+        Err(err) => {
+            let over_limit = std::error::Error::source(&err)
+                .is_some_and(|source| source.is::<http_body_util::LengthLimitError>());
+            return if over_limit {
+                PartsRefusal::PartTooLarge
+            } else {
+                PartsRefusal::Body(err)
+            }
+            .into_response();
+        }
+    };
+    let part = match PartId::new(new_snapshot_part_id()) {
+        Ok(part) => part,
+        Err(err) => return PartsRefusal::Invariant(err).into_response(),
+    };
+    let staged_at_ms =
+        ursula_stream::snapshot_part_staged_ms(part.as_str()).expect("minted part id");
+    match state
+        .runtime
+        .stage_inline_snapshot_part(ursula_runtime::StageInlineSnapshotPartRequest {
+            stream_id: stream_id.clone(),
+            incarnation,
+            part_id: part.to_string(),
+            payload,
+            staged_at_ms,
+            now_ms: state.unix_time_ms().max(staged_at_ms),
+        })
+        .await
+    {
+        Ok(_) => {
+            let mut headers = HeaderMap::new();
+            insert_default_response_headers(&mut headers);
+            PartStaged { part }.render(|name, value| insert_header_str(&mut headers, name, value));
+            (StatusCode::CREATED, headers).into_response()
+        }
+        Err(err)
+            if err.stream_error_code()
+                == Some(ursula_stream::StreamErrorCode::StagedPartsLimit) =>
+        {
+            let limit = if err
+                .stream_error_context()
+                .contains(&ursula_stream::StreamErrorContext::StagedPartBytes)
+            {
+                StagedPartsLimit::Bytes(byte_limit)
+            } else {
+                StagedPartsLimit::Parts(count_limit)
+            };
+            staged_limit_response(limit, incarnation)
+        }
+        Err(err) => crate::runtime_error_after_body(state, err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1295,6 +1638,7 @@ mod tests {
     use super::MIN_COPY_BYTES;
     use super::PartOwner;
     use super::PartsRefusal;
+    use super::ResolvedPart;
     use super::copy_plan;
     use super::resolve;
 
@@ -1337,7 +1681,7 @@ mod tests {
         let resolved = resolve(&cold_store, owner, manifest.parts(), 30)
             .await
             .expect("30 bytes fit");
-        assert_eq!(resolved.iter().map(|part| part.size).sum::<u64>(), 30);
+        assert_eq!(resolved.iter().map(ResolvedPart::size).sum::<u64>(), 30);
         let refused = resolve(&cold_store, owner, manifest.parts(), 29).await;
         assert!(matches!(refused, Err(PartsRefusal::SnapshotTooLarge)));
         let response = PartsRefusal::SnapshotTooLarge.into_response();

@@ -73,7 +73,7 @@ async function head(path: string): Promise<{ status: number; tail: string | null
 	return { status: r.status, tail: r.headers.get("stream-next-offset"), snapshot: r.headers.get("stream-snapshot-offset") };
 }
 
-/** Whether the server takes snapshots in parts: a stream's HEAD advertises `Ursula-Max-Snapshot-Bytes` (a cold store). */
+/** Whether the server takes snapshots in parts: a stream's HEAD advertises `Ursula-Max-Snapshot-Bytes` (1 GiB with a cold store, 32 MiB inline without one). */
 async function takesParts(): Promise<boolean> {
 	const probe = stream("import-probe");
 	const created = await fetch(`${directUrl()}${probe.path}`, { method: "PUT", headers: { "content-type": "application/octet-stream" } });

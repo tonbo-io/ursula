@@ -463,9 +463,11 @@ impl CoreWorker {
                 debug_assert_eq!(placement.core_id, self.core_id);
                 let command = match admission {
                     Some(incoming_bytes) => {
-                        if let Some(err) =
-                            self.early_raft_uncommitted_backpressure(placement, incoming_bytes)
-                        {
+                        if let Some(err) = self.early_raft_uncommitted_backpressure(
+                            placement,
+                            incoming_bytes,
+                            command.admitted_whole_when_idle(),
+                        ) {
                             command.send_error(err);
                             return;
                         }
@@ -515,16 +517,22 @@ impl CoreWorker {
         }
     }
 
+    /// Refuses, retryable, a command whose bytes would take the group's
+    /// uncommitted bytes past the cap. A command whose body arrives whole
+    /// (`GroupCommand::admitted_whole_when_idle`) is admitted on a group with
+    /// nothing uncommitted however large it is, so a body above the cap that
+    /// the node's other limits allow is not refused forever.
     fn early_raft_uncommitted_backpressure(
         &self,
         placement: ShardPlacement,
         incoming_bytes: u64,
+        whole_when_idle: bool,
     ) -> Option<RuntimeError> {
         let limit = self
             .raft_uncommitted_admission
             .max_uncommitted_bytes_per_group?;
         let current = self.raft_uncommitted_bytes.load(placement.raft_group_id);
-        if current.saturating_add(incoming_bytes) <= limit {
+        if current.saturating_add(incoming_bytes) <= limit || (whole_when_idle && current == 0) {
             return None;
         }
         Some(RuntimeError::GroupEngine {
@@ -1217,6 +1225,87 @@ impl CoreWorker {
             .await;
         }
         response
+    }
+
+    pub(crate) async fn read_inline_snapshot_parts(
+        group: &mut Box<dyn GroupEngine>,
+        metrics: Arc<RuntimeMetricsInner>,
+        request: crate::request::ReadInlineSnapshotPartsRequest,
+        placement: ShardPlacement,
+    ) -> Result<ursula_stream::InlineSnapshotParts, RuntimeError> {
+        let started_at = Instant::now();
+        let response = group
+            .read_inline_snapshot_parts(request, placement)
+            .await
+            .map_err(|err| RuntimeError::group_engine(placement, err));
+        metrics.record_group_engine_exec(
+            placement.core_id,
+            placement.raft_group_id,
+            elapsed_ns(started_at),
+        );
+        response
+    }
+
+    pub(crate) async fn stage_inline_snapshot_part(
+        group: &mut Box<dyn GroupEngine>,
+        metrics: Arc<RuntimeMetricsInner>,
+        request: crate::request::StageInlineSnapshotPartRequest,
+        placement: ShardPlacement,
+    ) -> Result<crate::request::StageInlineSnapshotPartResponse, RuntimeError> {
+        let started_at = Instant::now();
+        let response = group
+            .stage_inline_snapshot_part(request, placement)
+            .await
+            .map_err(|err| RuntimeError::group_engine(placement, err));
+        metrics.record_group_engine_exec(
+            placement.core_id,
+            placement.raft_group_id,
+            elapsed_ns(started_at),
+        );
+        if response.is_ok() {
+            metrics.record_applied_mutation(
+                placement.core_id,
+                placement.raft_group_id,
+                elapsed_ns(started_at),
+            );
+        }
+        response
+    }
+
+    pub(crate) async fn remove_inline_snapshot_parts(
+        group: &mut Box<dyn GroupEngine>,
+        metrics: Arc<RuntimeMetricsInner>,
+        request: crate::request::RemoveInlineSnapshotPartsRequest,
+        placement: ShardPlacement,
+    ) -> Result<crate::request::RemoveInlineSnapshotPartsResponse, RuntimeError> {
+        let started_at = Instant::now();
+        let response = group
+            .remove_inline_snapshot_parts(request, placement)
+            .await
+            .map_err(|err| RuntimeError::group_engine(placement, err));
+        metrics.record_group_engine_exec(
+            placement.core_id,
+            placement.raft_group_id,
+            elapsed_ns(started_at),
+        );
+        if response.is_ok() {
+            metrics.record_applied_mutation(
+                placement.core_id,
+                placement.raft_group_id,
+                elapsed_ns(started_at),
+            );
+        }
+        response
+    }
+
+    pub(crate) async fn inline_snapshot_part_usage(
+        group: &mut Box<dyn GroupEngine>,
+        placement: ShardPlacement,
+    ) -> Result<Option<std::collections::BTreeMap<String, u64>>, RuntimeError> {
+        group
+            .inline_snapshot_part_usage(placement)
+            .await
+            .map_err(|err| RuntimeError::group_engine(placement, err))
     }
 
     /// A pack batch: its packs become pending. Nothing reads them until a

@@ -176,6 +176,9 @@ pub fn uploaded_objects(command: &StreamCommand) -> Vec<&str> {
         | StreamCommand::NewHistory { .. }
         | StreamCommand::TidyStream { .. }
         | StreamCommand::Sweep { .. }
+        | StreamCommand::StageInlineSnapshotPart { .. }
+        | StreamCommand::RemoveInlineSnapshotParts { .. }
+        | StreamCommand::ExpireInlineSnapshotParts { .. }
         | StreamCommand::ExpirePendingPacks { .. }
         | StreamCommand::OffloadColdRefs { .. } => Vec::new(),
     }

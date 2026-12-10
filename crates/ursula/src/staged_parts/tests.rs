@@ -409,6 +409,30 @@ async fn usage_sums_the_led_groups_per_bucket() {
     );
 }
 
+/// Without a cold store, staged usage is the replicated inline parts' bytes
+/// per bucket: the report carries them, finished, though they have no part
+/// count of their own.
+#[tokio::test]
+async fn the_replicated_inline_counts_report_their_bytes() {
+    let staged = StagedParts::for_test(10, 1_000);
+    staged.lead_as(|_| Some(4));
+    staged.groups().replicated(
+        0,
+        4,
+        std::collections::BTreeMap::from([("a".to_owned(), 3 << 20), ("b".to_owned(), 7)]),
+    );
+    let report = staged.report();
+    assert_eq!(report.len(), 1);
+    assert!(report[0].counting_finished);
+    assert_eq!(report[0].buckets.get("a"), Some(&(3 << 20)));
+    assert_eq!(report[0].buckets.get("b"), Some(&7));
+    // A later count with nothing staged reports nothing.
+    staged
+        .groups()
+        .replicated(0, 4, std::collections::BTreeMap::new());
+    assert!(staged.report()[0].buckets.is_empty());
+}
+
 /// #648 re-review, race 1: a part arrives right after a leader change,
 /// before the counting task starts the term. Its listing starts the term's
 /// totals, so the seed that follows does not undercount it.

@@ -162,6 +162,14 @@ message StreamSnapshotEntryV1 {
   // Pending packs, batch receipts and the consumed ring of packed
   // snapshots. Absent for a stream that never staged a pack.
   StreamPackStateV1 packs = 25;
+  // The current incarnation's acknowledged inline parts, sorted by id.
+  repeated InlineSnapshotPartV1 inline_parts = 26;
+}
+
+message InlineSnapshotPartV1 {
+  string id = 1;
+  bytes payload = 2;
+  uint64 staged_at_ms = 3;
 }
 
 // A stream's pack staging state (docs/architecture/packed-snapshots.md).

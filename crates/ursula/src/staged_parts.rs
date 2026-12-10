@@ -52,7 +52,6 @@ use groups::GroupCounts;
 pub(crate) use groups::GroupReport;
 use tokio::time::Instant;
 use ursula_headers::MAX_SNAPSHOT_BYTES;
-use ursula_headers::MAX_SNAPSHOT_PARTS;
 use ursula_headers::StagedPartsLimit;
 use ursula_runtime::ColdStoreHandle;
 use ursula_runtime::SweptPart;
@@ -66,7 +65,7 @@ use ursula_shard::BucketStreamId;
 use crate::snapshot_parts::PartsRefusal;
 
 /// The most staged, unused parts a stream holds: two commits' worth.
-pub(crate) const MAX_STAGED_PARTS: u64 = 2 * MAX_SNAPSHOT_PARTS as u64;
+pub(crate) const MAX_STAGED_PARTS: u64 = ursula_stream::MAX_STAGED_SNAPSHOT_PARTS as u64;
 
 /// The most bytes of staged, unused parts a stream holds: two snapshots of
 /// the snapshot limit.
@@ -647,6 +646,26 @@ impl StagedParts {
                     error = %err,
                     "could not count a group's staged snapshot parts; counting again next round"
                 ),
+            }
+        }
+    }
+
+    pub(crate) async fn count_inline_parts(&self, runtime: &ursula_runtime::ShardRuntime) {
+        for group in 0..runtime.raft_group_count() {
+            let Some(term) = self.inner.groups.leader_term(group) else {
+                self.inner.groups.follow(group);
+                continue;
+            };
+            match runtime
+                .inline_snapshot_part_usage(ursula_shard::RaftGroupId(group))
+                .await
+            {
+                Ok(Some(buckets)) => self.inner.groups.replicated(group, term, buckets),
+                Ok(None) => self.inner.groups.follow(group),
+                Err(err) => {
+                    self.inner.groups.follow(group);
+                    tracing::debug!(raft_group_id = group, error = %err, "could not read replicated staged usage");
+                }
             }
         }
     }

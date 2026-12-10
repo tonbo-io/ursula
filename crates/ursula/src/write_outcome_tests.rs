@@ -1124,14 +1124,6 @@ async fn drive(world: &World, id: &str, via: Via) -> Answer {
             }
             node.send(via, produce(path, 0, 0, b"x", &[])).await
         }
-        "no-cold-store" => {
-            let small = &world.small;
-            small.create(path, OCTET, b"abc").await;
-            let target = format!("{path}/snapshot/3/parts");
-            small
-                .send(via, request("POST", &target, &[], b"part"))
-                .await
-        }
         "no-leader-before-body" => {
             let token = node.create(path, TEXT, b"").await;
             node.route(Some(WriteRoute::NoLeader));
