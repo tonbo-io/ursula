@@ -300,7 +300,7 @@ pub(crate) struct Request {
     /// `PartsManifest`.
     pub(crate) parts: Option<Box<PartsCommit>>,
     pub(crate) packed: Option<Box<PackedCommit>>,
-    pub(crate) pack_batch: Option<PackBatchKey>,
+    pub(crate) pack_batch: Option<Box<PackBatchKey>>,
     /// `Stream-Closed: true`: a create of a closed stream, or a closing append.
     pub(crate) closes: bool,
     pub(crate) body: Arc<[u8]>,
@@ -476,7 +476,7 @@ impl Request {
         let parts = PartsCommit::parse(headers.clone())?.map(Box::new);
         let packed = PackedCommit::parse(headers.clone())?.map(Box::new);
         let pack_batch = if target == Target::PackBatch {
-            Some(PackBatchKey::parse(headers.clone())?)
+            Some(Box::new(PackBatchKey::parse(headers.clone())?))
         } else {
             None
         };
