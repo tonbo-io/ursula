@@ -583,6 +583,7 @@ pub(crate) enum SizeBound {
     /// Above `L`, and the stream takes no parts: no cold store (no `Ursula-Max-Snapshot-Bytes`,
     /// or a `501`).
     #[error("above the request limit of {request} bytes, and the stream takes no parts")]
+    #[cfg(test)]
     NoParts { request: u64 },
     /// The snapshot limit of a commit in parts, which the HEAD or a `413` named.
     #[error("above the snapshot limit of {0} bytes")]
