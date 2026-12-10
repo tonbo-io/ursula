@@ -262,10 +262,10 @@ impl Private {
         }
     }
 
-    /// Copies pages `1..=n` of the db file to `out`, 256 pages at a time, through the
-    /// connection's own file handle.
-    pub(crate) fn copy_pages(
+    /// Copies `n` pages starting at zero-based page `first` through xRead (including lazy fills).
+    pub(crate) fn copy_page_range(
         &self,
+        first: u32,
         n: u32,
         out: &mut impl std::io::Write,
     ) -> Result<(), HostError> {
@@ -280,7 +280,7 @@ impl Private {
             let len = PAGE.saturating_mul(pages as usize);
             let chunk = buf.get_mut(..len).unwrap_or_default();
             let amt = c_int::try_from(len).unwrap_or(c_int::MAX);
-            let at = i64::from(done).saturating_mul(PAGE as i64);
+            let at = i64::from(first.saturating_add(done)).saturating_mul(PAGE as i64);
             // SAFETY: `chunk` is `amt` writable bytes, and `f` is the open file `read` belongs to.
             let rc = unsafe { read(f, chunk.as_mut_ptr().cast(), amt, at) };
             if rc != OK {

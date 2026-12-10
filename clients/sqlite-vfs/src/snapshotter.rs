@@ -1,61 +1,29 @@
 //! The snapshot thread of a bound database (design: Snapshots): snapshots published keyed by offset
 //! and digest, and retention one snapshot behind.
 //!
-//! A snapshot is due when the frame bytes acknowledged since the latest one exceed the db file's
-//! size or 8 MiB, whichever is larger (`URSULA_VFS_SNAPSHOT_DUE_BYTES` replaces the threshold, for
-//! tests). The driver wakes the thread ([`Snapper`]) when it is due. An attempt:
+//! A snapshot is due past max(8 MiB, min(estimated dirty compressed bytes, 64 MiB)) of
+//! acknowledged frames. The private connection fixes a read view at k, waits for its durable
+//! ACK(k, W), then publishes dirty segments through [`packed`]. The UPM1 reference moves only
+//! after confirmed publication and before retention moves one snapshot behind. Fills and main-db
+//! durability belong to the generation's existing fill lock and F2 path.
 //!
-//! 1. opens the extension's private connection through the "ursula" VFS (so its checkpoints take
-//!    F1) and checkpoints passively outside the window;
-//! 2. opens the window once no logged commit is undecided and no other connection checkpoints
-//!    (commit points wait while it is open, and at most a second for a wanted one);
-//! 3. takes `k`, the last logged commit, and asks the driver for a batch ending exactly at `k`;
-//! 4. checkpoints every frame, begins a read transaction that sees exactly `k` and closes the
-//!    window;
-//! 5. copies the pages into a temp file 256 pages at a time, fsyncs the db file and appends
-//!    BASE(`k`);
-//! 6. waits for `k`'s acknowledgement, whose receipt names `W`, fsyncs ACK(`k`, `W`) (so the
-//!    snapshot never runs ahead of the durable acknowledged position the `410` rule compares
-//!    with), and writes the `USS3` body to a temp file while its digest is computed;
-//! 7. publishes it: a body of at most the request limit `L` in one `PUT {stream}/snapshot/{W}`
-//!    with `Stream-Snapshot-Digest`; a larger one, when the HEAD's `Ursula-Max-Snapshot-Bytes`
-//!    holds it in at most 4096 parts of `L`, in parts ([`publish`]): each part read from the body
-//!    file and staged with `POST {stream}/snapshot/{W}/parts`, then one commit listing their ids.
-//!    Only a `204` naming `W` and the digest confirms it, or a `409` naming them as the latest
-//!    (an earlier attempt's publish). A `409` with a later offset, or a `410`
-//!    below a later snapshot's retention, means another snapshot superseded it; one at `W` with
-//!    another digest stops snapshots (`stream_state`); a body no request or commit can carry is
-//!    not published (`snapshot.error`);
-//! 8. moves retention to the snapshot the stream held before, one behind, monotonic, and only
-//!    after that `204`.
-//!
-//! A commit is keyed by `(W, digest)`, and the server answers its repeat from the key even after
-//! the parts are gone, so a commit whose answer is lost or retryable (no answer, a timeout, a
-//! `502`, a `503` because the node copies it or other commits) is repeated unchanged, for up to
-//! 30 minutes. Part ids are minted by the server and never reused: a part whose `201` is lost is
-//! staged again under a new id, and a commit lists only the ids its own staging got, in order. A
-//! `400` stages every part again once. A `429` to a part naming the stream's limit of staged parts
-//! (`Ursula-Max-Staged-Parts` or `-Bytes`) is never repeated: it fails the attempt. Another `429`
-//! is a rate limit, repeated as any. Nothing of a staging survives the attempt: one that fails
-//! before its commit is decided discards the stream's staged parts (`DELETE
-//! {stream}/snapshot/parts`, once, best effort), the next attempt starts over, and the server
-//! sweeps what is left after a day.
-//!
-//! A failed attempt waits before the next ([`SnapshotFailing`]): from 100 ms, doubling, up to five
-//! minutes, or an hour when the body is too large. Requests carry the binding's token as it is
-//! when they go out, so snapshots go on under the new token after a re-key (design: History). A
-//! HEAD or a publish that finds another token, and a HEAD of another cluster, are failures like any
-//! other: the binding re-keys, resets or blocks meanwhile, and the next attempt finds out which.
-//! Each attempt sends its HEAD before the checkpoint, so a binding left idle across a history
-//! change copies and compresses nothing, and a token found changed makes the replicator probe.
+//! The full-image USS3 encoding and parts-publish helpers remain for their existing callers;
+//! the bound writer and import publish USS4.
+
+pub(crate) mod packed;
 
 use std::collections::hash_map::RandomState;
+#[cfg(test)]
 use std::fs::File;
 use std::hash::BuildHasher;
 use std::hash::Hasher;
+#[cfg(test)]
 use std::io::BufWriter;
+#[cfg(test)]
 use std::io::Seek;
+#[cfg(test)]
 use std::io::Write;
+#[cfg(test)]
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -78,23 +46,29 @@ use ursula_headers::Incarnation;
 use ursula_headers::IncarnationPrecondition;
 use ursula_headers::MAX_SNAPSHOT_PARTS;
 use ursula_headers::Offset;
+#[cfg(test)]
 use ursula_headers::PartsCommit;
+#[cfg(test)]
 use ursula_headers::PartsManifest;
 use ursula_headers::ProducerRequestHeaders;
 use ursula_headers::ReleaseLine;
 use ursula_headers::SizeLimit;
 use ursula_headers::SnapshotDigest;
+#[cfg(test)]
 use ursula_headers::SnapshotPublishAnswer;
 use ursula_headers::SnapshotRef;
 use ursula_headers::StreamHead;
 use ursula_headers::WriteOutcome;
 
 use crate::codec::PAGE;
+#[cfg(test)]
 use crate::codec::digest::SnapshotDigester;
+#[cfg(test)]
 use crate::codec::frame::CONTENT_TYPE;
 use crate::codec::segment::RecordBody;
 use crate::codec::snapshot::SnapshotError;
 use crate::codec::snapshot::SnapshotFields;
+#[cfg(test)]
 use crate::codec::snapshot::write_body;
 use crate::config::SnapshotHold;
 use crate::db::Binding;
@@ -126,14 +100,16 @@ use crate::wire::Request;
 use crate::wire::Target;
 use crate::wire::Typed;
 
-/// The smallest due threshold: a snapshot is due past the db file's size or this, whichever is
-/// larger.
+/// The minimum acknowledged tail that justifies a publish.
 const DUE_MIN_BYTES: u64 = 8 << 20;
 
-/// The frame bytes acknowledged since the latest snapshot past which one is due, for a db file
-/// of `db_bytes`.
-pub(crate) fn due_bytes(db_bytes: u64) -> u64 {
-    crate::config::snapshot_due_bytes().unwrap_or_else(|| db_bytes.max(DUE_MIN_BYTES))
+/// The acknowledged frame threshold from estimated dirty compressed bytes.
+pub(crate) fn due_bytes(new_bytes: u64) -> u64 {
+    crate::config::snapshot_due_bytes().unwrap_or_else(|| default_due_bytes(new_bytes))
+}
+
+fn default_due_bytes(new_bytes: u64) -> u64 {
+    new_bytes.clamp(DUE_MIN_BYTES, 64 << 20)
 }
 
 /// What the snapshot thread waits on: a request, a reschedule, the stop, and the receipts of the
@@ -270,6 +246,7 @@ pub(crate) struct Snapshots {
     /// The threshold the thread last computed ([`due_bytes`]).
     due_bytes: AtomicU64,
     status: Mutex<SnapshotStatus>,
+    compressed_lengths: Mutex<Vec<u32>>,
 }
 
 impl Default for Snapshots {
@@ -278,6 +255,7 @@ impl Default for Snapshots {
             snapper: Snapper::default(),
             due_bytes: AtomicU64::new(due_bytes(0)),
             status: Mutex::new(SnapshotStatus::default()),
+            compressed_lengths: Mutex::new(Vec::new()),
         }
     }
 }
@@ -369,7 +347,37 @@ pub(crate) fn spawn(b: &Arc<Binding>) {
 /// The db file's size in pages, and whether a snapshot is due (recording the threshold).
 fn due(b: &Binding) -> (u32, bool) {
     let db_bytes = std::fs::metadata(b.handle.generation.db()).map_or(0, |m| m.len());
-    let threshold = due_bytes(db_bytes);
+    let estimated = {
+        let cache = b.handle.fill.lock().unwrap_or_else(PoisonError::into_inner);
+        let lengths = b
+            .handle
+            .snapshots
+            .compressed_lengths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache
+            .map
+            .as_ref()
+            .and_then(|map| {
+                map.reference.map(|reference| {
+                    map.last_written
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| **p > reference.position)
+                        .fold(0_u64, |bytes, (j, _)| {
+                            bytes.saturating_add(
+                                lengths
+                                    .get(j)
+                                    .copied()
+                                    .map(u64::from)
+                                    .unwrap_or(64 * PAGE as u64),
+                            )
+                        })
+                })
+            })
+            .unwrap_or(db_bytes)
+    };
+    let threshold = due_bytes(estimated);
     let snapshots = &b.handle.snapshots;
     snapshots.set_due_bytes(threshold);
     let pages = u32::try_from(db_bytes.checked_div(PAGE as u64).unwrap_or(0)).unwrap_or(u32::MAX);
@@ -507,6 +515,12 @@ pub(crate) enum SnapshotFailure {
         #[source]
         source: std::io::Error,
     },
+    #[error("packed snapshot: {0}")]
+    Packed(#[from] packed::Error),
+    #[error("the snapshot base or batch changed; restart with a fresh HEAD and fresh batches")]
+    Replan { retry_after: Option<Duration> },
+    #[error("page map: {0}")]
+    PageMap(#[from] crate::codec::page_map::PageMapError),
     #[error("the snapshot body: {0}")]
     Body(#[from] SnapshotError),
     #[error("request_too_large: a snapshot body of {bytes} bytes is not published: {bound}")]
@@ -571,6 +585,12 @@ pub(crate) enum SizeBound {
     /// More than `MAX_SNAPSHOT_PARTS` parts of `L` bytes.
     #[error("more than {MAX_SNAPSHOT_PARTS} parts of the request limit of {part_bytes} bytes")]
     Parts { part_bytes: u64 },
+    #[error("above the packed snapshot limit of {0} bytes")]
+    Packed(u64),
+    #[error("above the pending pack bound {0:?}")]
+    Pending(ursula_headers::PendingPacksLimit),
+    #[error("more than {} packs", ursula_headers::MAX_SNAPSHOT_PACKS)]
+    Packs,
     /// A `413` that named no limit.
     #[error("above a limit the stream did not name")]
     Unnamed,
@@ -607,7 +627,7 @@ impl SnapshotFailure {
 
     fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::Outage { retry_after, .. } => *retry_after,
+            Self::Outage { retry_after, .. } | Self::Replan { retry_after } => *retry_after,
             _ => None,
         }
     }
@@ -729,36 +749,48 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
     // needs an EXCLUSIVE lock), so the pages copied are those of `k`.
     conn.exec(c"BEGIN")?;
     conn.query(c"SELECT count(*) FROM sqlite_schema")?;
-    drop(window);
     let pages = conn
         .query(c"PRAGMA page_count")?
         .first()
         .and_then(|n| u32::try_from(*n).ok())
         .unwrap_or(0);
     let dir = &b.handle.generation.dir;
-    let image_path = Temp(dir.join("snapshot.image"));
-    let mut image = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&image_path.0)
-        .map_err(io("create", &image_path.0))?;
-    {
-        let mut out = BufWriter::new(&mut image);
-        conn.copy_pages(pages, &mut out)?;
-        out.flush().map_err(io("write", &image_path.0))?;
-    }
-    conn.exec(c"COMMIT")?;
-    // F2 for BASE(k): the db file holds every commit up to `k` durably (design: Fsyncs).
+    // The checkpoint has applied all records through k. Capture this map before the window
+    // opens to later commits. A complete generation starts tracking with no reusable reference.
+    let map = {
+        let mut cache = b.handle.fill.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.invalid.is_some() {
+            return Err(crate::codec::page_map::PageMapError::Invalid.into());
+        }
+        let map = cache.map.get_or_insert_with(|| {
+            let mut map = crate::codec::page_map::PageMap {
+                lineage: b.handle.generation.lineage,
+                base: SnapshotRef {
+                    offset: Offset::ZERO,
+                    digest: SnapshotDigest::from_bytes([0; 32]),
+                },
+                reference: None,
+                pages,
+                fetch_limit: 0,
+                present: vec![0; pages.div_ceil(8) as usize],
+                last_written: vec![k; crate::codec::packed_snapshot::segment_count(pages) as usize],
+            };
+            for page in 1..=pages {
+                map.set_present(page);
+            }
+            map
+        });
+        map.clone()
+    };
+    drop(window);
     if let Err(e) = conn.sync_db() {
         b.reset(ResetKind::LocalDamage, &format_args!("snapshot: {e}"));
         return Err(SnapshotFailure::Reset);
     }
+    map.write_atomic(&dir.join("db-upm"))?;
     // While the private connection is open the binding cannot retire: the log is still its own.
     base(b, k)?;
     let hold = SnapshotHold::begin();
-    drop(conn);
     drop(hold);
     let Some(receipt) = snapper.wait_receipt(k) else {
         return Ok(Outcome::Skipped);
@@ -775,7 +807,6 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
     // The snapshot never runs ahead of the durable acknowledged position: the 410 rule trusts a
     // snapshot of our lineage only at or below it (design: Reconcile).
     durable_ack(b, k, offset, receipt.log_bytes)?;
-    image.rewind().map_err(io("rewind", &image_path.0))?;
     let fields = SnapshotFields {
         offset,
         epoch: receipt.epoch.unwrap_or(Epoch::ZERO),
@@ -784,25 +815,55 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
             position: k,
         },
     };
-    let body_path = Temp(dir.join("snapshot.body"));
-    let (len, digest) = write_snapshot(&fields, &mut image, &body_path.0)?;
-    drop(image);
-    drop(image_path);
-    // The token as it is now: the binding may have re-keyed meanwhile.
-    let published = publish(&Publish {
-        remote: Remote {
-            incarnation: b.handle.incarnation(),
-            ..remote
+    let published = packed::publish(
+        &remote,
+        fields,
+        pages,
+        Some(&map),
+        b.handle.replication().request_limit,
+        |first, count| {
+            let mut image = Vec::with_capacity((count as usize).saturating_mul(PAGE));
+            conn.copy_page_range(first, count, &mut image)?;
+            Ok(image)
         },
-        request_limit: b.handle.replication().request_limit,
-        offset,
-        digest,
-        body: &body_path.0,
-        len,
-    })?;
-    // Its frame bytes up to `k` no longer count toward the next snapshot.
+        |snapshot| {
+            conn.sync_db()?;
+            let _commits = b.lock();
+            if b.reset_kind().is_some() {
+                return Err(SnapshotFailure::Reset);
+            }
+            if b.handle.incarnation() != remote.incarnation {
+                return Err(SnapshotFailure::TokenChanged);
+            }
+            let mut cache = b.handle.fill.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut next = cache
+                .map
+                .clone()
+                .ok_or(crate::codec::page_map::PageMapError::Invalid)?;
+            next.reference = Some(crate::codec::page_map::Reference {
+                snapshot,
+                token: remote.incarnation,
+                position: k,
+            });
+            next.write_atomic(&dir.join("db-upm"))?;
+            cache.map = Some(next);
+            Ok(())
+        },
+    )?;
+    conn.exec(c"COMMIT")?;
+    if let Some(index) = &published.index {
+        *snapshots_lengths(b) = index.segments.iter().map(|s| s.length).collect();
+    }
     driver().snapshotted(b.id, receipt.log_bytes)?;
-    Ok(published)
+    Ok(published.outcome)
+}
+
+fn snapshots_lengths(b: &Binding) -> MutexGuard<'_, Vec<u32>> {
+    b.handle
+        .snapshots
+        .compressed_lengths
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Appends ACK(`k`, `offset`) and fsyncs the log, before the snapshot of `k` is published. A
@@ -882,12 +943,14 @@ fn base(b: &Binding, k: Position) -> Result<(), SnapshotFailure> {
 }
 
 /// A writer that computes the snapshot digest and counts what goes through it.
+#[cfg(test)]
 struct Digesting<W> {
     out: W,
     digester: SnapshotDigester,
     len: u64,
 }
 
+#[cfg(test)]
 impl<W: Write> Write for Digesting<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.out.write(buf)?;
@@ -906,6 +969,7 @@ impl<W: Write> Write for Digesting<W> {
 
 /// Writes the `USS3` body of the image read from `image` to `path`: its length and
 /// `Stream-Snapshot-Digest`.
+#[cfg(test)]
 pub(crate) fn write_snapshot(
     fields: &SnapshotFields,
     image: &mut File,
@@ -933,6 +997,7 @@ pub(crate) struct Remote<'a> {
 }
 
 /// A publish of a snapshot body written to a file.
+#[cfg(test)]
 pub(crate) struct Publish<'a> {
     pub(crate) remote: Remote<'a>,
     /// The replicator's request limit `L` (the latest HEAD's, a typed `413`'s, the configured).
@@ -1092,6 +1157,7 @@ pub(crate) enum Until {
 
 /// How a body goes up: in one request, or in parts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 enum Upload {
     /// One `PUT` of the whole body, at most the request limit.
     Single,
@@ -1099,6 +1165,7 @@ enum Upload {
     Parts { part_bytes: u64, count: u32 },
 }
 
+#[cfg(test)]
 impl Upload {
     /// How a body of `len` bytes goes up under the request limit `limit` and the HEAD's snapshot
     /// limit `max_snapshot` (`None`: the stream takes no parts), or why it cannot.
@@ -1128,6 +1195,7 @@ impl Upload {
 }
 
 /// Publishes the body (step 7 of the module docs) and moves retention one snapshot behind.
+#[cfg(test)]
 pub(crate) fn publish(p: &Publish<'_>) -> Result<Outcome, SnapshotFailure> {
     let head = p.remote.head()?;
     let limit = p.request_limit.min(head.max_request_bytes());
@@ -1191,6 +1259,7 @@ pub(crate) fn publish(p: &Publish<'_>) -> Result<Outcome, SnapshotFailure> {
 
 /// What a publish's or a commit's definite answer decides (S4): published only by a `204` naming
 /// our offset and digest.
+#[cfg(test)]
 fn decided(
     p: &Publish<'_>,
     what: &'static str,
@@ -1253,13 +1322,14 @@ fn size_bound(limit: Option<SizeLimit>) -> SizeBound {
     match limit {
         Some(SizeLimit::Request(bytes)) => SizeBound::Request(bytes),
         Some(SizeLimit::Snapshot(bytes)) => SizeBound::Snapshot(bytes),
-        // The VFS publishes no packed snapshot yet, so no `413` names this limit to it.
-        Some(SizeLimit::PackedSnapshot(_)) | None => SizeBound::Unnamed,
+        Some(SizeLimit::PackedSnapshot(bytes)) => SizeBound::Packed(bytes),
+        None => SizeBound::Unnamed,
     }
 }
 
 /// Stages the body in `count` parts of `part_bytes` and commits them: the commit's definite
 /// answer. A `400` stages every part again, under new ids, [`COMMIT_RESTAGES`] times.
+#[cfg(test)]
 fn publish_parts(p: &Publish<'_>, part_bytes: u64, count: u32) -> Result<Answer, SnapshotFailure> {
     let file = File::open(p.body).map_err(io("open", p.body))?;
     let mut restages: u32 = 0;
@@ -1289,6 +1359,7 @@ fn publish_parts(p: &Publish<'_>, part_bytes: u64, count: u32) -> Result<Answer,
 /// Stages every part, read from the body file one at a time (S6): each under the id its own
 /// `201` names, so a part whose answer was lost is staged again and gets a new id. The manifest
 /// lists this staging's ids alone, in order.
+#[cfg(test)]
 fn stage_parts(
     p: &Publish<'_>,
     file: &File,
@@ -1358,6 +1429,7 @@ fn stage_parts(
 /// Sends the commit of `manifest` until a definite answer (S4): the identical request, keyed by
 /// `(W, digest)`, after every answer that decides nothing, for up to [`COMMIT_DEADLINE`]. Its
 /// answer may wait for the server to copy its parts ([`Request::answer_wait`]).
+#[cfg(test)]
 fn commit_parts(p: &Publish<'_>, manifest: &PartsManifest) -> Result<Answer, SnapshotFailure> {
     let request = Request {
         keys: p.remote.keys(),
@@ -1379,6 +1451,7 @@ fn commit_parts(p: &Publish<'_>, manifest: &PartsManifest) -> Result<Answer, Sna
 /// Discards the stream's staged parts (`DELETE {stream}/snapshot/parts`, under the token) after a
 /// staging or a commit that failed before its answer decided it: one attempt, best effort. The
 /// server sweeps what this leaves after a day, so nothing depends on it.
+#[cfg(test)]
 fn discard_parts(p: &Publish<'_>) {
     let request = Request {
         keys: p.remote.keys(),

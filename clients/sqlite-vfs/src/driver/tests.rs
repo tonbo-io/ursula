@@ -1160,7 +1160,7 @@ fn highest_claim(bytes: &[u8]) -> Epoch {
         .unwrap()
 }
 
-/// Publishes a real `USS3` snapshot at the stream's tail, the image a full replay builds, whose
+/// Publishes a real `USS4` snapshot at the stream's tail, the image a full replay builds, whose
 /// last commit is `last`, and moves retention up to it.
 fn snapshot_as(server: &mut ModelServer, last: CommitId) {
     let bytes = server.frames(PATH).unwrap().to_vec();
@@ -1178,7 +1178,7 @@ fn snapshot_as(server: &mut ModelServer, last: CommitId) {
     assert_eq!(server.handle(PATH, &retain).status, 204);
 }
 
-/// Publishes a real `USS3` snapshot of `image` at the stream's tail, whose last commit is `last`:
+/// Publishes a real `USS4` snapshot of `image` at the stream's tail, whose last commit is `last`:
 /// the tail.
 fn publish_image(server: &mut ModelServer, last: CommitId, image: &[u8]) -> ursula_headers::Offset {
     let bytes = server.frames(PATH).unwrap().to_vec();
@@ -1188,24 +1188,31 @@ fn publish_image(server: &mut ModelServer, last: CommitId, image: &[u8]) -> ursu
         epoch: highest_claim(&bytes),
         last,
     };
-    let mut body = Vec::new();
-    crate::codec::snapshot::write_body(&fields, &mut std::io::Cursor::new(image), &mut body)
-        .unwrap();
-    let mut digester = crate::codec::digest::SnapshotDigester::new(CONTENT_TYPE);
-    digester.update(&body);
+    struct Inline<'a>(Mutex<&'a mut ModelServer>);
+    impl Transport for Inline<'_> {
+        fn send(&self, request: &Request, _attempt: crate::transport::Attempt) -> Exchange {
+            let answer = self.0.lock().unwrap().handle(PATH, request).parse(request);
+            Exchange::Answered(Box::new(answer))
+        }
+    }
     let token = server.token(PATH).unwrap();
-    let keys = ursula_headers::ProducerRequestHeaders {
-        producer: None,
-        precondition: Some(ursula_headers::IncarnationPrecondition { incarnation: token }),
-    };
-    let publish = Request {
-        keys,
-        content_type: Some(CONTENT_TYPE.to_owned()),
-        snapshot_digest: Some(digester.finalize()),
-        body: Arc::from(body),
-        ..Request::new(Method::Put, Target::Snapshot { offset: tail })
-    };
-    assert_eq!(server.handle(PATH, &publish).status, 204);
+    let transport = Inline(Mutex::new(server));
+    let snapper = crate::snapshotter::Snapper::default();
+    crate::snapshotter::packed::publish(
+        &crate::snapshotter::Remote {
+            transport: &transport,
+            snapper: &snapper,
+            cluster_id: "cluster-a",
+            incarnation: token,
+        },
+        fields,
+        (image.len() / crate::codec::PAGE) as u32,
+        None,
+        u64::MAX,
+        |first, count| Ok(image[first as usize * 4096..(first + count) as usize * 4096].to_vec()),
+        |_snapshot| Ok(()),
+    )
+    .unwrap();
     tail
 }
 

@@ -476,7 +476,12 @@ pub(crate) fn stream_head(
     .with_closed(response.closed)
     .with_snapshot(snapshot)?
     .with_max_snapshot_bytes(limits::max_snapshot_bytes(cold_store))
-    .with_max_packed_snapshot_bytes(limits::max_packed_snapshot_bytes(cold_store));
+    .with_max_packed_snapshot_bytes(limits::max_packed_snapshot_bytes(cold_store))
+    .with_pending_pack_limits(
+        limits::max_packed_snapshot_bytes(cold_store)
+            .map(|_bytes| ursula_headers::MAX_PENDING_PACKS),
+        limits::max_packed_snapshot_bytes(cold_store),
+    );
     // W5: what the stream's current history began from. Two histories give
     // one stream the same token with probability 2^-52; HEAD then reports
     // no predecessor rather than a previous token equal to the current one.

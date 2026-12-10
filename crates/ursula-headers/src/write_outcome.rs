@@ -244,6 +244,8 @@ pub enum WriteKind {
     Create,
     /// A snapshot publish or a parts commit: the published snapshot.
     Publish,
+    /// A pack batch: Stream-Incarnation and a nonempty pack-id list.
+    PackBatch,
     /// A part staged: `Stream-Snapshot-Part`.
     PartStage,
     /// A discard of the staged parts: `Stream-Incarnation`.
@@ -267,7 +269,7 @@ pub enum WriteKind {
 pub fn classify<'a, I>(kind: WriteKind, status: u16, headers: I, body: &[u8]) -> WriteOutcome
 where I: IntoIterator<Item = (&'a str, &'a [u8])> {
     match status {
-        200..=299 => success(kind, status, headers),
+        200..=299 => success(kind, status, headers, body),
         307 | 308 => WriteOutcome::Redirected,
         408 => proven(status, body),
         400..=499 => {
@@ -286,7 +288,7 @@ where I: IntoIterator<Item = (&'a str, &'a [u8])> {
 
 /// A `2xx`: what its typed answer says, or `Unknown` without one, which only
 /// a layer outside Ursula sends.
-fn success<'a, I>(kind: WriteKind, status: u16, headers: I) -> WriteOutcome
+fn success<'a, I>(kind: WriteKind, status: u16, headers: I, body: &[u8]) -> WriteOutcome
 where I: IntoIterator<Item = (&'a str, &'a [u8])> {
     let carried = match kind {
         WriteKind::Producer => {
@@ -325,6 +327,17 @@ where I: IntoIterator<Item = (&'a str, &'a [u8])> {
             SnapshotPublishAnswer::parse(status, headers),
             Ok(Some(SnapshotPublishAnswer::Published { .. }))
         ),
+        WriteKind::PackBatch => {
+            let Ok([token]) = fields::collect(headers, [names::STREAM_INCARNATION]) else {
+                return WriteOutcome::Unknown;
+            };
+            status == 201
+                && matches!(
+                    fields::incarnation(names::STREAM_INCARNATION, token),
+                    Ok(Some(_))
+                )
+                && crate::PacksStaged::parse(body).is_ok_and(|packs| !packs.0.is_empty())
+        }
         WriteKind::PartStage => PartStaged::parse(headers).is_ok(),
         WriteKind::Retention => {
             let Ok([retained, token]) = fields::collect(headers, [
@@ -495,6 +508,23 @@ mod tests {
     use crate::names;
 
     /// The table test: every row's sample reads as the row says.
+    #[test]
+    fn pack_batches_require_a_token_and_pack_ids_before_they_are_applied() {
+        let token = [("stream-incarnation", b"4503599627370496".as_slice())];
+        assert_eq!(
+            classify(WriteKind::PackBatch, 201, token, b"p1\n"),
+            WriteOutcome::Applied
+        );
+        assert_eq!(
+            classify(WriteKind::PackBatch, 201, token, b""),
+            WriteOutcome::Unknown
+        );
+        assert_eq!(
+            classify(WriteKind::PackBatch, 201, [], b"p1\n"),
+            WriteOutcome::Unknown
+        );
+    }
+
     #[test]
     fn every_inventory_row_classifies_as_documented() {
         for row in INVENTORY {

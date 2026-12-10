@@ -46,7 +46,6 @@ use crate::codec::digest::SnapshotDigester;
 use crate::codec::frame;
 use crate::codec::frame::Frame;
 use crate::codec::snapshot::SnapshotFields;
-use crate::codec::snapshot::write_body;
 use crate::ids::Activation;
 use crate::ids::CommitId;
 use crate::ids::Lineage;
@@ -184,7 +183,7 @@ pub(crate) fn head_naming(snapshot: Option<SnapshotRef>, tail: u64) -> RawAnswer
     raw
 }
 
-/// A `USS3` body at `offset` whose last commit is `last`, over a one-page image, and its
+/// A `USS4` body at `offset` whose last commit is `last`, over a one-page image, and its
 /// reference as HEAD names it.
 pub(crate) fn snapshot_body(offset: u64, last: CommitId) -> (Vec<u8>, SnapshotRef) {
     let fields = SnapshotFields {
@@ -192,13 +191,9 @@ pub(crate) fn snapshot_body(offset: u64, last: CommitId) -> (Vec<u8>, SnapshotRe
         epoch: epoch(1),
         last,
     };
-    let mut body = Vec::new();
-    write_body(
-        &fields,
-        &mut std::io::Cursor::new(vec![7u8; 4096]),
-        &mut body,
-    )
-    .unwrap();
+    let mut index = crate::codec::packed_snapshot::tests::sample(1);
+    index.fields = fields;
+    let body = index.encode().unwrap();
     let mut digester = SnapshotDigester::new(frame::CONTENT_TYPE);
     digester.update(&body);
     let snapshot = SnapshotRef {

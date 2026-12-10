@@ -67,7 +67,7 @@
 //! 22. within one history, every producer key the server acknowledged (a receipt, applied or a
 //!     repeat) carries one body, whichever owner, clone or copy sent it.
 //!
-//! Snapshots carry real `USS3` headers (the owner's lineage, an acknowledged position and its
+//! Snapshots carry real `USS4` headers (the owner's lineage, an acknowledged position and its
 //! offset): the `410` rule reads them.
 //!
 //! Negative controls must fail them: the model with digest comparison off (requests reach it
@@ -114,7 +114,6 @@ use crate::codec::frame::CONTENT_TYPE;
 use crate::codec::frame::Decoded;
 use crate::codec::frame::Frame;
 use crate::codec::snapshot::SnapshotFields;
-use crate::codec::snapshot::write_body;
 use crate::ids::Activation;
 use crate::ids::CommitId;
 use crate::ids::Lineage;
@@ -1769,7 +1768,7 @@ impl World {
         inst.acked_offset = offset;
     }
 
-    /// Publishes a snapshot at `offset` whose `USS3` header names `last`, as the snapshot thread
+    /// Publishes a snapshot at `offset` whose `USS4` header names `last`, as the snapshot thread
     /// of an owner of family `by` would (the image is a stand-in: only the header is ever read
     /// here).
     fn publish_snapshot(&mut self, offset: Offset, last: CommitId, by: u64) {
@@ -1778,13 +1777,9 @@ impl World {
             epoch: Epoch::try_from(1).unwrap(),
             last,
         };
-        let mut body = Vec::new();
-        write_body(
-            &fields,
-            &mut std::io::Cursor::new(vec![0u8; 4096]),
-            &mut body,
-        )
-        .unwrap();
+        let mut index = crate::codec::packed_snapshot::tests::sample(1);
+        index.fields = fields;
+        let body = index.encode().unwrap();
         let mut digester = SnapshotDigester::new(CONTENT_TYPE);
         digester.update(&body);
         let publish = Request {

@@ -17,8 +17,6 @@ use super::run;
 use crate::codec::frame;
 use crate::codec::frame::CONTENT_TYPE;
 use crate::codec::marker::SQLITE_MAGIC;
-use crate::codec::snapshot::check_file;
-use crate::codec::snapshot::read_image;
 use crate::model::Limits;
 use crate::model::ModelServer;
 use crate::model::faults::Fault;
@@ -96,14 +94,25 @@ fn snapshot_image(server: &Arc<Mutex<ModelServer>>) -> (Offset, Vec<u8>) {
         .handle(PATH, &request)
         .parse(&request);
     assert_eq!(answer.status, 206);
-    let mut body = std::io::Cursor::new(answer.body);
-    let (header, at) =
-        check_file(CONTENT_TYPE, &mut body, snapshot.offset, &snapshot.digest).unwrap();
-    body.set_position(at as u64);
+    let index = crate::lazy::check_index(&answer.body, snapshot).unwrap();
     let mut out = Vec::new();
-    read_image(&header, &mut body, &mut out).unwrap();
-    assert_eq!(header.fields.epoch.get(), 1);
-    assert_eq!(header.fields.last.position.0, 0);
+    for segment in &index.segments {
+        let request = Request {
+            range: Some(ursula_headers::ByteRange::Bounded {
+                first: segment.offset,
+                last: segment.offset + u64::from(segment.length) - 1,
+            }),
+            ..Request::new(Method::Get, Target::Pack {
+                offset: snapshot.offset,
+                pack: Box::new(index.packs.packs()[segment.pack as usize].clone()),
+            })
+        };
+        let answer = server.lock().unwrap().handle(PATH, &request);
+        assert_eq!(answer.status, 206);
+        out.extend(crate::lazy::decode_segment(segment, &answer.body).unwrap());
+    }
+    assert_eq!(index.fields.epoch.get(), 1);
+    assert_eq!(index.fields.last.position.0, 0);
     (snapshot.offset, out)
 }
 
@@ -309,44 +318,33 @@ fn a_file_above_the_request_limit_goes_up_in_parts() {
     let path = write_db(dir.path(), &image(64));
     let server = server();
     server.lock().unwrap().set_limits(Limits {
-        max_request_bytes: 4096,
+        max_request_bytes: 64 << 10,
         max_snapshot_bytes: Some(1 << 30),
         ..Limits::default()
     });
     let transport = ModelTransport::new(Arc::clone(&server), PATH);
     let imported = import(&transport, &path).unwrap();
-    assert!(imported.bytes > 4096, "{imported:?}");
+    assert!(imported.bytes > 64 << 10, "{imported:?}");
     let (offset, got) = snapshot_image(&server);
     assert_eq!(offset, imported.offset);
     assert_eq!(got[20..], image(64)[20..]);
     assert_eq!(server.lock().unwrap().staged_parts(), 0);
 }
 
-// Without a cold store, a body above the limit is refused naming it: the stream keeps its claim
-// alone.
+// Inline packs take the same multipart path; the request limit is not an image-size limit.
 #[test]
-fn a_file_above_the_limit_without_parts_is_refused_naming_it() {
-    let dir = TempDir::new("import-too-large");
+fn a_file_above_the_request_limit_publishes_inline_packs() {
+    let dir = TempDir::new("import-inline-packed");
     let path = write_db(dir.path(), &image(64));
     let server = server();
     server.lock().unwrap().set_limits(Limits {
-        max_request_bytes: 4096,
+        max_request_bytes: 64 << 10,
         ..Limits::default()
     });
     let transport = ModelTransport::new(Arc::clone(&server), PATH);
-    let e = import(&transport, &path).unwrap_err();
-    assert!(
-        matches!(
-            e,
-            ImportError::Publish(crate::snapshotter::SnapshotFailure::TooLarge {
-                bound: crate::snapshotter::SizeBound::NoParts { request: 4096 },
-                ..
-            })
-        ),
-        "{e}"
-    );
-    assert!(e.to_string().contains("4096"), "{e}");
-    assert_eq!(head(&server).snapshot(), None);
+    import(&transport, &path).unwrap();
+    let (_, got) = snapshot_image(&server);
+    assert_eq!(got[20..], image(64)[20..]);
 }
 
 // An empty stream of the VFS's format is taken; one holding bytes, another content type or a

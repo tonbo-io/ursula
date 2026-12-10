@@ -209,13 +209,9 @@ pub fn read_header(body: &[u8]) -> Result<(SnapshotHeader, usize), SnapshotError
 }
 
 /// The independently checksummed 56-byte prefix used by the `410` rule.
-/// USS3 remains accepted until PR 12 switches the writer to USS4 (D1).
+/// 0.12 trusts only USS4 prefixes (D1).
 pub fn read_prefix(body: &[u8]) -> Result<(SnapshotHeader, usize), SnapshotError> {
-    if body.starts_with(b"USS4") {
-        read_prefix_magic(body, b"USS4")
-    } else {
-        read_header(body)
-    }
+    read_prefix_magic(body, b"USS4")
 }
 
 pub(super) fn read_prefix_magic(
