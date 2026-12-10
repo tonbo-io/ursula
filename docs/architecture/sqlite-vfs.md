@@ -2329,11 +2329,12 @@ module of the package that imports LangGraph.
   stop, then cancels it, since a sweep that waits for the stream during an outage would not stop
   by itself.
 - **Releases.** The extra pins `langgraph-checkpoint-sqlite>=3.0.3,<3.2`. 3.0.3 is the first release
-  whose `AsyncSqliteSaver` runs on aiosqlite 0.22. It also requires `orjson>=3.9.14`, which the
-  SQLite store imports without declaring it, and which langsmith stopped bringing in at 0.16.11. CI
-  runs `tests/test_langgraph.py` on the oldest supported release, with langgraph 1.0.1,
-  langgraph-checkpoint 3.0.0, aiosqlite 0.20.0 and orjson 3.9.14, and on the newest, the
-  `langgraph-oldest` and `langgraph-newest` groups of `pyproject.toml`, which
+  whose `AsyncSqliteSaver` runs on aiosqlite 0.22. It also requires `orjson>=3.10.1`, which the
+  SQLite store imports without declaring it and which LangGraph's own dependencies no longer bring
+  in (langsmith from 0.16.11, langgraph-sdk from 0.4.16); 3.10.1 is the oldest that langgraph
+  1.0.1's langgraph-sdk takes. CI runs `tests/test_langgraph.py` on the oldest supported release,
+  with langgraph 1.0.1, langgraph-checkpoint 3.0.0, aiosqlite 0.20.0 and orjson 3.10.1, and on the
+  newest, the `langgraph-oldest` and `langgraph-newest` groups of `pyproject.toml`, which
   `scripts/langgraph_releases.py` checks against the extra's range. sqlite-vec, which
   langgraph-checkpoint-sqlite requires, publishes no musl wheel and no sdist, so the extra installs
   on glibc Linux and macOS but not on Alpine.

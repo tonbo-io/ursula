@@ -44,7 +44,9 @@ def groups() -> dict[str, list[str]]:
     listed = project["project"]["optional-dependencies"]["langgraph"]
     named = [entry for entry in listed if entry.startswith(f"{PACKAGE}>=")]
     if len(named) != 1:
-        raise SystemExit(f"the langgraph extra names {PACKAGE} once with a range: {listed}")
+        raise SystemExit(
+            f"the langgraph extra does not name {PACKAGE} exactly once with a range: {listed}"
+        )
     (extra,) = named
     bounds = RANGE.fullmatch(extra)
     if bounds is None:

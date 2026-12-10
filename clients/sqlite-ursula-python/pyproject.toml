@@ -25,7 +25,7 @@ classifiers = [
 # sqlite_ursula.langgraph: the langgraph-checkpoint-sqlite releases CI tests, from the oldest
 # (the langgraph-oldest group below) to the newest (langgraph-newest), and orjson, which its
 # SQLite store imports without declaring it.
-langgraph = ["langgraph-checkpoint-sqlite>=3.0.3,<3.2", "orjson>=3.9.14"]
+langgraph = ["langgraph-checkpoint-sqlite>=3.0.3,<3.2", "orjson>=3.10.1"]
 
 [project.urls]
 Homepage = "https://ursula.tonbo.io/docs/examples/sqlite-vfs"
@@ -50,7 +50,7 @@ langgraph-oldest = [
   "langgraph-checkpoint==3.0.0",
   "langgraph==1.0.1",
   "aiosqlite==0.20.0",
-  "orjson==3.9.14",
+  "orjson==3.10.1",
 ]
 langgraph-newest = [
   "langgraph-checkpoint-sqlite==3.1.2",
