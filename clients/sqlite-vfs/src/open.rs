@@ -1017,6 +1017,9 @@ impl Build {
             (BuildStage::Snapshot(mut download), Some(answer)) => match &answer.typed {
                 Ok(Typed::SnapshotRead { read, range }) if matches!(answer.status, 200 | 206) => {
                     let (read, range) = (*read, *range);
+                    if read.incarnation != self.fetch.incarnation {
+                        return self.history_changed(read.incarnation);
+                    }
                     self.succeeded();
                     let Exchange::Answered(answer) = exchange else {
                         return BuildStep::Fail(OpenError::Panicked);

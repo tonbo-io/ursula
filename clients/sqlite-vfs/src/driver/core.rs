@@ -1508,7 +1508,7 @@ impl Core {
                 ios.push(Io::Http(HttpIo {
                     id,
                     url: Arc::clone(&fill.url),
-                    request,
+                    request: *request,
                     attempt,
                 }));
             }

@@ -87,8 +87,22 @@ impl Cache {
     }
 
     pub(crate) fn absent_pages(&self) -> u32 {
-        self.map.as_ref().map_or(0, |m| {
-            (1..=m.fetch_limit).filter(|&p| !m.is_present(p)).count() as u32
+        self.map.as_ref().map_or(0, |map| {
+            let whole = (map.fetch_limit / 8) as usize;
+            let present: u32 = map
+                .present
+                .get(..whole)
+                .unwrap_or_default()
+                .iter()
+                .map(|b| b.count_ones())
+                .sum();
+            let partial = map.fetch_limit % 8;
+            let present = present
+                + map
+                    .present
+                    .get(whole)
+                    .map_or(0, |b| (b & ((1_u8 << partial) - 1)).count_ones());
+            map.fetch_limit.saturating_sub(present)
         })
     }
 

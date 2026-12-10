@@ -117,7 +117,7 @@ impl PageMap {
                 *p = position;
             }
         }
-        if pages % 8 != 0
+        if !pages.is_multiple_of(8)
             && let Some(b) = self.present.last_mut()
         {
             *b &= (1_u8 << (pages % 8)).saturating_sub(1);

@@ -49,7 +49,7 @@ pub(crate) struct Fill {
 }
 
 pub(crate) enum Step {
-    Send(Request, Attempt),
+    Send(Box<Request>, Attempt),
     Wait { at_ms: u64, jitter_ms: u64 },
     Disk(Job),
     Done(Result<(), FetchError>),
@@ -137,7 +137,7 @@ impl Fill {
                 )));
             }
         };
-        Step::Send(request, self.attempt)
+        Step::Send(Box::new(request), self.attempt)
     }
 
     pub(crate) fn token_changed(&mut self) {
