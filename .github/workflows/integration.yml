@@ -955,7 +955,7 @@ jobs:
           E2E_GATEWAY_MAX_REQUEST_BYTES: "4194304"
           SUITES: test/parts.e2e.ts test/import.e2e.ts
           # Run from test/core.e2e.ts by name; the step fails unless at least CORE_MIN pass.
-          CORE_CASES: in parts
+          CORE_CASES: in several batches
           CORE_MIN: "2"
         run: |
           export E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" URSULA_BIN="$RUNNER_TEMP/ursula-bin/ursula" SQLITE_URSULA_VFS="$RUNNER_TEMP/vfs/libsqlite_ursula_vfs.so"
