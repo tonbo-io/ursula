@@ -515,6 +515,17 @@ impl World {
         self.run_for(100);
     }
 
+    /// Runs the held disk jobs and queues what follows them, the hold still on: the next
+    /// [`Self::run_for`] delivers it, holding the next matching job again.
+    fn run_held(&mut self) {
+        for (core, DiskIo { id, job }) in std::mem::take(&mut self.held) {
+            let done = job.run();
+            let now = self.now;
+            let ios = self.c(core).disk_done(id, done, now);
+            self.queue_ios(core, ios);
+        }
+    }
+
     /// Runs the held disk jobs, and what they lead to.
     fn release_held(&mut self) {
         self.hold = None;
@@ -2204,7 +2215,9 @@ fn a_build_whose_snapshot_is_replaced_before_its_pack_read_gives_up_after_its_re
             foreign_commit(&mut w.server, salt);
             let bytes = w.server.frames(PATH).unwrap().to_vec();
             publish_image(&mut w.server, last, &image_of(&bytes));
-            w.release_held();
+            // A pack `404` restarts at once, with no timer: with the hold off, the restarted
+            // build would read the new snapshot within this delivery and the open succeed.
+            w.run_held();
         }
     }
     let e = kind(result.expect("the open resolved"));
