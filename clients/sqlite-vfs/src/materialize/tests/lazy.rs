@@ -419,12 +419,13 @@ fn the_driver_deduplicates_segments_and_a_timed_out_read_keeps_its_binding_usabl
         0,
     );
     core.tick(crate::lazy::DEFAULT_PAGE_FETCH_MS);
+    // The tick at the deadline answers both readers: a fill it never woke would leave them waiting.
     assert!(matches!(
-        recv.recv().unwrap(),
+        recv.try_recv().expect("answered by the tick"),
         Err(FetchError::Unavailable(_))
     ));
     assert!(matches!(
-        recv2.recv().unwrap(),
+        recv2.try_recv().expect("answered by the tick"),
         Err(FetchError::Unavailable(_))
     ));
     assert_eq!(handle.reset(), None);
