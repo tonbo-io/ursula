@@ -379,6 +379,14 @@ impl ModelServer {
         Some(self.streams.get(path)?.token_in(self.history))
     }
 
+    /// How many packs of the stream at `path` are pending.
+    #[cfg(test)]
+    pub(crate) fn pending_packs(&self, path: &str) -> usize {
+        self.streams
+            .get(path)
+            .map_or(0, |stream| stream.packs.pending.len())
+    }
+
     /// How many parts are staged, swept or not.
     #[cfg(test)]
     pub(crate) fn staged_parts(&self) -> usize {
@@ -590,6 +598,7 @@ impl ModelServer {
             (Method::Post, Target::Stream) => self.append(path, request),
             (Method::Get, Target::Read { from, .. }) => self.read(path, request, from),
             (Method::Put, Target::PackBatch) => self.pack_batch(path, request),
+            (Method::Delete, Target::PackBatch) => self.pack_release(path, request),
             (
                 Method::Get | Method::Head,
                 target @ (Target::Pack { .. } | Target::ImmutablePack(_)),

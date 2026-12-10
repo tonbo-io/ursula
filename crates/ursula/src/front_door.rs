@@ -65,7 +65,8 @@ pub(crate) const SNAPSHOT_ROUTE: &str = "/{bucket}/{stream}/snapshot/{snapshot_o
 pub(crate) const STAGED_PARTS_ROUTE: &str = "/{bucket}/{stream}/snapshot/parts";
 /// The route that stages one part of a snapshot (`POST`, #581 section 3.1).
 pub(crate) const SNAPSHOT_PARTS_ROUTE: &str = "/{bucket}/{stream}/snapshot/{snapshot_offset}/parts";
-/// The route of a pack batch (`PUT`, extensions Section 2.6).
+/// The route of a pack batch (`PUT`) and of a pack release (`DELETE`,
+/// extensions Section 2.6).
 pub(crate) const PACK_BATCH_ROUTE: &str = "/{bucket}/{stream}/snapshot/packs";
 
 /// Whether a request is a write that is routed before its body, told by

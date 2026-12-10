@@ -16,6 +16,9 @@
 //!   a batch whose packs are all pending, `409` with `consumed` for a key it
 //!   consumed or cannot tell from a forgotten one, and `400` naming the
 //!   unknown part otherwise.
+//! - `DELETE {stream}/snapshot/packs` releases the pending packs its body
+//!   names, skipping any that are not pending, and answers with counts
+//!   ([`release_pending_packs`]).
 //! - `GET {stream}/snapshot/{offset}/pack/{id}` and the immutable
 //!   `GET {stream}/incarnation/{token}/pack/{id}` (Section 4.1) read a pack
 //!   of the latest visible snapshot, with byte ranges, and answer `404` with
@@ -53,12 +56,15 @@ use ursula_headers::HeaderError;
 use ursula_headers::ImmutablePack;
 use ursula_headers::Incarnation;
 use ursula_headers::MAX_MANIFEST_BYTES;
+use ursula_headers::MAX_PACK_RELEASE_BYTES;
 use ursula_headers::MAX_PENDING_PACKS;
 use ursula_headers::MAX_SNAPSHOT_PACKS;
 use ursula_headers::PackBatchConsumed;
 use ursula_headers::PackBatchKey;
 use ursula_headers::PackBatchManifest;
 use ursula_headers::PackId;
+use ursula_headers::PackRelease;
+use ursula_headers::PacksReleased;
 use ursula_headers::PacksStaged;
 use ursula_headers::PartId;
 use ursula_headers::PendingPacksLimit;
@@ -70,6 +76,7 @@ use ursula_runtime::HeadStreamRequest;
 use ursula_runtime::ProposedUpload;
 use ursula_runtime::ReadSnapshotRequest;
 use ursula_runtime::ReadSnapshotResponse;
+use ursula_runtime::ReleasePendingPacksRequest;
 use ursula_runtime::RuntimeError;
 use ursula_runtime::StagePacksRequest;
 use ursula_runtime::StagePacksResponse;
@@ -630,6 +637,116 @@ enum PackResource {
     /// `{stream}/incarnation/{token}/pack/{id}`: marked immutable, and its
     /// headers depend on the pack alone.
     Immutable,
+}
+
+/// `DELETE {stream}/snapshot/packs`: releases the pending packs its body
+/// names (`PackRelease`), as their expiry would, and answers `200` with
+/// `Stream-Incarnation` and how many it released and skipped
+/// (`PacksReleased`). It skips, silently, an id that is not pending: a
+/// visible pack, one already released or expired, and one never staged,
+/// so it is idempotent and names no pack. A publisher sends it for the
+/// packs of an attempt no commit names. It honors a `Stream-Incarnation`
+/// precondition, which apply checks again, and is routed like a write
+/// (`307` off the leader). A commit that names a released pack is refused
+/// as for any pack that is neither pending nor kept.
+#[tracing::instrument(
+    name = "http.pack_release",
+    skip_all,
+    fields(bucket = %path.bucket, stream = %path.stream),
+)]
+pub(crate) async fn release_pending_packs(
+    State(state): State<HttpState>,
+    OriginalUri(uri): OriginalUri,
+    version: Version,
+    Path(path): Path<crate::StreamPath>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let stream_id = path.into_stream_id();
+    let if_incarnation = match crate::incarnation_precondition(&headers) {
+        Ok(if_incarnation) => if_incarnation,
+        Err(response) => {
+            return crate::answer_before_body(*response, version, &headers, body).await;
+        }
+    };
+    let request_target = crate::request_target(&uri);
+    if let HeadDecision::Answer(answer) =
+        front_door::route_before_body(&state, &stream_id, &request_target, None, None).await
+    {
+        return crate::answer_before_body(answer, version, &headers, body).await;
+    }
+    let malformed = |err: HeaderError| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidRequest,
+            format!("malformed pack release: {err}"),
+        )
+    };
+    let release = match axum::body::to_bytes(body, MAX_PACK_RELEASE_BYTES).await {
+        Ok(body) => match PackRelease::parse(&body) {
+            Ok(release) => release,
+            Err(err) => return malformed(err),
+        },
+        Err(err) => {
+            let over_limit = std::error::Error::source(&err)
+                .is_some_and(|source| source.is::<http_body_util::LengthLimitError>());
+            return if over_limit {
+                malformed(HeaderError::InvalidPackReleaseCount)
+            } else {
+                PartsRefusal::Body(err).into_response()
+            };
+        }
+    };
+    let incarnation = match state
+        .runtime
+        .head_stream(HeadStreamRequest {
+            stream_id: stream_id.clone(),
+            now_ms: state.unix_time_ms(),
+            linearizable: true,
+            read_index: None,
+        })
+        .await
+    {
+        Ok(head) => match crate::read_precondition_failed(if_incarnation, head.incarnation) {
+            Some(refused) => return refused,
+            None => head.incarnation,
+        },
+        Err(err) => return crate::runtime_error_after_body(&state, err),
+    };
+    let named = u64::try_from(release.packs().len()).unwrap_or(u64::MAX);
+    let released = state
+        .runtime
+        .release_pending_packs(ReleasePendingPacksRequest {
+            stream_id: stream_id.clone(),
+            incarnation,
+            pack_ids: release
+                .packs()
+                .iter()
+                .map(|pack| pack.as_str().to_owned())
+                .collect(),
+            now_ms: state.unix_time_ms(),
+        })
+        .await;
+    match released {
+        Ok(released) => {
+            tracing::debug!(
+                stream = %stream_id,
+                released = released.released,
+                named,
+                "released pending packs"
+            );
+            let mut headers = HeaderMap::new();
+            insert_default_response_headers(&mut headers);
+            insert_incarnation(&mut headers, incarnation);
+            insert_content_type(&mut headers, "text/plain");
+            let answer = PacksReleased {
+                released: released.released,
+                skipped: named.saturating_sub(released.released),
+            };
+            (StatusCode::OK, headers, answer.render()).into_response()
+        }
+        Err(err) => crate::runtime_error_after_body(&state, err),
+    }
 }
 
 /// `GET` or `HEAD {stream}/snapshot/{offset}/pack/{id}`.

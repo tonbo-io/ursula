@@ -169,6 +169,13 @@ macro_rules! runtime_operations {
                 handle { call remove_inline_snapshot_parts(engine, metrics, request, placement) }
                 client { pub stream fn remove_inline_snapshot_parts }
             }
+            op ReleasePendingPacks {
+                fields { request: crate::request::ReleasePendingPacksRequest }
+                reply { response_tx: crate::request::ReleasePendingPacksResponse }
+                guard { none }
+                handle { call release_pending_packs(engine, metrics, request, placement) }
+                client { pub stream fn release_pending_packs }
+            }
             op InlineSnapshotPartUsage {
                 fields {}
                 reply { response_tx: Option<std::collections::BTreeMap<String, u64>> }

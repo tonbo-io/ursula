@@ -1869,7 +1869,7 @@ pub fn client_router_with_admission(state: HttpState, admission: IngressAdmissio
         )
         .route(
             front_door::PACK_BATCH_ROUTE,
-            put(snapshot_packs::stage_pack_batch),
+            put(snapshot_packs::stage_pack_batch).delete(snapshot_packs::release_pending_packs),
         )
         .route(snapshot_packs::PACK_ROUTE, get(snapshot_packs::read_pack))
         .route(

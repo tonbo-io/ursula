@@ -245,6 +245,9 @@ pub enum WriteKind {
     Publish,
     /// A pack batch: Stream-Incarnation and a nonempty pack-id list.
     PackBatch,
+    /// A release of pending packs: `200` with Stream-Incarnation and its
+    /// counts.
+    PackRelease,
     /// A part staged: `Stream-Snapshot-Part`.
     PartStage,
     /// A discard of the staged parts: `Stream-Incarnation`.
@@ -336,6 +339,17 @@ where I: IntoIterator<Item = (&'a str, &'a [u8])> {
                     Ok(Some(_))
                 )
                 && crate::PacksStaged::parse(body).is_ok_and(|packs| !packs.0.is_empty())
+        }
+        WriteKind::PackRelease => {
+            let Ok([token]) = fields::collect(headers, [names::STREAM_INCARNATION]) else {
+                return WriteOutcome::Unknown;
+            };
+            status == 200
+                && matches!(
+                    fields::incarnation(names::STREAM_INCARNATION, token),
+                    Ok(Some(_))
+                )
+                && crate::PacksReleased::parse(body).is_ok()
         }
         WriteKind::PartStage => PartStaged::parse(headers).is_ok(),
         WriteKind::Retention => {
@@ -520,6 +534,28 @@ mod tests {
         );
         assert_eq!(
             classify(WriteKind::PackBatch, 201, [], b"p1\n"),
+            WriteOutcome::Unknown
+        );
+    }
+
+    #[test]
+    fn pack_releases_require_a_token_and_counts_before_they_are_applied() {
+        let token = [("stream-incarnation", b"4503599627370496".as_slice())];
+        let counts = b"released 1\nskipped 0\n";
+        assert_eq!(
+            classify(WriteKind::PackRelease, 200, token, counts),
+            WriteOutcome::Applied
+        );
+        assert_eq!(
+            classify(WriteKind::PackRelease, 200, token, b""),
+            WriteOutcome::Unknown
+        );
+        assert_eq!(
+            classify(WriteKind::PackRelease, 200, [], counts),
+            WriteOutcome::Unknown
+        );
+        assert_eq!(
+            classify(WriteKind::PackRelease, 204, token, counts),
             WriteOutcome::Unknown
         );
     }

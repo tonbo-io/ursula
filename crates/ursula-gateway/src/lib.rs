@@ -2511,6 +2511,13 @@ fn classify_request(method: &Method, uri: &Uri, headers: &HeaderMap) -> Option<C
         {
             Action::PublishSnapshot
         }
+        // Releasing pending packs gives back what a pack batch made: the
+        // scope of a snapshot publish of the stream.
+        [suffix, packs]
+            if suffix == "snapshot" && packs == "packs" && *method == Method::DELETE =>
+        {
+            Action::PublishSnapshot
+        }
         // A snapshot part stores bytes for a later publish (#581 section 3.1).
         [suffix, _offset, parts]
             if suffix == "snapshot" && parts == "parts" && *method == Method::POST =>

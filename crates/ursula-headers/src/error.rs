@@ -131,6 +131,12 @@ pub enum HeaderError {
     InvalidPackBatchLine { line: usize },
     /// Line `line` (from 1) of a pack batch's `201` is not a pack id.
     InvalidPacksStagedLine { line: usize },
+    /// Line `line` (from 1) of a pack release is not a pack id.
+    InvalidPackReleaseLine { line: usize },
+    /// A pack release names no pack, or more than `MAX_PENDING_PACKS`.
+    InvalidPackReleaseCount,
+    /// A pack release's `200` is not its `released` and `skipped` lines.
+    InvalidPacksReleased,
     /// `Stream-Snapshot-Pack-Batch-State` is not `consumed`.
     InvalidPackBatchState,
     /// A packed commit's body does not start with `index <k>`.
@@ -325,6 +331,20 @@ impl fmt::Display for HeaderError {
             ),
             Self::InvalidPacksStagedLine { line } => {
                 write!(f, "line {line} of the staged packs is not a pack id")
+            }
+            Self::InvalidPackReleaseLine { line } => {
+                write!(f, "line {line} of the pack release is not a pack id")
+            }
+            Self::InvalidPackReleaseCount => write!(
+                f,
+                "a pack release names 1 to {} packs",
+                crate::MAX_PENDING_PACKS
+            ),
+            Self::InvalidPacksReleased => {
+                write!(
+                    f,
+                    "the pack release answer is not its released and skipped lines"
+                )
             }
             Self::InvalidPackBatchState => write!(
                 f,

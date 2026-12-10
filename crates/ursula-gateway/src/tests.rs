@@ -1498,6 +1498,12 @@ fn request_classifier_maps_durable_stream_routes_to_bucket_resources() {
             Action::PublishSnapshot,
             Some("orders"),
         ),
+        (
+            "DELETE",
+            "/owner-a/orders/snapshot/packs",
+            Action::PublishSnapshot,
+            Some("orders"),
+        ),
     ];
 
     for (method, uri, expected_action, expected_stream) in cases {
@@ -1734,6 +1740,53 @@ async fn access_control_conceals_private_resource_before_forwarding() {
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert_eq!(hits.load(Ordering::Relaxed), 0);
+}
+
+/// A pack release (`DELETE {stream}/snapshot/packs`) takes the scope of a
+/// snapshot publish of the stream it names: the authorizer decides it as
+/// `PublishSnapshot` on that stream, and its refusal (a reader's
+/// credential, or another stream's) reaches no node.
+#[tokio::test]
+async fn a_pack_release_is_authorized_as_a_snapshot_publish_of_its_stream() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let upstream_hits = Arc::clone(&hits);
+    let upstream = spawn_upstream(Router::new().fallback(any(move || {
+        let upstream_hits = Arc::clone(&upstream_hits);
+        async move {
+            upstream_hits.fetch_add(1, Ordering::Relaxed);
+            StatusCode::OK
+        }
+    })))
+    .await;
+    for (decision, status) in [
+        (AuthorizationDecision::Deny, StatusCode::FORBIDDEN),
+        (
+            AuthorizationDecision::ConcealAsNotFound,
+            StatusCode::NOT_FOUND,
+        ),
+        (AuthorizationDecision::Allow, StatusCode::OK),
+    ] {
+        let authorizer = Arc::new(RecordingAuthorizer::new(decision));
+        let gateway = gateway_with_access_control(
+            upstream.url.clone(),
+            Arc::new(FixedPrincipalResolver::valid()),
+            Arc::clone(&authorizer),
+        );
+        let request = Request::builder()
+            .method("DELETE")
+            .uri("/owner-a/orders/snapshot/packs")
+            .header(AUTHORIZATION, "Bearer valid-token")
+            .body(Body::from("p1\n"))
+            .expect("request");
+        let response = gateway.handle(request).await;
+        assert_eq!(response.status(), status, "{decision:?}");
+        let requests = authorizer.requests.lock().expect("authorization requests");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].resource.bucket_id, "owner-a");
+        assert_eq!(requests[0].resource.stream_id.as_deref(), Some("orders"));
+        assert_eq!(requests[0].action, Action::PublishSnapshot);
+    }
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
 }
 
 /// A concealing `404` to a `HEAD` carries no server identity, as no answer

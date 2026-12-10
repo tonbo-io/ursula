@@ -1997,6 +1997,18 @@ impl GroupEngine for RaftGroupEngine {
         })
     }
 
+    fn release_pending_packs<'a>(
+        &'a mut self,
+        request: ursula_runtime::ReleasePendingPacksRequest,
+        _placement: ShardPlacement,
+    ) -> ursula_runtime::GroupReleasePendingPacksFuture<'a> {
+        Box::pin(async move {
+            ursula_runtime::ReleasePendingPacksResponse::try_from(
+                self.write(StreamCommand::from(request)).await?,
+            )
+        })
+    }
+
     fn read_inline_snapshot_parts<'a>(
         &'a mut self,
         request: ursula_runtime::ReadInlineSnapshotPartsRequest,

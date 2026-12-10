@@ -644,6 +644,11 @@ impl StreamStateMachine {
             StreamCommand::ExpirePendingPacks { stream_id, now_ms } => {
                 self.expire_pending_packs(stream_id, now_ms)
             }
+            StreamCommand::ReleasePendingPacks {
+                stream_id,
+                pack_ids,
+                now_ms,
+            } => self.release_pending_packs(stream_id, pack_ids, now_ms),
             StreamCommand::PublishSnapshotPacked {
                 stream_id,
                 snapshot_offset,

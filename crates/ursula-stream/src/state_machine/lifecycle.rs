@@ -623,6 +623,9 @@ impl StreamStateMachine {
             }
             | StreamCommand::ExpireInlineSnapshotParts { stream_id, now_ms }
             | StreamCommand::ExpirePendingPacks { stream_id, now_ms }
+            | StreamCommand::ReleasePendingPacks {
+                stream_id, now_ms, ..
+            }
             | StreamCommand::StagePacks {
                 stream_id, now_ms, ..
             }

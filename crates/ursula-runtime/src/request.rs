@@ -541,6 +541,26 @@ pub struct ExpirePendingPacksResponse {
     pub released: u64,
 }
 
+/// `DELETE {stream}/snapshot/packs` (extensions Section 2.6): releases the
+/// named pending packs of the stream's `incarnation`, proposed as
+/// `ReleasePendingPacks`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleasePendingPacksRequest {
+    pub stream_id: BucketStreamId,
+    pub incarnation: u64,
+    pub pack_ids: Vec<String>,
+    pub now_ms: u64,
+}
+
+/// How many of the named packs were pending and are released; the rest
+/// were skipped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleasePendingPacksResponse {
+    pub placement: ShardPlacement,
+    pub group_commit_index: u64,
+    pub released: u64,
+}
+
 /// A pack batch (extensions Section 2.6): the packs the leader assembled
 /// from a batch's staged parts, proposed as `StagePacks`.
 #[derive(Debug, Clone, PartialEq, Eq)]
