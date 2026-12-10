@@ -570,7 +570,7 @@ The database was reset. Every statement throws an `UrsulaResetError` (`errcode` 
 
 | `kind` | Cause | What to do |
 | ------ | ----- | ---------- |
-| `protocol_mismatch` | The server is of another release line than the extension: its `Ursula-Protocol` is not the extension's line (`11` for 0.11.x). A 0.8 to 0.10 server sends `2` | Run the extension of the server's release |
+| `protocol_mismatch` | The server is of another release line than the extension: its `Ursula-Protocol` is not the extension's line (`12` for 0.12.x). A 0.8 to 0.10 server sends `2` | Run the extension of the server's release |
 | `no_server_identity` | The stream's `HEAD` answer lacks `Ursula-Protocol` and `Ursula-Cluster-Id`: a server before 0.8, or a layer that answers `HEAD` itself, such as a gateway whose authorizer conceals the stream, whose `404` carries neither header | Check the token, send `HEAD` through to the server, and run a server of the extension's release |
 | `server_too_old` | Reported by a 0.8 to 0.10 extension when the server is of another release line, newer ones included: those extensions accept only the `Ursula-Protocol: 2` that 0.8 to 0.10 servers send | Upgrade the extension with the server, and stop its sessions before the move |
 | `stream_format` | The stream holds 0.7 data, or another content type | Move the database with an import, see [Moving from 0.7](/docs/examples/sqlite-vfs#moving-from-07) |
@@ -583,11 +583,11 @@ The database was reset. Every statement throws an `UrsulaResetError` (`errcode` 
 
 ### A cache appears in `salvage/`
 
-`status().salvage` lists caches the extension moved aside, in `salvage/` in the stream's cache directory: after a history change that lost commits the cache had, after a history change while the cache held commits it had no acknowledgement for, when the db file was not the cache's own (`replaced`), and with `recreate` (`recreated`). Each holds a plain SQLite database `db`, its log and a `manifest.json` with the tokens and the count of unacknowledged commits. Open `db` with any SQLite, compare it with the stream's database, and write again what you need. The extension never deletes a salvage.
+`status().salvage` lists caches the extension moved aside, in `salvage/` in the stream's cache directory: after a history change that lost commits the cache had, after a history change while the cache held commits it had no acknowledgement for, when the db file was not the cache's own (`replaced`), and with `recreate` (`recreated`). Each holds a SQLite database `db`, its log and a `manifest.json` with the tokens and the count of unacknowledged commits. A salvage of a database with absent pages that could not fetch them is incomplete: its manifest says `plain: false` and how many pages are absent, and its `db` keeps the cache's marker in place of SQLite's header magic. Open a complete `db` with any SQLite, compare it with the stream's database, and write again what you need. The extension never deletes a salvage.
 
 ### `snapshot.error` is set
 
-`status().snapshot.error` says why snapshots are not published, and `snapshot.failures` counts the attempts. A database whose compressed snapshot is above the request limit (32 MiB) needs a cold backend on the server, which takes it in parts, up to 1 GiB. Until a snapshot publishes, the log grows and every fresh host reads all of it. Failed attempts wait from 100 ms up to five minutes, or an hour when the body is too large.
+`status().snapshot.error` says why snapshots are not published, and `snapshot.failures` counts the attempts. A database whose compressed snapshot is above the request limit (32 MiB) needs a cold backend on the server, which takes a packed snapshot in parts, up to 24 GiB. Until a snapshot publishes, the log grows and every fresh host reads all of it. Failed attempts wait from 100 ms up to five minutes, or an hour when the body is too large.
 
 ### `file is not a database`
 

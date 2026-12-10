@@ -290,10 +290,10 @@ Operations changes:
 
 ## What the cluster needs
 
-- A server of the extension's release line. `HEAD` answers carry the server's release line as `Ursula-Protocol` (`11` for 0.11.x) and `Ursula-Cluster-Id`. The extension refuses a server of another line with `protocol_mismatch` at open and at import, and an answer without them with `no_server_identity`. A running session checks them only at its next `HEAD`, which it sends to confirm an answer such as a `412` or a `404`. Upgrade the extension with the server, and stop every SQLite session before you move a cluster to another release line.
+- A server of the extension's release line. `HEAD` answers carry the server's release line as `Ursula-Protocol` (`12` for 0.12.x) and `Ursula-Cluster-Id`. The extension refuses a server of another line with `protocol_mismatch` at open and at import, and an answer without them with `no_server_identity`. A running session checks them only at its next `HEAD`, which it sends to confirm an answer such as a `412` or a `404`. Upgrade the extension with the server, and stop every SQLite session before you move a cluster to another release line.
 - A stream URL that reaches the stream's leader by itself: a gateway, or a single node. The extension never follows a redirect.
 - A cluster id per deployment (`server.cluster_id`). The extension remembers the id each cache was built on, and refuses (`wrong_cluster`) a host name that routes it to another deployment.
-- For databases whose compressed snapshots exceed 32 MiB, a cold backend, so snapshots go up in parts, up to 1 GiB. Without one, `snapshot.error` reports the limit, the log grows, and every rebuild reads it all.
+- For databases whose compressed snapshots exceed 32 MiB, a cold backend, so packed snapshots go up in parts, up to 24 GiB. Without one, a node holds a stream's snapshot in replicated state, up to 32 MiB; past it `snapshot.error` reports the limit, the log grows, and every rebuild reads it all.
 - Appends are at most 4 MiB, and snapshots up to 32 MiB go in one request. Clusters keep per-group admission caps of at least 64 MiB (`standard` or `large` preset), so such a publish is admitted.
 
 ## Layers in front of the stream

@@ -34,7 +34,8 @@ A packed snapshot is an index that names immutable packs, which later snapshots 
 
 ### Server
 
-- **Cold snapshot reads read ahead.** A cold snapshot or pack read fetches up to four 8 MiB pieces ahead, charged to `server.http_inflight_body_size`, so a large cold read is no longer bound to one object-store stream.
+- **Cold snapshot reads read ahead.** A cold snapshot or pack read keeps up to four 8 MiB pieces in flight, the ones beyond its own charged to `server.http_inflight_body_size` while one request's worth stays free, and keeps to one piece when the budget cannot spare them, so a large cold read is no longer bound to one object-store stream.
+- **`snapshot_bytes` counts packs.** A bucket's `snapshot_bytes` in `/__ursula/usage` sums each stream's snapshot body, the packs its visible snapshot lists and its pending packs, up to 24 GiB of each per stream ([Usage export](/docs/operations#usage-export)).
 - **Packs in the cold store.** Packs live in the stream's group directory. The cold GC and the orphan sweep know them, and a pack of one part is assembled with the store's server-side copy.
 
 ### Gateway
@@ -46,9 +47,9 @@ A packed snapshot is an index that names immutable packs, which later snapshots 
 - **Opens that do not depend on the database's size.** A database whose stream holds a packed snapshot opens from its index, the segment holding page 1 and the log after the snapshot. A statement that reads an absent page fetches its 64-page segment and waits up to `pageFetchMs` (30 s), and past it fails with `SQLITE_IOERR_READ` and `refused` `unavailable`, action `retry`, without a reset.
 - **Background fill.** `fill: "background"` (the default) fetches the remaining pages at up to `fillBytesPerSecond` (32 MiB/s), and `fill: "lazy"` only the pages statements read. In Python: `page_fetch_ms`, `fill` and `fill_bytes_per_second`. `status().fill` reports `absent_pages`, `fetched_bytes`, `errors` and the last `error`.
 - **Incremental snapshots.** The snapshot thread and `importSqlite()` publish packed snapshots that upload only the 64-page segments written since the latest snapshot, and compact small packs. A snapshot falls due once 8 to 64 MiB of commits accumulate.
-- **Faster cold opens of a one-body snapshot.** An open downloads a snapshot of one body in concurrent ranged reads, up to 32 MiB per step, each read split at the request limit.
+- **Faster cold opens of a one-body snapshot.** An open downloads a snapshot of one body in concurrent ranged reads, up to 32 MiB per step, each read split at the request limit, as in 0.11.10.
 - **Databases from 0.11.** A database whose latest snapshot is one body, as after a restore of a 0.11 backup, opens whole at its first open, and its owner's next snapshot publishes it packed, uploading every segment once. From then on its opens are lazy.
-- **Measured.** On Ursula's CI runners with AWS S3 ([run 48582763992](https://github.com/tonbo-io/ursula/actions/runs/48582763992)), databases of 2 GiB and 4 GiB (512 MiB and 1 GiB of compressed snapshot) open in an empty cache root in 100 to 175 ms, and an owner's open in 95 to 250 ms. A snapshot after 3.5 MiB of changes takes 2.8 to 3.2 s from falling due to publishing at 512 MiB, and 6.1 to 6.5 s at 1 GiB. An import publishes its first snapshot in 26 s and 48 s.
+- **Measured.** On Ursula's CI runners with AWS S3 ([run 48582763992](https://github.com/tonbo-io/ursula/actions/runs/48582763992)), databases of 2 GiB and 4 GiB (512 MiB and 1 GiB of compressed snapshot) open in an empty cache root in 100 to 175 ms, and an owner's open in 95 to 250 ms. Rewriting 3.5 MiB of pages per commit until a snapshot falls due, that snapshot takes 2.8 to 3.2 s from falling due to publishing at 512 MiB, and 6.1 to 6.5 s at 1 GiB. An import publishes its first snapshot in 26 s and 48 s.
 - **History events during page fetches.** A fetch whose read meets another token sends a `HEAD` and carries on under a history that inherits its own. An owner's fetch never resets its binding: its replicator decides. A reader resets `rewound` when the history provably lost what it acknowledged, and `stale` when its absent pages lost their snapshot or the history names a token it never held.
 - **Incomplete salvages.** A database moved aside with absent pages first fetches them. One that cannot stays in `salvage/` with `plain: false` and `absent_pages` in its `manifest.json`, and keeps the cache's marker in place of SQLite's header magic.
 - **Cache root.** The default cache root is `sqlite-ursula/0.12`.
@@ -68,6 +69,18 @@ A packed snapshot is an index that names immutable packs, which later snapshots 
 - Retiring a database while a re-key of a sparse local generation still builds its source drops the re-key; the next open decides again. This is an error path only.
 - A sparse reopen whose new history's snapshot lies past what that history inherited moves the local generation into `salvage/` and builds afresh, though nothing acknowledged was lost.
 - A reader reset `stale` or `rewound` keeps its local generation, so an open of it while the stream is unreachable serves that view as it is.
+
+## 0.11.10
+
+0.11.10 is a patch of 0.11 and interoperates with 0.11.0 through 0.11.9: format epoch 7, backup format 5, protocol line `11` and every storage, wire and protocol format are unchanged, and the server, the gateway and `ursulactl` change only their version. Nodes, gateways and extensions of 0.11.0 through 0.11.10 run in one cluster and open, read and import the same streams. Upgrade a cluster in place with an ordinary rolling restart (`helm upgrade`), and the SQLite client by installing `@tonbo/sqlite-ursula` 0.11.10. Rolling back to any earlier 0.11 release is safe.
+
+### `@tonbo/sqlite-ursula`
+
+- **A cold open fetches its snapshot in concurrent ranged reads.** Opening a database with no local copy downloaded its snapshot as one serial stream of chunks. The VFS now splits the download into concurrent ranged reads of the same snapshot, merged in order under the same identity, incarnation and `ETag` checks, so a cold open is faster without more memory; each read buffers at most its own range. Any read that is not exactly the range it asked for falls back to the earlier single read, or to a fresh open when the snapshot changed. On S3, a 1 GiB compressed snapshot behind an 8 MiB request limit opened in about 11 s instead of about 23 s, and a 256 MiB one in about 2.3 s. See [SQLite VFS](/docs/examples/sqlite-vfs) (#982).
+
+### Known issues
+
+The known issues of [0.11.0](#0110) are unchanged.
 
 ## 0.11.9
 
