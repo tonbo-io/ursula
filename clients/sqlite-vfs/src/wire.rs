@@ -23,10 +23,14 @@ use ursula_headers::ByteRange;
 use ursula_headers::ByteSpan;
 use ursula_headers::ContentRange;
 use ursula_headers::HeaderError;
+use ursula_headers::ImmutablePack;
 use ursula_headers::Incarnation;
 use ursula_headers::IncarnationMismatch;
 use ursula_headers::IncarnationPrecondition;
 use ursula_headers::Offset;
+use ursula_headers::PackBatchKey;
+use ursula_headers::PackId;
+use ursula_headers::PackedCommit;
 use ursula_headers::PartStaged;
 use ursula_headers::PartsCommit;
 use ursula_headers::ProducerAnswer;
@@ -111,7 +115,7 @@ impl Method {
 }
 
 /// What a request addresses, relative to the stream URL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Target {
     /// The stream: `HEAD`, create (`PUT`), append (`POST`).
     Stream,
@@ -124,6 +128,21 @@ pub(crate) enum Target {
     SnapshotParts { offset: Offset },
     /// Every part staged under the stream's current token, discarded (`DELETE`).
     StagedParts,
+    #[cfg_attr(
+        not(any(test, feature = "model")),
+        expect(dead_code, reason = "packed client consumer arrives in PRs 10 and 12")
+    )]
+    PackBatch,
+    #[cfg_attr(
+        not(any(test, feature = "model")),
+        expect(dead_code, reason = "packed client consumer arrives in PRs 10 and 12")
+    )]
+    Pack { offset: Offset, pack: PackId },
+    #[cfg_attr(
+        not(any(test, feature = "model")),
+        expect(dead_code, reason = "packed client consumer arrives in PRs 10 and 12")
+    )]
+    ImmutablePack(ImmutablePack),
     /// The retention boundary (`PUT`), monotonic (extensions: Publish Snapshot).
     Retention { offset: Offset },
 }
@@ -140,6 +159,9 @@ impl Target {
             }
             Self::Snapshot { offset } => format!("/snapshot/{offset}"),
             Self::SnapshotParts { offset } => format!("/snapshot/{offset}/parts"),
+            Self::PackBatch => "/snapshot/packs".to_owned(),
+            Self::Pack { offset, pack } => format!("/snapshot/{offset}/pack/{}", pack.encoded()),
+            Self::ImmutablePack(resource) => resource.path(),
             Self::StagedParts => STAGED_PARTS.to_owned(),
             Self::Retention { offset } => format!("/retention/{offset}"),
         }
@@ -153,6 +175,25 @@ impl Target {
     )]
     pub(crate) fn split(method: Method, target: &str) -> Result<(&str, Self), WireError> {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        if let Some(stream) = path.strip_suffix("/snapshot/packs") {
+            return Ok((stream, Self::PackBatch));
+        }
+        if let Some((prefix, encoded)) = path.rsplit_once("/pack/") {
+            let pack = decode_pack_id(encoded)?;
+            if let Some((stream, token)) = prefix.rsplit_once("/incarnation/") {
+                if !query.is_empty() {
+                    return Err(WireError::Query(query.to_owned()));
+                }
+                return Ok((
+                    stream,
+                    Self::ImmutablePack(ImmutablePack::parse(token, pack.as_str())?),
+                ));
+            }
+            if let Some((stream, offset)) = prefix.rsplit_once("/snapshot/") {
+                let offset = Offset::parse(names::STREAM_OFFSET, offset)?;
+                return Ok((stream, Self::Pack { offset, pack }));
+            }
+        }
         if let Some(stream) = path.strip_suffix(STAGED_PARTS) {
             return Ok((stream, Self::StagedParts));
         }
@@ -207,6 +248,30 @@ impl Target {
     }
 }
 
+/// Decode a single percent-encoded path segment before applying the shared pack-id grammar.
+#[cfg_attr(
+    not(any(test, feature = "model")),
+    expect(dead_code, reason = "model route parser")
+)]
+fn decode_pack_id(encoded: &str) -> Result<PackId, WireError> {
+    let mut bytes = Vec::new();
+    let mut rest = encoded.as_bytes();
+    while let Some((&first, tail)) = rest.split_first() {
+        if first == b'%' {
+            let (pair, after) = tail.split_at_checked(2).ok_or(HeaderError::InvalidPackId)?;
+            let pair = std::str::from_utf8(pair).map_err(|_invalid| HeaderError::InvalidPackId)?;
+            bytes
+                .push(u8::from_str_radix(pair, 16).map_err(|_invalid| HeaderError::InvalidPackId)?);
+            rest = after;
+        } else {
+            bytes.push(first);
+            rest = tail;
+        }
+    }
+    let id = String::from_utf8(bytes).map_err(|_invalid| HeaderError::InvalidPackId)?;
+    Ok(PackId::new(id)?)
+}
+
 /// A request that a transport cannot carry, or that the model server cannot read.
 #[cfg_attr(
     not(any(test, feature = "model")),
@@ -234,6 +299,8 @@ pub(crate) struct Request {
     /// `Stream-Snapshot-Parts` and `Stream-Snapshot-Digest` of a parts commit, whose body is the
     /// `PartsManifest`.
     pub(crate) parts: Option<Box<PartsCommit>>,
+    pub(crate) packed: Option<Box<PackedCommit>>,
+    pub(crate) pack_batch: Option<PackBatchKey>,
     /// `Stream-Closed: true`: a create of a closed stream, or a closing append.
     pub(crate) closes: bool,
     pub(crate) body: Arc<[u8]>,
@@ -269,7 +336,7 @@ impl Request {
     /// The write this request makes, which `ursula_headers::classify` reads its answer as: `None`
     /// for a read or a HEAD, which change nothing.
     pub(crate) fn write_kind(&self) -> Option<WriteKind> {
-        match (self.method, self.target) {
+        match (self.method, self.target.clone()) {
             (Method::Post, Target::Stream) if self.keys.producer.is_some() => {
                 Some(WriteKind::Producer)
             }
@@ -298,6 +365,8 @@ impl Request {
             content_type: None,
             snapshot_digest: None,
             parts: None,
+            packed: None,
+            pack_batch: None,
             closes: false,
             body: Arc::from(Vec::new()),
             answer_bytes: 0,
@@ -370,6 +439,12 @@ impl Request {
         if let Some(parts) = &self.parts {
             parts.render(&mut emit);
         }
+        if let Some(commit) = &self.packed {
+            commit.render(&mut emit);
+        }
+        if let Some(key) = &self.pack_batch {
+            key.render(&mut emit);
+        }
         if self.closes {
             emit(names::STREAM_CLOSED, "true");
         }
@@ -399,9 +474,15 @@ impl Request {
         let range = ByteRange::parse(headers.clone());
         // A commit's digest travels in its `PartsCommit`.
         let parts = PartsCommit::parse(headers.clone())?.map(Box::new);
-        let snapshot_digest = match parts {
-            Some(_) => None,
-            None => text(headers, names::STREAM_SNAPSHOT_DIGEST)?
+        let packed = PackedCommit::parse(headers.clone())?.map(Box::new);
+        let pack_batch = if target == Target::PackBatch {
+            Some(PackBatchKey::parse(headers.clone())?)
+        } else {
+            None
+        };
+        let snapshot_digest = match (&parts, &packed) {
+            (Some(_), _) | (_, Some(_)) => None,
+            (None, None) => text(headers, names::STREAM_SNAPSHOT_DIGEST)?
                 .map(|digest| SnapshotDigest::parse(names::STREAM_SNAPSHOT_DIGEST, digest))
                 .transpose()?,
         };
@@ -412,6 +493,8 @@ impl Request {
             content_type,
             snapshot_digest,
             parts,
+            packed,
+            pack_batch,
             closes,
             body: Arc::from(body),
             answer_bytes: 0,
@@ -640,7 +723,7 @@ where I: IntoIterator<Item = (&'a str, &'a [u8])> + Clone {
     if let Some(mismatch) = IncarnationMismatch::parse(status, headers.clone())? {
         return Ok(Typed::IncarnationMismatch(mismatch));
     }
-    let typed = match (request.method, request.target) {
+    let typed = match (request.method, request.target.clone()) {
         (Method::Head, _) => match ServerIdentity::parse(headers.clone())? {
             None => Typed::Head {
                 identity: None,
@@ -982,7 +1065,7 @@ mod tests {
         let headers = rendered(&request);
         let parsed = Request::parse(
             request.method,
-            request.target,
+            request.target.clone(),
             headers
                 .iter()
                 .map(|(name, value)| (*name, value.as_bytes())),
@@ -1014,7 +1097,7 @@ mod tests {
         assert_eq!(commit.body.as_ref(), b"a.part\nb.part\n");
         let parsed = Request::parse(
             commit.method,
-            commit.target,
+            commit.target.clone(),
             headers
                 .iter()
                 .map(|(name, value)| (*name, value.as_bytes())),

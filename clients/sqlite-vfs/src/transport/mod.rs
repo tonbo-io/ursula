@@ -145,7 +145,7 @@ pub(crate) fn split_requests(
 ) -> Option<Vec<(Request, Attempt)>> {
     let size = request.split.filter(|size| *size > 0)?;
     let (Method::Get, Target::Snapshot { .. }, Some(ByteRange::Bounded { first, last })) =
-        (request.method, request.target, request.range)
+        (request.method, request.target.clone(), request.range)
     else {
         return None;
     };

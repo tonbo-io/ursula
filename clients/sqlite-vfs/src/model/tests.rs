@@ -1753,22 +1753,14 @@ fn a_part_past_the_staged_bound_is_429_staged_parts_limit_per_stream_id() {
     );
 }
 
-// `DELETE {stream}/snapshot/parts` as the server answers it: 501 NO_COLD_STORE without a
-// cold store, before the stream; 404 without the stream; 412 naming the current token under
+// `DELETE {stream}/snapshot/parts` as the server answers it in both storage modes:
+// 404 without the stream; 412 naming the current token under
 // another; 204 with the token, discarding the current incarnation's parts and an earlier one's
 // staged more than a minute before; and a commit or discard of the incarnation that runs
 // meanwhile is 503 SNAPSHOT_COMMIT_IN_PROGRESS with `Retry-After`, discarding nothing.
 #[test]
 fn discarding_staged_parts_answers_as_the_server_does() {
     let world = World::new();
-    let unsupported = world.send(&discard(None));
-    assert_eq!(unsupported.status, 501);
-    assert_eq!(error_code(&unsupported), ErrorCode::NoColdStore);
-    assert_eq!(
-        unsupported.outcome,
-        Some(WriteOutcome::Refused(ErrorCode::NoColdStore))
-    );
-    with_cold_store(&world);
     assert_eq!(world.send(&discard(None)).status, 404);
     let old = world.create();
     world.server().foreign_append(PATH, &[0; 64]).unwrap();
@@ -1879,26 +1871,29 @@ fn a_commit_refuses_its_parts_as_the_server_does() {
     assert_eq!(world.send(&commit(token, 64, &[a, b], digest)).status, 400);
 }
 
-// Without a cold store a part and a commit are 501; parts no commit used are swept after a day
+// Parts are accepted inline without a cold store; unused parts are swept after a day
 // on the model's clock; Busy and InProgress are scripted 503s with `Retry-After` and the server's
 // codes: one commit or discard of a stream incarnation runs at a time.
 #[test]
-fn parts_need_a_cold_store_and_are_swept_after_a_day() {
+fn inline_parts_are_swept_after_a_day() {
     let world = World::new();
     let token = world.create();
     world.server().foreign_append(PATH, &[0; 64]).unwrap();
-    assert_eq!(stage(&world, token, 64, b"x"), Err(501));
+    let inline = stage(&world, token, 64, b"x").unwrap();
+    assert_eq!(
+        world
+            .send(&commit(token, 64, &[inline], digest_of(b"x")))
+            .status,
+        204
+    );
     let unknown = PartId::new("never-staged.part").unwrap();
-    let probe = commit(token, 64, std::slice::from_ref(&unknown), digest_of(b"x"));
-    let unsupported = world.send(&probe);
-    assert_eq!(unsupported.status, 501);
-    assert_eq!(error_code(&unsupported), ErrorCode::NoColdStore);
-    with_cold_store(&world);
-    let part = stage(&world, token, 64, b"x").unwrap();
+    let part = stage(&world, token, 65, b"x").unwrap();
+    let probe = commit(token, 65, std::slice::from_ref(&unknown), digest_of(b"x"));
+    world.server().foreign_append(PATH, b"x").unwrap();
     world.server().advance(super::PART_GRACE_MS - 1);
     assert_eq!(world.server().staged_parts(), 1);
     world.server().advance(1);
-    let swept = world.send(&commit(token, 64, &[part], digest_of(b"x")));
+    let swept = world.send(&commit(token, 65, &[part], digest_of(b"x")));
     assert_eq!(swept.status, 400, "swept");
     assert_eq!(world.server().staged_parts(), 0);
     for (refusal, code, outcome) in [
@@ -2405,18 +2400,6 @@ fn every_refusal_carries_the_servers_error_body() {
     world.producer(&next(b"more"));
     let unknown = PartId::new("never-staged.part").unwrap();
     let probe = commit(token, 9, std::slice::from_ref(&unknown), digest_of(b"x"));
-    for (what, request) in [
-        ("a part without a cold store", stage_request(token, 9, b"x")),
-        ("a commit without a cold store", probe.clone()),
-        ("a discard without a cold store", discard(Some(token))),
-    ] {
-        let row = (request.method == Method::Post).then_some("no-cold-store");
-        check(
-            PATH,
-            &request,
-            refusal(what, 501, ErrorCode::NoColdStore, &[], row),
-        );
-    }
     with_cold_store(&world);
     check(
         PATH,

@@ -42,14 +42,14 @@ pub const MAX_PENDING_PACK_BYTES: u64 = MAX_PACKED_SNAPSHOT_BYTES;
 pub const MAX_INLINE_PACKED_BYTES: u64 = ursula_headers::MAX_INLINE_PACKED_SNAPSHOT_BYTES;
 
 /// The consumed batch keys a stream remembers.
-pub const CONSUMED_BATCH_RING: usize = 1024;
+pub const CONSUMED_BATCH_RING: usize = ursula_headers::CONSUMED_BATCH_RING;
 
 /// The margin past the floor that every part of a batch the stream does not
 /// remember must be staged after: the clock skew between leaders it covers.
-pub const PACK_BATCH_FLOOR_MARGIN_MS: u64 = 300_000;
+pub const PACK_BATCH_FLOOR_MARGIN_MS: u64 = ursula_headers::PACK_BATCH_FLOOR_MARGIN_MS;
 
 /// How long a pending pack lives before the leader's sweep releases it.
-pub const PENDING_PACK_TTL_MS: u64 = 86_400_000;
+pub const PENDING_PACK_TTL_MS: u64 = ursula_headers::PENDING_PACK_TTL_MS;
 
 /// The pack rules of a packed publish: the snapshot whose packs it keeps,
 /// and its packs in the order of the index's trailer.
