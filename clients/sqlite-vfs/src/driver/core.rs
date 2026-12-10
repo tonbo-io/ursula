@@ -2536,3 +2536,6 @@ impl Core {
         Vec::new()
     }
 }
+
+#[cfg(test)]
+mod tests;

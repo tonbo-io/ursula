@@ -45,7 +45,7 @@ use crate::wire::Method;
 use crate::wire::Request;
 use crate::wire::Target;
 
-const PATH: &str = "/v1/stream/db";
+pub(crate) const PATH: &str = "/v1/stream/db";
 
 fn part(server: &mut ModelServer, bytes: &[u8]) -> PartId {
     let request = Request {
@@ -768,29 +768,8 @@ fn a_sparse_generation_is_hydrated_before_salvage_or_kept_incomplete_on_failure(
         (false, true, false),
         (false, false, true),
     ] {
-        let (mut server, image, offset) = source(65, 1);
-        publish(&mut server, &image, offset, 1, None);
         let dir = TempDir::new("sparse-salvage");
-        let (root, mut lazy) = build(&mut server, &dir);
-        // A pending local commit makes this a production salvage case after the history event.
-        // It writes an already-present page to its current bytes, leaving page 65 absent.
-        let mut page = Box::new([0; PAGE]);
-        page.copy_from_slice(&image[PAGE..2 * PAGE]);
-        let frame = encode_commit(
-            CommitId {
-                lineage: LINEAGE,
-                position: lazy.m.log.next_position(),
-            },
-            &CommitRecord {
-                db_pages_after: 65,
-                pages: vec![(2, page)],
-            },
-        )
-        .unwrap();
-        lazy.m.log.append(&RecordBody::Commit { frame }).unwrap();
-        lazy.m.log.sync().unwrap();
-        lazy.m = Box::new(materialize(&lazy.m.generation).unwrap());
-        assert!(crate::materialize::holds_data(&lazy.m));
+        let (mut server, image, offset, root, lazy) = sparse_pending(&dir);
         let old_token = server.token(PATH).unwrap();
         server
             .history_event(crate::model::HistoryEvent::NewHistory)
@@ -911,6 +890,170 @@ fn a_sparse_generation_is_hydrated_before_salvage_or_kept_incomplete_on_failure(
         crate::salvage::complete(&saved.dir, saved.manifest.clone()).unwrap();
         assert_eq!(fs::read(saved.dir.join("db")).unwrap(), bytes);
     }
+}
+
+/// The model stream of a 65-page database published as one packed snapshot, and a generation of
+/// it in `dir` built from that snapshot: sparse (page 65 absent), with a commit pending after its
+/// acknowledged position, which makes it a production salvage case after a history event. The
+/// commit writes an already-present page to its current bytes.
+pub(crate) fn sparse_pending(
+    dir: &TempDir,
+) -> (ModelServer, Vec<u8>, Offset, Arc<Root>, Published) {
+    let (mut server, image, offset) = source(65, 1);
+    publish(&mut server, &image, offset, 1, None);
+    let (root, mut lazy) = build(&mut server, dir);
+    let mut page = Box::new([0; PAGE]);
+    page.copy_from_slice(&image[PAGE..2 * PAGE]);
+    let frame = encode_commit(
+        CommitId {
+            lineage: LINEAGE,
+            position: lazy.m.log.next_position(),
+        },
+        &CommitRecord {
+            db_pages_after: 65,
+            pages: vec![(2, page)],
+        },
+    )
+    .unwrap();
+    lazy.m.log.append(&RecordBody::Commit { frame }).unwrap();
+    lazy.m.log.sync().unwrap();
+    lazy.m = Box::new(materialize(&lazy.m.generation).unwrap());
+    assert!(crate::materialize::holds_data(&lazy.m));
+    assert_eq!(lazy.m.recovered.pending().len(), 1);
+    (server, image, offset, root, lazy)
+}
+
+/// The URL of the model stream [`sparse_pending`] serves.
+pub(crate) const URL: &str = "http://model/v1/stream/db";
+
+/// An owner's open of [`URL`] in `dir` that may take `timeout_ms`.
+pub(crate) fn owner_spec(dir: &std::path::Path, timeout_ms: u64) -> crate::open::OpenSpec {
+    crate::open::OpenSpec {
+        url: URL.to_owned(),
+        dir: dir.to_owned(),
+        activation: Activation([7; 16]),
+        max_pending_bytes: 1 << 20,
+        max_request_bytes: None,
+        max_commit_bytes: crate::capture::DEFAULT_MAX_COMMIT_BYTES,
+        timeout_ms,
+        access: crate::options::Access::Owner {
+            mode: crate::options::OwnerMode::Open { recreate: false },
+        },
+    }
+}
+
+/// Runs `core` against `server` from `ios`, `now` moving 100 ms between rounds, until `done`
+/// holds after a round. The requests `hold` matches are never sent: they come back, in order.
+pub(crate) fn run_core(
+    core: &mut crate::driver::core::Core,
+    server: &mut ModelServer,
+    mut ios: Vec<crate::driver::Io>,
+    now: &mut u64,
+    mut hold: impl FnMut(&Request) -> bool,
+    mut done: impl FnMut(&mut crate::driver::core::Core) -> bool,
+) -> Vec<crate::driver::HttpIo> {
+    use crate::driver::Io;
+    let mut held = Vec::new();
+    loop {
+        while let Some(io) = ios.pop() {
+            let next = match io {
+                Io::Http(io) if hold(&io.request) => {
+                    held.push(io);
+                    continue;
+                }
+                Io::Http(io) => core.completed(
+                    io.id,
+                    server.handle(PATH, &io.request).received(&io.request),
+                    *now,
+                ),
+                Io::Disk(io) => core.disk_done(io.id, io.job.run(), *now),
+            };
+            ios.extend(next);
+        }
+        if done(core) {
+            return held;
+        }
+        assert!(*now < 600_000, "the core never got there");
+        *now += 100;
+        ios.extend(core.tick(*now));
+    }
+}
+
+/// Holds a salvage's first request: the first HEAD after a read went out, as the build reads
+/// before its salvage does.
+pub(crate) fn salvage_head() -> impl FnMut(&Request) -> bool {
+    let mut read = false;
+    let mut held = false;
+    move |request| {
+        if request.method == Method::Get {
+            read = true;
+        }
+        let hold = !held && read && request.method == Method::Head;
+        held |= hold;
+        hold
+    }
+}
+
+// A salvage request that never answers: the hydration ends at its cutoff, halfway to the open's
+// deadline, the build publishes an incomplete salvage, and the open binds before its deadline.
+// The answer that comes later is never handed to the open.
+#[test]
+fn a_salvage_request_that_never_answers_ends_at_the_cutoff_and_the_open_binds() {
+    use crate::driver::OpenId;
+    use crate::driver::core::Core;
+
+    let dir = TempDir::new("salvage-cutoff");
+    let (mut server, _image, _offset, root, lazy) = sparse_pending(&dir);
+    let salvages = root.path().to_owned();
+    drop(lazy);
+    drop(root);
+    server
+        .history_event(crate::model::HistoryEvent::NewHistory)
+        .unwrap();
+    let deadline = 30_000;
+    let mut core = Core::new([1; 32]);
+    let mut now = 0;
+    let ios = core.open(OpenId(1), owner_spec(dir.path(), deadline), now);
+    let mut result = None;
+    let held = run_core(
+        &mut core,
+        &mut server,
+        ios,
+        &mut now,
+        salvage_head(),
+        |core| {
+            result = core.take_opened(OpenId(1));
+            result.is_some()
+        },
+    );
+    let bound = result.unwrap().expect("the open binds");
+    assert!(now < deadline, "bound at {now}");
+    assert!(now >= deadline / 2, "bound at {now}, before the cutoff");
+    let [late] = held.as_slice() else {
+        panic!("one salvage HEAD held: {held:?}");
+    };
+    let late = core.completed(
+        late.id,
+        server.handle(PATH, &late.request).received(&late.request),
+        now,
+    );
+    assert!(late.is_empty(), "{late:?}");
+    assert!(
+        matches!(bound.handle.attach, crate::driver::Attach::Built {
+            salvaged: Some(crate::salvage::Reason::HistoryChanged),
+            ..
+        }),
+        "{:?}",
+        bound.handle.attach
+    );
+    let salvages = crate::salvage::list(&salvages).unwrap();
+    let [saved] = salvages.as_slice() else {
+        panic!("one salvage: {salvages:?}");
+    };
+    assert!(!saved.manifest.plain);
+    assert_eq!(saved.manifest.absent_pages, 1);
+    let bytes = fs::read(saved.dir.join("db")).unwrap();
+    assert!(marker::is_marked(&bytes[..marker::LEN], LINEAGE));
 }
 
 /// Publishes a snapshot whose page 65 is 222s, above a reader's acknowledged offset. The older
