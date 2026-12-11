@@ -214,7 +214,7 @@ async fn stage_object_packs(
 /// Runs one whole sweep cycle, one stream a step, and returns how many
 /// objects it deleted.
 async fn sweep_cycle(runtime: &ShardRuntime, group: RaftGroupId) -> u64 {
-    let mut deleted = 0;
+    let mut deleted: u64 = 0;
     loop {
         let step = runtime
             .sweep_cold_orphans_group_once(group, 1, 0)
