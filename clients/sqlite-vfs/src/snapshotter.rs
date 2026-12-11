@@ -314,10 +314,10 @@ impl Snapshots {
 /// What an owner's binding owes at bind: a packed snapshot in place of `head_snapshot`, the one its
 /// open's HEAD named, when its generation has no packed reference (for example a whole build from
 /// a 0.11 `USS3` body, a generation built whole under 0.12.0, a donor's fill, a packed publish that
-/// never confirmed, or a generation built before the stream had a snapshot). Without a reference the threshold's estimate is the whole database, so each
-/// fresh open would download it whole until 8 to 64 MiB of commits. A reader owes nothing, nor
-/// does a stream with no snapshot (it waits for the threshold), nor a provisional bind, which had
-/// no open HEAD.
+/// never confirmed, or a generation built before the stream had a snapshot). Without a reference
+/// the threshold's estimate is the whole database, so each fresh open would download it whole
+/// until 8 to 64 MiB of commits. A reader owes nothing, nor does a stream with no snapshot (it
+/// waits for the threshold), nor a provisional bind, which had no open HEAD.
 pub(crate) fn owed(
     role: Role,
     head_snapshot: Option<SnapshotRef>,
