@@ -3,6 +3,22 @@ title: Release notes
 description: Changes that affect clients and operators, newest first.
 ---
 
+## 0.12.1
+
+0.12.1 is a patch of 0.12 and interoperates with 0.12.0: format epoch 8, backup format 8, protocol line `12` and every storage, wire and protocol format are unchanged. Nodes, gateways and extensions of 0.12.0 and 0.12.1 run in one cluster and open, read and import the same streams. Upgrade a cluster in place with an ordinary rolling restart (`helm upgrade`), and the SQLite client by installing `@tonbo/sqlite-ursula` or `sqlite-ursula` 0.12.1. Rolling back to 0.12.0 is safe.
+
+### `@tonbo/sqlite-ursula` and `sqlite-ursula`
+
+- **A database restored from 0.11 stops downloading whole at its owner's first open.** A restored database holds its 0.11 snapshot, one body that every fresh open of it (each new host, reader cache and empty cache root) downloaded whole, and its owner published the next, packed snapshot only after 8 to 64 MiB of commits, so a database that is mostly read could stay that way. The owner now publishes a packed snapshot as soon as it opens the database, with no commit needed, and fresh opens are lazy from then on; an owner that opened the database under 0.12.0 does so at its next open. That snapshot uploads every page once: the owner's host needs free disk of about the database's compressed size, and the WAL grows while it encodes. See [Upgrading to 0.12](/docs/operations#upgrading-to-012) (#1012, #1014).
+
+### Server
+
+- **The cold store's orphan pack sweep is bounded.** Each cycle listed every pack directory of a group whole and gathered every path the group references, so on a cold store with many packs one pass had no bound on its listing work or memory. A cycle now lists at most 4,096 packs of a directory, resuming where the last one stopped, and reads the references of only the packs it listed. It still deletes only packs past the grace that nothing references (#1010).
+
+### Known issues
+
+The known issues of 0.12.0 are unchanged, but for the one this release fixes: a database restored from 0.11 no longer waits for 8 to 64 MiB of commits before its first packed snapshot.
+
 ## 0.12.0
 
 **0.12.0 is a breaking release.** It adds packed snapshots, so a SQLite database over Ursula can grow to 24 GiB of compressed snapshot, publishes only the pages that changed, and opens without downloading the whole database. It moves the storage and protocol format to format epoch 8 and the backup format to 8. A 0.12 node refuses epoch-7 Raft WAL directories and object-storage prefixes at startup and refuses 0.11 peers, and a 0.11 node refuses 0.12 peers. There is no in-place upgrade, no rolling upgrade and no rollback. 0.11 patches ship from `release/0.11`.
