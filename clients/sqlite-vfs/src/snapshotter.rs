@@ -346,6 +346,11 @@ enum AckWrite {
     Sync,
     /// `ACK(k, offset)`, then an fsync.
     Append,
+    /// The latest ACK and the snapshot disagree: past `k` at an offset short of `offset`, or below
+    /// `k` at an offset past it. Positions and offsets rise together, so this is never reached;
+    /// if it were, publishing would run ahead of the durable ACK or appending would lower its
+    /// offset, so the attempt writes nothing and publishes nothing.
+    Inconsistent,
 }
 
 /// Never lowers either field. An ACK past `k` carries an offset at or past `offset` (positions and
@@ -354,11 +359,21 @@ enum AckWrite {
 /// trail the acknowledgement) or below `k` (whose offset is at most `offset`) gets
 /// `ACK(k, offset)`.
 fn ack_write(acked: Position, acked_offset: Offset, k: Position, offset: Offset) -> AckWrite {
-    if acked > k || (acked == k && acked_offset >= offset) {
+    if (acked > k && acked_offset < offset) || (acked < k && acked_offset > offset) {
+        AckWrite::Inconsistent
+    } else if acked > k || (acked == k && acked_offset >= offset) {
         AckWrite::Sync
     } else {
         AckWrite::Append
     }
+}
+
+/// Whether the ACK the snapshot of `k` relies on is durable ([`durable_ack`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Acked {
+    Durable,
+    /// [`AckWrite::Inconsistent`]: the attempt is skipped.
+    Inconsistent,
 }
 
 /// The snapshot threads of the process, joined as they end.
@@ -776,10 +791,12 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
         }
     };
     let forced = b.handle.snapshots.forced();
+    let hosts = b.handle.connections();
     let conn = match Private::open(&b.path) {
         Ok(conn) => conn,
-        // No connection of the host holds the binding: it is retiring, nothing to snapshot.
-        Err(HostError::SqliteOpen { .. }) if b.handle.connections() == 0 => {
+        // No connection of the host held the binding as it opened: it is retiring, or the host has
+        // not connected yet (its first connection asks again). Nothing to snapshot now.
+        Err(HostError::SqliteOpen { .. }) if hosts == 0 || b.handle.connections() == 0 => {
             return Ok(Outcome::Skipped);
         }
         Err(e) => return Err(e.into()),
@@ -876,7 +893,9 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
     }
     // The snapshot never runs ahead of the durable acknowledged position: the 410 rule trusts a
     // snapshot of our lineage only at or below it (design: Reconcile).
-    durable_ack(b, k, offset, receipt.log_bytes)?;
+    if durable_ack(b, k, offset, receipt.log_bytes)? == Acked::Inconsistent {
+        return Ok(Outcome::Skipped);
+    }
     let fields = SnapshotFields {
         offset,
         epoch: receipt.epoch.unwrap_or(Epoch::ZERO),
@@ -985,8 +1004,9 @@ fn snapshots_lengths(b: &Binding) -> MutexGuard<'_, Vec<u32>> {
 }
 
 /// Makes ACK(`k`, `offset`) durable before the snapshot of `k` is published: appends it unless
-/// the log's latest ACK covers it ([`ack_write`]), then fsyncs the log. A failure resets the
-/// binding `local_damage`. The reset is checked under the log's lock
+/// the log's latest ACK covers it ([`ack_write`]), then fsyncs the log. A latest ACK that disagrees
+/// with the snapshot is logged and nothing is written ([`Acked::Inconsistent`]). A failure resets
+/// the binding `local_damage`. The reset is checked under the log's lock
 /// ([`Binding::log_unless_reset`]): an open that copies the generation after a reset finds every
 /// ACK a published snapshot relies on in the copy.
 fn durable_ack(
@@ -994,29 +1014,28 @@ fn durable_ack(
     k: Position,
     offset: Offset,
     log_bytes: u64,
-) -> Result<(), SnapshotFailure> {
+) -> Result<Acked, SnapshotFailure> {
     let commits = b.lock();
     let written = match b.log_unless_reset() {
         Err(LogRefused::Reset(_)) => return Err(SnapshotFailure::Reset),
         Ok(mut log) => match ack_write(log.acked(), log.acknowledged_offset(), k, offset) {
-            AckWrite::Sync => {
-                debug_assert!(
-                    log.acked() <= k || log.acknowledged_offset() >= offset,
-                    "an ACK past {k:?} at an offset short of {offset}"
-                );
-                log.sync()
-            }
-            AckWrite::Append => {
-                debug_assert!(
-                    log.acknowledged_offset() <= offset,
-                    "an ACK at or below {k:?} at an offset past {offset}"
-                );
-                log.append(&RecordBody::Ack {
+            AckWrite::Sync => log.sync(),
+            AckWrite::Append => log
+                .append(&RecordBody::Ack {
                     acked: k,
                     acked_offset: offset,
                     log_bytes,
                 })
-                .and_then(|_position| log.sync())
+                .and_then(|_position| log.sync()),
+            AckWrite::Inconsistent => {
+                log::emit(Level::Error, "snapshot_ack_inconsistent", &[
+                    ("file", &b.path),
+                    ("position", &k.0),
+                    ("offset", &offset),
+                    ("log_acked", &log.acked().0),
+                    ("log_offset", &log.acknowledged_offset()),
+                ]);
+                return Ok(Acked::Inconsistent);
             }
         },
         Err(LogRefused::Poisoned(_)) => {
@@ -1036,7 +1055,7 @@ fn durable_ack(
         );
         return Err(SnapshotFailure::Reset);
     }
-    Ok(())
+    Ok(Acked::Durable)
 }
 
 /// Appends BASE(`k`) once the db file holds every commit up to `k` durably. A failure resets the
@@ -1670,7 +1689,8 @@ mod tests {
 
     // The ACK a snapshot relies on is never lowered: one past `k`, or at `k` reaching the
     // snapshot's offset, needs only its fsync; one at `k` short of the offset (ACKs are written
-    // lazily) or below `k` gets ACK(k, offset).
+    // lazily) or below `k` gets ACK(k, offset). One that disagrees with the snapshot (past `k`
+    // short of its offset, or below `k` past it) writes nothing, so nothing is published.
     #[test]
     fn the_snapshot_ack_is_appended_unless_the_log_covers_it() {
         let k = Position(7);
@@ -1682,5 +1702,8 @@ mod tests {
         assert_eq!(ack_write(k, past, k, w), AckWrite::Sync);
         assert_eq!(ack_write(k, short, k, w), AckWrite::Append);
         assert_eq!(ack_write(Position(6), short, k, w), AckWrite::Append);
+        assert_eq!(ack_write(Position(6), w, k, w), AckWrite::Append);
+        assert_eq!(ack_write(Position(8), short, k, w), AckWrite::Inconsistent);
+        assert_eq!(ack_write(Position(6), past, k, w), AckWrite::Inconsistent);
     }
 }
