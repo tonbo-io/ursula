@@ -49,6 +49,7 @@ use crate::config::SnapshotHold;
 use crate::db::Binding;
 use crate::db::LogRefused;
 use crate::db::Window;
+use crate::driver::Role;
 use crate::driver::runtime::DriverGone;
 use crate::driver::runtime::driver;
 use crate::host::Checkpoint;
@@ -228,6 +229,9 @@ pub(crate) struct Snapshots {
             std::collections::BTreeMap<ursula_headers::PackId, u64>,
         )>,
     >,
+    /// The snapshot an owner's open bound over while its generation owes a packed snapshot
+    /// ([`owed`]): set at bind, cleared once an attempt publishes or is superseded.
+    force: Mutex<Option<SnapshotRef>>,
 }
 
 impl Default for Snapshots {
@@ -238,6 +242,7 @@ impl Default for Snapshots {
             status: Mutex::new(SnapshotStatus::default()),
             compressed_lengths: Mutex::new(Vec::new()),
             pack_sizes: Mutex::new(None),
+            force: Mutex::new(None),
         }
     }
 }
@@ -249,6 +254,23 @@ impl Snapshots {
 
     fn set_due_bytes(&self, bytes: u64) {
         self.due_bytes.store(bytes, Ordering::Release);
+    }
+
+    /// The binding owes a packed snapshot in place of `bound` ([`owed`]): one is due at once,
+    /// with no threshold, until an attempt publishes or is superseded.
+    pub(crate) fn force(&self, bound: SnapshotRef) {
+        *self.force.lock().unwrap_or_else(PoisonError::into_inner) = Some(bound);
+        self.set_due_bytes(0);
+    }
+
+    /// The snapshot a forced attempt replaces, while the binding owes one.
+    pub(crate) fn forced(&self) -> Option<SnapshotRef> {
+        *self.force.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// An attempt published, or another snapshot superseded it: nothing is owed any more.
+    fn settle(&self) {
+        *self.force.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     fn lock(&self) -> MutexGuard<'_, SnapshotStatus> {
@@ -289,6 +311,56 @@ impl Snapshots {
     }
 }
 
+/// What an owner's binding owes at bind: a packed snapshot in place of `head_snapshot`, the one its
+/// open's HEAD named, when its generation has no packed reference (for example a whole build from
+/// a 0.11 `USS3` body, a generation built whole under 0.12.0, a donor's fill, a packed publish that
+/// never confirmed, or a generation built before the stream had a snapshot). Without a reference
+/// the threshold's estimate is the whole database, so each fresh open would download it whole
+/// until 8 to 64 MiB of commits. A reader owes nothing, nor does a stream with no snapshot (it
+/// waits for the threshold), nor a provisional bind, which had no open HEAD.
+pub(crate) fn owed(
+    role: Role,
+    head_snapshot: Option<SnapshotRef>,
+    reference: Option<crate::codec::page_map::Reference>,
+) -> Option<SnapshotRef> {
+    head_snapshot.filter(|_| role == Role::Owner && reference.is_none())
+}
+
+/// Whether a forced attempt keyed at `offset` waits (`Busy`): the HEAD it sent first names, at
+/// that very offset, the snapshot the open bound over (by digest). A publish there would meet a
+/// body that is not its own, a `Conflict` that stops snapshots for the binding's life; the
+/// binding's claim moves its acknowledged offset past it. Equality only: an owner below another
+/// owner's later snapshot goes on to be superseded, and our own packed snapshot at `offset` (a
+/// retry after a publish that never confirmed) has another digest, so the retry confirms it.
+fn waits_for_claim(forced: Option<SnapshotRef>, head: Option<SnapshotRef>, offset: Offset) -> bool {
+    forced.is_some_and(|bound| {
+        head.is_some_and(|head| head.offset == offset && head.digest == bound.digest)
+    })
+}
+
+/// What [`durable_ack`] writes before the snapshot of `k` keyed at `offset`, the log's latest ACK
+/// being (`acked`, `acked_offset`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AckWrite {
+    /// The latest ACK covers `k` at `offset` or past it: an fsync makes it durable.
+    Sync,
+    /// `ACK(k, offset)`, then an fsync.
+    Append,
+}
+
+/// Never lowers either field. An ACK past `k` carries an offset at or past `offset` (positions and
+/// offsets rise together), so it only needs its fsync, as does one at `k` whose offset reaches
+/// `offset`. One at `k` short of `offset` (ACK records are written lazily, so the latest can
+/// trail the acknowledgement) or below `k` (whose offset is at most `offset`) gets
+/// `ACK(k, offset)`.
+fn ack_write(acked: Position, acked_offset: Offset, k: Position, offset: Offset) -> AckWrite {
+    if acked > k || (acked == k && acked_offset >= offset) {
+        AckWrite::Sync
+    } else {
+        AckWrite::Append
+    }
+}
+
 /// The snapshot threads of the process, joined as they end.
 fn threads() -> MutexGuard<'static, Vec<JoinHandle<()>>> {
     static T: OnceLock<Mutex<Vec<JoinHandle<()>>>> = OnceLock::new();
@@ -299,6 +371,10 @@ fn threads() -> MutexGuard<'static, Vec<JoinHandle<()>>> {
 
 /// Starts the snapshot thread of `b`, which ends once the binding retires or resets.
 pub(crate) fn spawn(b: &Arc<Binding>) {
+    // A binding that owes a packed snapshot takes it at once ([`owed`]).
+    if b.handle.snapshots.forced().is_some() {
+        b.handle.snapshots.snapper.request();
+    }
     let binding = Arc::clone(b);
     let spawned = std::thread::Builder::new()
         .name("ursula-vfs-snapshot".to_owned())
@@ -326,9 +402,15 @@ pub(crate) fn spawn(b: &Arc<Binding>) {
     }
 }
 
-/// The db file's size in pages, and whether a snapshot is due (recording the threshold).
+/// The db file's size in pages, and whether a snapshot is due (recording the threshold): at once
+/// while the binding owes one ([`owed`]).
 fn due(b: &Binding) -> (u32, bool) {
     let db_bytes = std::fs::metadata(b.handle.generation.db()).map_or(0, |m| m.len());
+    let pages = u32::try_from(db_bytes.checked_div(PAGE as u64).unwrap_or(0)).unwrap_or(u32::MAX);
+    if b.handle.snapshots.forced().is_some() {
+        b.handle.snapshots.set_due_bytes(0);
+        return (pages, true);
+    }
     let estimated = {
         let cache = b.handle.fill.lock().unwrap_or_else(PoisonError::into_inner);
         let lengths = b
@@ -362,7 +444,6 @@ fn due(b: &Binding) -> (u32, bool) {
     let threshold = due_bytes(estimated);
     let snapshots = &b.handle.snapshots;
     snapshots.set_due_bytes(threshold);
-    let pages = u32::try_from(db_bytes.checked_div(PAGE as u64).unwrap_or(0)).unwrap_or(u32::MAX);
     (pages, b.handle.replication().log_bytes > threshold)
 }
 
@@ -407,6 +488,7 @@ fn run(b: &Binding) {
             Ok(Outcome::Skipped) => {}
             Ok(Outcome::Published { offset } | Outcome::Superseded { offset }) => {
                 busy = Duration::from_millis(10);
+                snapshots.settle();
                 let mut status = snapshots.lock();
                 status.failing = None;
                 status.published = Some((offset, now));
@@ -684,12 +766,16 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
     // Before the checkpoint, the copy and the compression: an idle binding learns of a history
     // change or a misroute only when it sends, so the HEAD finds out first, and a probe makes the
     // replicator re-key, reset or block meanwhile.
-    if let Err(e) = remote.head() {
-        if matches!(e, SnapshotFailure::TokenChanged) {
-            driver().sync(b.id, None, false)?;
+    let head = match remote.head() {
+        Ok(head) => head,
+        Err(e) => {
+            if matches!(e, SnapshotFailure::TokenChanged) {
+                driver().sync(b.id, None, false)?;
+            }
+            return Err(e);
         }
-        return Err(e);
-    }
+    };
+    let forced = b.handle.snapshots.forced();
     let conn = match Private::open(&b.path) {
         Ok(conn) => conn,
         // No connection of the host holds the binding: it is retiring, nothing to snapshot.
@@ -704,7 +790,8 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
     let Some((window, k)) = open_window(b) else {
         return Ok(Outcome::Skipped);
     };
-    if k == Position(0) {
+    // A binding that owes a packed snapshot publishes one even with no commit of its own.
+    if k == Position(0) && forced.is_none() {
         return Ok(Outcome::Skipped);
     }
     snapper.clear_receipts();
@@ -784,6 +871,9 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
         ]);
         return Ok(Outcome::Skipped);
     };
+    if waits_for_claim(forced, head.snapshot(), offset) {
+        return Ok(Outcome::Busy);
+    }
     // The snapshot never runs ahead of the durable acknowledged position: the 410 rule trusts a
     // snapshot of our lineage only at or below it (design: Reconcile).
     durable_ack(b, k, offset, receipt.log_bytes)?;
@@ -894,8 +984,9 @@ fn snapshots_lengths(b: &Binding) -> MutexGuard<'_, Vec<u32>> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Appends ACK(`k`, `offset`) and fsyncs the log, before the snapshot of `k` is published. A
-/// failure resets the binding `local_damage`. The reset is checked under the log's lock
+/// Makes ACK(`k`, `offset`) durable before the snapshot of `k` is published: appends it unless
+/// the log's latest ACK covers it ([`ack_write`]), then fsyncs the log. A failure resets the
+/// binding `local_damage`. The reset is checked under the log's lock
 /// ([`Binding::log_unless_reset`]): an open that copies the generation after a reset finds every
 /// ACK a published snapshot relies on in the copy.
 fn durable_ack(
@@ -907,15 +998,27 @@ fn durable_ack(
     let commits = b.lock();
     let written = match b.log_unless_reset() {
         Err(LogRefused::Reset(_)) => return Err(SnapshotFailure::Reset),
-        // Never lower the log's ACK: one at or past `k` only needs its fsync.
-        Ok(mut log) if log.acked() >= k => log.sync(),
-        Ok(mut log) => log
-            .append(&RecordBody::Ack {
-                acked: k,
-                acked_offset: offset,
-                log_bytes,
-            })
-            .and_then(|_position| log.sync()),
+        Ok(mut log) => match ack_write(log.acked(), log.acknowledged_offset(), k, offset) {
+            AckWrite::Sync => {
+                debug_assert!(
+                    log.acked() <= k || log.acknowledged_offset() >= offset,
+                    "an ACK past {k:?} at an offset short of {offset}"
+                );
+                log.sync()
+            }
+            AckWrite::Append => {
+                debug_assert!(
+                    log.acknowledged_offset() <= offset,
+                    "an ACK at or below {k:?} at an offset past {offset}"
+                );
+                log.append(&RecordBody::Ack {
+                    acked: k,
+                    acked_offset: offset,
+                    log_bytes,
+                })
+                .and_then(|_position| log.sync())
+            }
+        },
         Err(LogRefused::Poisoned(_)) => {
             drop(commits);
             b.reset(
@@ -1304,8 +1407,12 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
+    use ursula_headers::Incarnation;
     use ursula_headers::Offset;
+    use ursula_headers::SnapshotDigest;
+    use ursula_headers::SnapshotRef;
 
+    use super::AckWrite;
     use super::BROUGHT_FORWARD_SPREAD;
     use super::BoundaryReceipt;
     use super::FailureKind;
@@ -1315,7 +1422,13 @@ mod tests {
     use super::Snapper;
     use super::SnapshotFailing;
     use super::SnapshotFailure;
+    use super::Snapshots;
+    use super::ack_write;
     use super::jittered;
+    use super::owed;
+    use super::waits_for_claim;
+    use crate::codec::page_map::Reference;
+    use crate::driver::Role;
 
     fn run(kind: FailureKind, n: usize, pages: u32, now: Instant) -> SnapshotFailing {
         let mut last: Option<SnapshotFailing> = None;
@@ -1484,5 +1597,90 @@ mod tests {
         snapper.clear_receipts();
         snapper.stop();
         assert_eq!(snapper.wait_receipt(Position(3)), None);
+    }
+
+    fn snapshot_ref(offset: u64, digest: u8) -> SnapshotRef {
+        SnapshotRef {
+            offset: Offset::from_u64(offset),
+            digest: SnapshotDigest::from_bytes([digest; 32]),
+        }
+    }
+
+    // An owner's binding owes a packed snapshot when its open's HEAD named a snapshot and its
+    // generation has no packed reference: a whole build from a 0.11 body, a generation built whole
+    // under 0.12.0, or a donor's fill, which drops the reference. A reader, a stream with no
+    // snapshot (or a provisional bind, which binds with none) and a generation with a reference owe
+    // nothing.
+    #[test]
+    fn an_owner_without_a_packed_reference_owes_a_snapshot() {
+        let bound = snapshot_ref(4096, 3);
+        let reference = Reference {
+            snapshot: snapshot_ref(8192, 4),
+            token: Incarnation::try_from(1 << 52).unwrap(),
+            position: Position(5),
+        };
+        assert_eq!(owed(Role::Owner, Some(bound), None), Some(bound));
+        assert_eq!(owed(Role::Owner, Some(bound), Some(reference)), None);
+        assert_eq!(owed(Role::Owner, None, None), None);
+        assert_eq!(owed(Role::Reader, Some(bound), None), None);
+    }
+
+    // While owed, a snapshot is due at once (no threshold) until an attempt publishes or is
+    // superseded.
+    #[test]
+    fn a_forced_snapshot_is_due_at_once_until_settled() {
+        let snapshots = Snapshots::default();
+        assert_eq!(snapshots.forced(), None);
+        assert!(snapshots.due_bytes() > 0);
+        let bound = snapshot_ref(4096, 3);
+        snapshots.force(bound);
+        assert_eq!(snapshots.forced(), Some(bound));
+        assert_eq!(snapshots.due_bytes(), 0);
+        snapshots.settle();
+        assert_eq!(snapshots.forced(), None);
+    }
+
+    // A forced attempt waits only when the HEAD names, at the very offset it keys at, the snapshot
+    // the open bound over. Below another owner's later snapshot it goes on (to be superseded), at
+    // its own packed snapshot at that offset it goes on (to confirm it), and above the bound
+    // snapshot it publishes. An attempt nothing forced never waits.
+    #[test]
+    fn a_forced_attempt_waits_only_at_the_bound_snapshot_itself() {
+        let bound = snapshot_ref(4096, 3);
+        let at = Offset::from_u64(4096);
+        assert!(waits_for_claim(Some(bound), Some(bound), at));
+        assert!(!waits_for_claim(None, Some(bound), at));
+        assert!(!waits_for_claim(
+            Some(bound),
+            Some(bound),
+            Offset::from_u64(5000)
+        ));
+        assert!(!waits_for_claim(
+            Some(bound),
+            Some(snapshot_ref(9000, 7)),
+            at
+        ));
+        assert!(!waits_for_claim(
+            Some(bound),
+            Some(snapshot_ref(4096, 8)),
+            at
+        ));
+        assert!(!waits_for_claim(Some(bound), None, at));
+    }
+
+    // The ACK a snapshot relies on is never lowered: one past `k`, or at `k` reaching the
+    // snapshot's offset, needs only its fsync; one at `k` short of the offset (ACKs are written
+    // lazily) or below `k` gets ACK(k, offset).
+    #[test]
+    fn the_snapshot_ack_is_appended_unless_the_log_covers_it() {
+        let k = Position(7);
+        let w = Offset::from_u64(500);
+        let short = Offset::from_u64(400);
+        let past = Offset::from_u64(600);
+        assert_eq!(ack_write(Position(8), past, k, w), AckWrite::Sync);
+        assert_eq!(ack_write(k, w, k, w), AckWrite::Sync);
+        assert_eq!(ack_write(k, past, k, w), AckWrite::Sync);
+        assert_eq!(ack_write(k, short, k, w), AckWrite::Append);
+        assert_eq!(ack_write(Position(6), short, k, w), AckWrite::Append);
     }
 }

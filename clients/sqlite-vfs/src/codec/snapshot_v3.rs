@@ -162,12 +162,24 @@ pub fn read_image(
     Ok(())
 }
 
-/// The body 0.11's `codec::snapshot::write_body` wrote for `image`: its header, then the image
-/// compressed at level 3 with its content size and a content checksum. Only tests write `USS3`.
-#[cfg(test)]
-pub(crate) fn encode_body(fields: &super::snapshot::SnapshotFields, image: &[u8]) -> Vec<u8> {
-    let pages = u32::try_from(image.len() / super::PAGE).unwrap();
-    assert_eq!(image.len() % super::PAGE, 0, "whole pages");
+/// The body 0.11's `codec::snapshot::write_body` wrote for `image`, whole pages: its header, then
+/// the image compressed at level 3 with its content size and a content checksum. Only tests and the
+/// model server's 0.11 restore (`/__model/uss3`) write `USS3`.
+#[cfg(any(test, feature = "model"))]
+pub(crate) fn encode_body(
+    fields: &super::snapshot::SnapshotFields,
+    image: &[u8],
+) -> io::Result<Vec<u8>> {
+    let invalid = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, why.to_owned());
+    if image.len().checked_rem(super::PAGE) != Some(0) {
+        return Err(invalid("an image of whole pages"));
+    }
+    let pages = image
+        .len()
+        .checked_div(super::PAGE)
+        .and_then(|pages| u32::try_from(pages).ok())
+        .ok_or_else(|| invalid("too many pages"))?;
+    let len = u64::try_from(image.len()).map_err(|_overflow| invalid("too many pages"))?;
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&fields.offset.get().to_le_bytes());
@@ -178,13 +190,13 @@ pub(crate) fn encode_body(fields: &super::snapshot::SnapshotFields, image: &[u8]
     out.extend_from_slice(&crc32c::crc32c(image).to_le_bytes());
     let crc = crc32c::crc32c(&out);
     out.extend_from_slice(&crc.to_le_bytes());
-    let mut z = zstd::stream::write::Encoder::new(&mut out, 3).unwrap();
-    z.include_contentsize(true).unwrap();
-    z.include_checksum(true).unwrap();
-    z.set_pledged_src_size(Some(image.len() as u64)).unwrap();
-    z.write_all(image).unwrap();
-    z.finish().unwrap();
-    out
+    let mut z = zstd::stream::write::Encoder::new(&mut out, 3)?;
+    z.include_contentsize(true)?;
+    z.include_checksum(true)?;
+    z.set_pledged_src_size(Some(len))?;
+    z.write_all(image)?;
+    z.finish()?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -228,7 +240,7 @@ mod tests {
     /// `USS4` prefix. An index parser never takes it for a `USS4` index.
     #[test]
     fn a_0_11_body_checks_and_decompresses_whole() {
-        let body = encode_body(&fields(), &image());
+        let body = encode_body(&fields(), &image()).unwrap();
         let mut digester = SnapshotDigester::new(CONTENT_TYPE);
         digester.update(&body);
         let digest = digester.finalize();

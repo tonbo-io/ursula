@@ -55,6 +55,7 @@ use std::sync::Weak;
 
 use ursula_headers::Epoch;
 use ursula_headers::Incarnation;
+use ursula_headers::SnapshotRef;
 
 use super::ACK_INTERVAL_MS;
 use super::Attach;
@@ -274,6 +275,8 @@ struct Binding {
     failing: Option<OpenError>,
     /// Where the open got the local database, for status.
     attach: Attach,
+    /// The snapshot the open's HEAD named ([`Ready::head_snapshot`]).
+    head_snapshot: Option<SnapshotRef>,
 }
 
 impl Binding {
@@ -810,6 +813,7 @@ impl Core {
             dir,
             // A reader claims nothing, so it has no claim to defer.
             provisional: false,
+            head_snapshot: None,
         };
         let handle = Arc::new(BindingHandle::new(bind, root));
         handle.set_previous(previous);
@@ -927,6 +931,7 @@ impl Core {
             local,
             deadline_ms,
             attach,
+            head_snapshot,
         } = ready;
         let unacked = local
             .pending
@@ -966,6 +971,7 @@ impl Core {
             unconnected: Unconnected::default(),
             failing: None,
             attach,
+            head_snapshot,
         });
         (binding, actions)
     }
@@ -1626,6 +1632,8 @@ impl Core {
             acked: ctx.map_or(Position(0), |c| c.acked),
             attach: b.attach,
             provisional,
+            // A provisional bind had no open HEAD.
+            head_snapshot: if provisional { None } else { b.head_snapshot },
             dir: b.dir.clone(),
             role: Role::Owner,
             // An owner's open refuses a closed stream.

@@ -897,6 +897,7 @@ fn bound_for_tests(
             acked: Position(0),
             attach: crate::driver::Attach::Resumed,
             provisional: false,
+            head_snapshot: None,
             dir: dir.to_owned(),
             role,
             closed: false,

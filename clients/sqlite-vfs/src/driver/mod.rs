@@ -43,6 +43,7 @@ use std::sync::atomic::Ordering;
 use ursula_headers::Incarnation;
 use ursula_headers::Inherited;
 use ursula_headers::Offset;
+use ursula_headers::SnapshotRef;
 
 use self::disk::DiskJob;
 use crate::generation::CanonicalPath;
@@ -388,7 +389,16 @@ pub(crate) struct LogPoisoned;
 
 impl BindingHandle {
     pub(crate) fn new(bind: Bind, root: Arc<Root>) -> Self {
-        let fill = Mutex::new(crate::lazy::Cache::load(&bind.generation));
+        let fill = crate::lazy::Cache::load(&bind.generation);
+        let snapshots = Snapshots::default();
+        if let Some(bound) = crate::snapshotter::owed(
+            bind.role,
+            bind.head_snapshot,
+            fill.map.as_ref().and_then(|map| map.reference),
+        ) {
+            snapshots.force(bound);
+        }
+        let fill = Mutex::new(fill);
         Self {
             fill,
             fill_retired: AtomicBool::new(false),
@@ -415,7 +425,7 @@ impl BindingHandle {
             replication: Mutex::new(Replication::default()),
             last_commit: AtomicU64::new(0),
             root: Mutex::new(Some((root, None))),
-            snapshots: Snapshots::default(),
+            snapshots,
             attach: bind.attach,
             salvage: OnceLock::new(),
             provisional: AtomicBool::new(bind.provisional),
@@ -638,6 +648,14 @@ impl BindingHandle {
         }
         let n = l.count(holder);
         *n = n.saturating_add(1);
+        let first_host = holder == Holder::Host && *n == 1;
+        drop(l);
+        // The snapshot thread starts before the host connects, and an attempt finds no private
+        // connection until it does: a binding that owes a snapshot asks again now
+        // ([`crate::snapshotter::owed`]).
+        if first_host && self.snapshots.forced().is_some() {
+            self.snapshots.snapper.request();
+        }
         Some(Connected { holder, before })
     }
 
@@ -863,6 +881,9 @@ pub(crate) struct Bind {
     pub(crate) attach: Attach,
     /// Bound before its claim: the stream was unreachable at the open (design: Open).
     pub(crate) provisional: bool,
+    /// The snapshot the open's HEAD named, for an owner's bind that had one (not a provisional
+    /// bind, not a reader).
+    pub(crate) head_snapshot: Option<SnapshotRef>,
     /// The cache root the open bound under, as its spec named it.
     pub(crate) dir: PathBuf,
     pub(crate) role: Role,

@@ -1936,6 +1936,10 @@ pub(crate) struct Ready {
     pub(crate) local: LocalState,
     pub(crate) deadline_ms: u64,
     pub(crate) attach: Attach,
+    /// The snapshot the open's HEAD named, when the open had a HEAD (a takeover, not a provisional
+    /// open): an owner whose generation has no packed reference replaces it with a packed snapshot
+    /// at once ([`crate::snapshotter::owed`]).
+    pub(crate) head_snapshot: Option<SnapshotRef>,
 }
 
 /// What the open waits for.
@@ -2615,6 +2619,7 @@ impl Opening {
                 local,
                 deadline_ms: this.deadline_ms,
                 attach: Attach::Resumed,
+                head_snapshot: None,
             }),
             claim,
         }
@@ -2671,6 +2676,7 @@ impl Opening {
             local,
             deadline_ms: this.deadline_ms,
             attach,
+            head_snapshot: head.snapshot(),
         }))
     }
 }

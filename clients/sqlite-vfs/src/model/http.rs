@@ -28,6 +28,9 @@
 //! - `POST /__model/foreign?path=<stream path>`, body: an unkeyed append by another writer.
 //! - `POST /__model/claim?path=<stream path>&epoch=<e>`, body: a claim by another claimant.
 //! - `POST /__model/close?path=<stream path>`, `POST /__model/delete?path=<stream path>`.
+//! - `POST /__model/uss3?path=<stream path>`, body a plain SQLite image: creates the stream as a
+//!   database restored from a 0.11 backup leaves it, its `USS3` snapshot at the tail; answers the
+//!   snapshot's offset.
 //! - `GET /__model/frames?path=<stream path>`: every byte of the stream.
 //! - `POST /__model/hold`: holds every snapshot `PUT` (a publish or a parts commit) before the
 //!   model sees it, until `POST /__model/release`; `GET /__model/held` answers how many are held.
@@ -496,6 +499,10 @@ fn run_control(
             RawAnswer::new(204)
         }
         (Method::Get, "held") => text(200, &server.held().to_string()),
+        (Method::Post, "uss3") => {
+            let offset = server.restored_0_11(path()?, body)?;
+            text(200, &offset.to_string())
+        }
         (Method::Post, "close") => {
             server.close(path()?)?;
             RawAnswer::new(204)

@@ -208,6 +208,8 @@ pub(crate) enum ModelError {
     Closed(String),
     #[error("no checkpoint {0}")]
     NoCheckpoint(usize),
+    #[error("the 0.11 restore of {path}: {why}")]
+    Restore { path: String, why: String },
 }
 
 /// What became of a request that went through the faults.
@@ -473,6 +475,78 @@ impl ModelServer {
             ..Request::new(Method::Post, Target::Stream)
         };
         Ok(self.handle(path, &request))
+    }
+
+    /// Creates the stream at `path` as a database restored from a 0.11 backup leaves it: a claim
+    /// at epoch 1, one commit of the whole `image` (plain SQLite pages) by a lineage of 0.11's
+    /// owner, and the `USS3` snapshot 0.11 published of that image at the tail. Returns the
+    /// snapshot's offset.
+    pub(crate) fn restored_0_11(&mut self, path: &str, image: &[u8]) -> Result<Offset, ModelError> {
+        use crate::codec::frame::CommitRecord;
+        use crate::codec::frame::Frame;
+        use crate::ids::Activation;
+        use crate::ids::CommitId;
+        use crate::ids::Lineage;
+        use crate::ids::Position;
+
+        let failed = |why: String| ModelError::Restore {
+            path: path.to_owned(),
+            why,
+        };
+        let content_type = crate::codec::frame::CONTENT_TYPE;
+        let create = Request {
+            content_type: Some(content_type.into()),
+            ..Request::new(Method::Put, Target::Stream)
+        };
+        let created = self.handle(path, &create);
+        if created.status != 201 {
+            return Err(failed(format!("the create answered {}", created.status)));
+        }
+        let epoch = Epoch::try_from(1_u64)?;
+        let claim = crate::codec::frame::encode(&Frame::Claim {
+            epoch,
+            activation: Activation([1; 16]),
+        })
+        .map_err(|e| failed(e.to_string()))?;
+        self.foreign_append(path, &claim)?;
+        let mut pages = Vec::new();
+        for (page, bytes) in (1_u32..).zip(image.chunks(crate::codec::PAGE)) {
+            let bytes: [u8; crate::codec::PAGE] = bytes
+                .try_into()
+                .map_err(|_partial| failed("an image of whole pages".into()))?;
+            pages.push((page, Box::new(bytes)));
+        }
+        let last = CommitId {
+            lineage: Lineage([0x11; 16]),
+            position: Position(1),
+        };
+        let commit = crate::codec::frame::encode_commit(last, &CommitRecord {
+            db_pages_after: u32::try_from(pages.len())
+                .map_err(|_overflow| failed("too many pages".into()))?,
+            pages,
+        })
+        .map_err(|e| failed(e.to_string()))?;
+        let offset = self.foreign_append(path, &commit)?;
+        let fields = crate::codec::snapshot::SnapshotFields {
+            offset,
+            epoch,
+            last,
+        };
+        let body = crate::codec::snapshot_v3::encode_body(&fields, image)
+            .map_err(|e| failed(e.to_string()))?;
+        let mut digester = SnapshotDigester::new(content_type);
+        digester.update(&body);
+        let publish = Request {
+            content_type: Some(content_type.into()),
+            snapshot_digest: Some(digester.finalize()),
+            body: Arc::from(body),
+            ..Request::new(Method::Put, Target::Snapshot { offset })
+        };
+        let published = self.handle(path, &publish);
+        if published.status >= 300 {
+            return Err(failed(format!("the publish answered {}", published.status)));
+        }
+        Ok(offset)
     }
 
     /// Closes the stream without producer headers.

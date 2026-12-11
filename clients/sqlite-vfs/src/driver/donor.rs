@@ -340,6 +340,7 @@ impl Donor {
                         max_commit_bytes: 0,
                         attach: published.attach,
                         provisional: false,
+                        head_snapshot: None,
                         dir: self
                             .scratch
                             .as_ref()
