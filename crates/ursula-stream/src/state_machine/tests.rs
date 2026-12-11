@@ -4841,7 +4841,21 @@ fn shared_ref_candidates_follow_threshold_idle_and_pack_occupancy() {
         }),
         StreamResponse::ColdCompacted { .. }
     ));
-    let referenced = machine.group_referenced_cold_paths();
+    let candidates = (0..3)
+        .map(|index| format!("benchcmp/_packs/00000000/busy-{index}.bin"))
+        .chain(
+            [
+                "benchcmp/_packs/00000000/two.bin",
+                "benchcmp/_packs/00000000/never-named.bin",
+            ]
+            .map(str::to_owned),
+        )
+        .collect::<std::collections::BTreeSet<_>>();
+    let referenced = machine.group_referenced_cold_paths_among(&candidates);
+    assert!(
+        !referenced.contains("benchcmp/_packs/00000000/never-named.bin"),
+        "a candidate nothing names is not referenced"
+    );
     for index in 0..3 {
         assert!(
             referenced.contains(&format!("benchcmp/_packs/00000000/busy-{index}.bin")),
@@ -4868,8 +4882,9 @@ fn shared_ref_candidates_follow_threshold_idle_and_pack_occupancy() {
     let pending = machine.pending_cold_gc_batch(16);
     let last = pending.last().expect("pack releases queued").seq;
     machine.apply(StreamCommand::AckColdGc { up_to_seq: last });
-    let referenced = machine.group_referenced_cold_paths();
+    let referenced = machine.group_referenced_cold_paths_among(&candidates);
     assert!(!referenced.contains("benchcmp/_packs/00000000/busy-0.bin"));
+    assert!(referenced.contains("benchcmp/_packs/00000000/two.bin"));
 }
 
 /// bounded-stream-state F10 maximum hot age: in a group below its flush

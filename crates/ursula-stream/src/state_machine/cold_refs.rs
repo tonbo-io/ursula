@@ -201,8 +201,12 @@ impl StreamStateMachine {
     }
 
     /// Group-wide referenced paths: shared-data packs, visible and pending
-    /// snapshot packs, and every path a pending cold-GC entry will delete. The orphan sweep
-    /// (F14h) never deletes them; GC entries keep their grace.
+    /// snapshot packs, and every path a pending cold-GC entry will delete.
+    #[deprecated(
+        since = "0.12.1",
+        note = "builds every referenced path of the group; use \
+                `group_referenced_cold_paths_among`. Kept for the 0.12 API, removed in 0.13"
+    )]
     pub fn group_referenced_cold_paths(&self) -> BTreeSet<String> {
         let mut paths = self
             .shared_cold_object_refs
@@ -225,6 +229,46 @@ impl StreamStateMachine {
             }
         }
         paths
+    }
+
+    /// The paths among `candidates` that group-wide state references:
+    /// shared-data packs, visible and pending snapshot packs, and every
+    /// path a pending cold-GC entry will delete. The orphan sweep (F14h)
+    /// never deletes them; GC entries keep their grace. It answers for the
+    /// objects one sweep step listed, so what it allocates is bounded by
+    /// that listing, never by the group's state, and it is read from
+    /// applied state at each call, so nothing can go stale.
+    pub fn group_referenced_cold_paths_among(
+        &self,
+        candidates: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        let mut referenced = candidates
+            .iter()
+            .filter(|path| self.shared_cold_object_refs.contains_key(*path))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if candidates.is_empty() {
+            return referenced;
+        }
+        let mut mark = |path: &str| {
+            if let Some(candidate) = candidates.get(path) {
+                referenced.insert(candidate.clone());
+            }
+        };
+        for slot in self.registry.slots() {
+            slot.visible_snapshot
+                .iter()
+                .flat_map(|snapshot| snapshot.packs.iter())
+                .chain(slot.packs.pending.iter().map(|pending| &pending.pack))
+                .filter_map(crate::model::PackRef::object_path)
+                .for_each(&mut mark);
+        }
+        for entry in self.cold_gc.entries() {
+            if let ColdGcTarget::Paths(targets) = &entry.target {
+                targets.iter().map(String::as_str).for_each(&mut mark);
+            }
+        }
+        referenced
     }
 
     /// Object paths one stream's replicated state references directly:

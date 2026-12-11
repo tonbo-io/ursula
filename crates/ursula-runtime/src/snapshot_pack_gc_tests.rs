@@ -10,6 +10,7 @@ use ursula_shard::RaftGroupId;
 use ursula_stream::PackBody;
 use ursula_stream::PackRef;
 
+use crate::COLD_ORPHAN_SWEEP_MAX_PACKS_PER_DIR;
 use crate::ColdStore;
 use crate::CreateStreamRequest;
 use crate::DeleteStreamRequest;
@@ -176,4 +177,146 @@ async fn sweep_and_gc_protect_visible_pending_and_deleted_incarnations() {
         runtime.metrics().snapshot().cold_gc_foreign_paths_refused,
         0
     );
+}
+
+/// Stages one batch of the stream's packs, each `(id, path)` an object.
+async fn stage_object_packs(
+    runtime: &ShardRuntime,
+    stream: &BucketStreamId,
+    incarnation: u64,
+    batch: u32,
+    packs: &[(&str, &str)],
+) {
+    runtime
+        .stage_packs(StagePacksRequest {
+            stream_id: stream.clone(),
+            batch: format!("{batch:032x}"),
+            packs: packs
+                .iter()
+                .map(|(id, path)| PackRef {
+                    id: (*id).to_owned(),
+                    body: PackBody::Object(ExternalPayloadRef {
+                        s3_path: (*path).to_owned(),
+                        payload_len: 4,
+                        object_size: 4,
+                    }),
+                })
+                .collect(),
+            oldest_part_ms: 1_000_000,
+            now_ms: 1,
+            upload: Some(ProposedUpload::new(UploadFence::Unreplicated)),
+            if_incarnation: Some(incarnation),
+        })
+        .await
+        .unwrap();
+}
+
+/// The pack listing is paged. Across a page boundary, and for a pack that
+/// gains a reference after an earlier page's step, the sweep never deletes
+/// a referenced pack; across cycles it reaches every unreferenced one.
+#[tokio::test]
+async fn paged_pack_sweep_never_deletes_a_referenced_pack() {
+    const PAGE: usize = COLD_ORPHAN_SWEEP_MAX_PACKS_PER_DIR;
+    let store = Arc::new(ColdStore::memory().unwrap());
+    let runtime = ShardRuntime::spawn_with_engine_factory_and_cold_store(
+        RuntimeConfig::new(1, 1),
+        InMemoryGroupEngineFactory::with_cold_store(Some(store.clone())),
+        Some(store.clone()),
+    )
+    .unwrap();
+    let group = RaftGroupId(0);
+    let stream = BucketStreamId::new("packs", "paged");
+    let created = runtime
+        .create_stream(CreateStreamRequest::new(
+            stream.clone(),
+            "application/octet-stream",
+        ))
+        .await
+        .unwrap();
+    let mut paths = (0..PAGE + 3)
+        .map(|_| new_snapshot_pack_path(&stream, group.0, created.incarnation))
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths.dedup();
+    assert_eq!(paths.len(), PAGE + 3);
+    for path in &paths {
+        store.write_chunk(path, b"pack").await.unwrap();
+    }
+    // The last pack of the first page is visible, the first of the second
+    // pending; the next one gains its reference between the two pages.
+    let last_of_first = paths[PAGE - 1].clone();
+    let first_of_second = paths[PAGE].clone();
+    let late = paths[PAGE + 1].clone();
+    let kept = [&last_of_first, &first_of_second, &late];
+    stage_object_packs(&runtime, &stream, created.incarnation, 1, &[
+        ("visible", &last_of_first),
+        ("pending", &first_of_second),
+    ])
+    .await;
+    let mut digest = crate::SnapshotDigest::new("application/octet-stream");
+    digest.update(b"index");
+    runtime
+        .publish_snapshot(PublishSnapshotRequest {
+            stream_id: stream.clone(),
+            snapshot_offset: 0,
+            content_type: "application/octet-stream".to_owned(),
+            payload: Bytes::from_static(b"index"),
+            cold_body: None,
+            now_ms: 1,
+            expected_incarnation: None,
+            if_incarnation: Some(created.incarnation),
+            packed: Some(PackedPublishRequest {
+                base: None,
+                pack_ids: vec!["visible".to_owned()],
+                digest: digest.finalize().to_string(),
+            }),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let first = runtime
+        .sweep_cold_orphans_group_once(group, 16, 0)
+        .await
+        .unwrap();
+    assert!(first.cycle_completed);
+    assert_eq!(
+        first.orphans_deleted,
+        u64::try_from(PAGE - 1).unwrap(),
+        "the first page loses every pack but the visible one"
+    );
+    for path in kept {
+        assert_eq!(store.object_size(path).await.unwrap(), 4);
+    }
+
+    stage_object_packs(&runtime, &stream, created.incarnation, 2, &[(
+        "late", &late,
+    )])
+    .await;
+    let second = runtime
+        .sweep_cold_orphans_group_once(group, 16, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        second.orphans_deleted, 1,
+        "the second page loses only its unreferenced pack"
+    );
+    let third = runtime
+        .sweep_cold_orphans_group_once(group, 16, 0)
+        .await
+        .unwrap();
+    assert_eq!(third.orphans_deleted, 0, "the next walk starts over");
+
+    for path in &paths {
+        let size = store.object_size(path).await;
+        if kept.contains(&path) {
+            assert_eq!(size.unwrap(), 4, "referenced pack {path} is kept");
+        } else {
+            assert_eq!(
+                size.unwrap_err().kind(),
+                std::io::ErrorKind::NotFound,
+                "unreferenced pack {path} is reclaimed"
+            );
+        }
+    }
 }

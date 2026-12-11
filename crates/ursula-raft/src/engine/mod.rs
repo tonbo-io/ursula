@@ -2498,6 +2498,10 @@ impl GroupEngine for RaftGroupEngine {
         })
     }
 
+    #[expect(
+        deprecated,
+        reason = "the 0.12 API keeps the whole-group plan until 0.13"
+    )]
     fn plan_cold_orphan_sweep<'a>(
         &'a mut self,
         request: ColdOrphanSweepRequest,
@@ -2513,6 +2517,30 @@ impl GroupEngine for RaftGroupEngine {
                     state_machine
                         .engine
                         .cold_orphan_sweep_plan(&request, raft_group_id)
+                })
+            })
+            .await
+        })
+    }
+
+    fn plan_cold_orphan_sweep_among<'a>(
+        &'a mut self,
+        request: ColdOrphanSweepRequest,
+        candidates: BTreeSet<String>,
+        placement: ShardPlacement,
+    ) -> GroupPlanColdOrphanSweepFuture<'a> {
+        Box::pin(async move {
+            if self.cold_store.is_none() || !self.leads() {
+                return Ok(ColdOrphanSweepPlan::default());
+            }
+            let raft_group_id = placement.raft_group_id.0;
+            self.with_state_machine(move |state_machine| {
+                Box::pin(async move {
+                    state_machine.engine.cold_orphan_sweep_plan_among(
+                        &request,
+                        &candidates,
+                        raft_group_id,
+                    )
                 })
             })
             .await

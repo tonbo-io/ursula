@@ -1864,6 +1864,7 @@ impl CoreWorker {
     pub(crate) async fn plan_cold_orphan_sweep(
         group: &mut Box<dyn GroupEngine>,
         request: ColdOrphanSweepRequest,
+        candidates: BTreeSet<String>,
         placement: ShardPlacement,
     ) -> Result<ColdOrphanSweepPlan, RuntimeError> {
         // The sweep deletes objects, so only the local leader plans one; a
@@ -1872,7 +1873,7 @@ impl CoreWorker {
             return Ok(ColdOrphanSweepPlan::default());
         }
         group
-            .plan_cold_orphan_sweep(request, placement)
+            .plan_cold_orphan_sweep_among(request, candidates, placement)
             .await
             .map_err(|err| RuntimeError::group_engine(placement, err))
     }

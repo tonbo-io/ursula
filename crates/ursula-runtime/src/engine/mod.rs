@@ -782,6 +782,25 @@ pub trait GroupEngine: Send + 'static {
         Box::pin(async { Ok(crate::cold_refs::ColdOrphanSweepPlan::default()) })
     }
 
+    /// [`Self::plan_cold_orphan_sweep`] for one sweep step, with
+    /// `group_referenced` holding only the referenced paths among
+    /// `candidates`, the objects the step listed past the grace, so the
+    /// plan never carries every referenced path of the group. Default
+    /// filters the whole plan.
+    fn plan_cold_orphan_sweep_among<'a>(
+        &'a mut self,
+        request: crate::cold_refs::ColdOrphanSweepRequest,
+        candidates: std::collections::BTreeSet<String>,
+        placement: ShardPlacement,
+    ) -> GroupPlanColdOrphanSweepFuture<'a> {
+        Box::pin(async move {
+            let mut plan = self.plan_cold_orphan_sweep(request, placement).await?;
+            plan.group_referenced
+                .retain(|path| candidates.contains(path));
+            Ok(plan)
+        })
+    }
+
     fn append<'a>(
         &'a mut self,
         request: AppendRequest,

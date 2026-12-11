@@ -7,8 +7,9 @@
 //! live outside every stream prefix.
 //!
 //! A per-group leader job walks the group's streams with a cursor, a bounded
-//! number per step. At the start of each cycle it lists the group's pack
-//! directory in every bucket; for each stream it lists the live
+//! number per step. At the start of each cycle it lists one page of the
+//! group's pack directory in every bucket, after a cursor per directory that
+//! the next cycle resumes from; for each stream it lists the live
 //! incarnation's chunk directory and the stream's external directory. It
 //! deletes an object only when all of these hold:
 //!
@@ -21,7 +22,11 @@
 //!
 //! Objects are listed before the references are read, and only objects older
 //! than the grace are candidates, so a reference added after the plan can
-//! only name a newer object.
+//! only name a newer object. Each step reads the references after its own
+//! listing, so a page boundary only decides which step judges an object.
+//! The step asks applied state which of its candidates are referenced
+//! rather than for every referenced path of the group, so what it holds is
+//! bounded by its pages.
 //!
 //! RT6 guard: an unreferenced exclusive chunk is still kept when part of its
 //! range lies in the stream's cold range (retained bytes below the hot
@@ -86,6 +91,11 @@ type ExternalGuard = (String, Option<(u64, u64)>);
 /// cycles.
 pub const COLD_ORPHAN_SWEEP_MAX_PARTS_PER_DIR: usize = 4096;
 
+/// The most packs a cycle lists in one pack directory, walked the same way
+/// as the part directories: every pack is visited within
+/// `packs / COLD_ORPHAN_SWEEP_MAX_PACKS_PER_DIR + 1` cycles.
+pub const COLD_ORPHAN_SWEEP_MAX_PACKS_PER_DIR: usize = 4096;
+
 /// Default age below which the sweep never deletes an object.
 pub const COLD_ORPHAN_SWEEP_GRACE_MS: u64 = 24 * 60 * 60 * 1_000;
 
@@ -124,10 +134,14 @@ impl ShardRuntime {
         // are read below.
         let request_after = after.clone();
         let listing_plan = self
-            .plan_cold_orphan_sweep(raft_group_id, ColdOrphanSweepRequest {
-                after: request_after,
-                max_streams: max_streams.max(1),
-            })
+            .plan_cold_orphan_sweep(
+                raft_group_id,
+                ColdOrphanSweepRequest {
+                    after: request_after,
+                    max_streams: max_streams.max(1),
+                },
+                BTreeSet::new(),
+            )
             .await?;
         if !listing_plan.leader {
             self.set_cold_orphan_sweep_cursor(raft_group_id, None)?;
@@ -136,7 +150,10 @@ impl ShardRuntime {
         let cutoff_ms = unix_time_ms().saturating_sub(grace_ms);
         let mut aged = Vec::new();
         for dir in &listing_plan.pack_dirs {
-            for name in cold_store.list_file_names(dir).await.map_err(cold_io)? {
+            let names = self
+                .list_dir_page(cold_store, dir, COLD_ORPHAN_SWEEP_MAX_PACKS_PER_DIR)
+                .await?;
+            for name in names {
                 if is_cold_pack_file_name(&name) {
                     aged.push((format!("{dir}{name}"), name));
                 }
@@ -146,7 +163,9 @@ impl ShardRuntime {
         // its stream lives or not: no state ever references one (#581
         // section 3.1).
         for dir in &listing_plan.part_dirs {
-            let names = self.list_part_page(cold_store, dir).await?;
+            let names = self
+                .list_dir_page(cold_store, dir, COLD_ORPHAN_SWEEP_MAX_PARTS_PER_DIR)
+                .await?;
             for name in names {
                 if is_snapshot_part_object_name(&name) {
                     aged.push((format!("{dir}{name}"), name));
@@ -188,10 +207,14 @@ impl ShardRuntime {
         let mut external_guards: Vec<ExternalGuard> = Vec::new();
         if !aged.is_empty() {
             let plan = self
-                .plan_cold_orphan_sweep(raft_group_id, ColdOrphanSweepRequest {
-                    after,
-                    max_streams: max_streams.max(1),
-                })
+                .plan_cold_orphan_sweep(
+                    raft_group_id,
+                    ColdOrphanSweepRequest {
+                        after,
+                        max_streams: max_streams.max(1),
+                    },
+                    aged.iter().map(|(path, _)| path.clone()).collect(),
+                )
                 .await?;
             if !plan.leader {
                 self.set_cold_orphan_sweep_cursor(raft_group_id, None)?;
@@ -321,10 +344,14 @@ impl ShardRuntime {
         raft_group_id: RaftGroupId,
     ) -> Result<Option<Vec<String>>, RuntimeError> {
         let plan = self
-            .plan_cold_orphan_sweep(raft_group_id, ColdOrphanSweepRequest {
-                after: None,
-                max_streams: 1,
-            })
+            .plan_cold_orphan_sweep(
+                raft_group_id,
+                ColdOrphanSweepRequest {
+                    after: None,
+                    max_streams: 1,
+                },
+                BTreeSet::new(),
+            )
             .await?;
         Ok(plan.leader.then_some(plan.part_dirs))
     }
@@ -361,33 +388,35 @@ impl ShardRuntime {
         report
     }
 
-    /// The next page of a part directory's walk: the names after its
-    /// cursor. A short page ends the walk, and the next cycle starts over.
-    async fn list_part_page(
+    /// The next page of a pack or part directory's walk: at most `limit`
+    /// names after its cursor. A short page ends the walk, and the next
+    /// cycle starts over.
+    async fn list_dir_page(
         &self,
         cold_store: &ColdStoreHandle,
         dir: &str,
+        limit: usize,
     ) -> Result<Vec<String>, RuntimeError> {
         let after = self
-            .cold_part_sweep
+            .cold_dir_sweep
             .lock()
             .map_err(|_poisoned| RuntimeError::ColdStoreConfig {
-                message: "cold part sweep cursor lock poisoned".to_owned(),
+                message: "cold directory sweep cursor lock poisoned".to_owned(),
             })?
             .get(dir)
             .cloned();
         let names = cold_store
-            .list_file_names_after(dir, after.as_deref(), COLD_ORPHAN_SWEEP_MAX_PARTS_PER_DIR)
+            .list_file_names_after(dir, after.as_deref(), limit)
             .await
             .map_err(cold_io)?;
         let mut cursors =
-            self.cold_part_sweep
+            self.cold_dir_sweep
                 .lock()
                 .map_err(|_poisoned| RuntimeError::ColdStoreConfig {
-                    message: "cold part sweep cursor lock poisoned".to_owned(),
+                    message: "cold directory sweep cursor lock poisoned".to_owned(),
                 })?;
         match names.last() {
-            Some(last) if names.len() >= COLD_ORPHAN_SWEEP_MAX_PARTS_PER_DIR => {
+            Some(last) if names.len() >= limit => {
                 cursors.insert(dir.to_owned(), last.clone());
             }
             _ => {
