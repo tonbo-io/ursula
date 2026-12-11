@@ -208,12 +208,30 @@ async fn stage_object_packs(
             if_incarnation: Some(incarnation),
         })
         .await
-        .unwrap();
+        .expect("stage packs");
+}
+
+/// Runs one whole sweep cycle, one stream a step, and returns how many
+/// objects it deleted.
+async fn sweep_cycle(runtime: &ShardRuntime, group: RaftGroupId) -> u64 {
+    let mut deleted = 0;
+    loop {
+        let step = runtime
+            .sweep_cold_orphans_group_once(group, 1, 0)
+            .await
+            .expect("sweep step");
+        deleted += step.orphans_deleted;
+        if step.cycle_completed {
+            return deleted;
+        }
+    }
 }
 
 /// The pack listing is paged. Across a page boundary, and for a pack that
 /// gains a reference after an earlier page's step, the sweep never deletes
-/// a referenced pack; across cycles it reaches every unreferenced one.
+/// a referenced pack; across cycles it reaches every unreferenced one. The
+/// packs' stream is never in the step that lists the packs, so only the
+/// group-wide references protect them.
 #[tokio::test]
 async fn paged_pack_sweep_never_deletes_a_referenced_pack() {
     const PAGE: usize = COLD_ORPHAN_SWEEP_MAX_PACKS_PER_DIR;
@@ -225,6 +243,15 @@ async fn paged_pack_sweep_never_deletes_a_referenced_pack() {
     )
     .unwrap();
     let group = RaftGroupId(0);
+    // The cycle's first step, which lists the pack directory, visits only
+    // this stream.
+    runtime
+        .create_stream(CreateStreamRequest::new(
+            BucketStreamId::new("packs", "a"),
+            "application/octet-stream",
+        ))
+        .await
+        .unwrap();
     let stream = BucketStreamId::new("packs", "paged");
     let created = runtime
         .create_stream(CreateStreamRequest::new(
@@ -275,13 +302,8 @@ async fn paged_pack_sweep_never_deletes_a_referenced_pack() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
 
-    let first = runtime
-        .sweep_cold_orphans_group_once(group, 16, 0)
-        .await
-        .unwrap();
-    assert!(first.cycle_completed);
     assert_eq!(
-        first.orphans_deleted,
+        sweep_cycle(&runtime, group).await,
         u64::try_from(PAGE - 1).unwrap(),
         "the first page loses every pack but the visible one"
     );
@@ -293,19 +315,16 @@ async fn paged_pack_sweep_never_deletes_a_referenced_pack() {
         "late", &late,
     )])
     .await;
-    let second = runtime
-        .sweep_cold_orphans_group_once(group, 16, 0)
-        .await
-        .unwrap();
     assert_eq!(
-        second.orphans_deleted, 1,
+        sweep_cycle(&runtime, group).await,
+        1,
         "the second page loses only its unreferenced pack"
     );
-    let third = runtime
-        .sweep_cold_orphans_group_once(group, 16, 0)
-        .await
-        .unwrap();
-    assert_eq!(third.orphans_deleted, 0, "the next walk starts over");
+    assert_eq!(
+        sweep_cycle(&runtime, group).await,
+        0,
+        "the next walk starts over"
+    );
 
     for path in &paths {
         let size = store.object_size(path).await;
