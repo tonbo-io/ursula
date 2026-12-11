@@ -312,9 +312,9 @@ impl Snapshots {
 }
 
 /// What an owner's binding owes at bind: a packed snapshot in place of `head_snapshot`, the one its
-/// open's HEAD named, when its generation has no packed reference (a whole build from a 0.11
-/// `USS3` body, a generation built whole under 0.12.0, a donor's fill, or a packed publish that
-/// never confirmed). Without a reference the threshold's estimate is the whole database, so each
+/// open's HEAD named, when its generation has no packed reference (for example a whole build from
+/// a 0.11 `USS3` body, a generation built whole under 0.12.0, a donor's fill, a packed publish that
+/// never confirmed, or a generation built before the stream had a snapshot). Without a reference the threshold's estimate is the whole database, so each
 /// fresh open would download it whole until 8 to 64 MiB of commits. A reader owes nothing, nor
 /// does a stream with no snapshot (it waits for the threshold), nor a provisional bind, which had
 /// no open HEAD.
@@ -351,7 +351,8 @@ enum AckWrite {
 /// Never lowers either field. An ACK past `k` carries an offset at or past `offset` (positions and
 /// offsets rise together), so it only needs its fsync, as does one at `k` whose offset reaches
 /// `offset`. One at `k` short of `offset` (ACK records are written lazily, so the latest can
-/// trail the acknowledgement) or below `k` gets `ACK(k, offset)`.
+/// trail the acknowledgement) or below `k` (whose offset is at most `offset`) gets
+/// `ACK(k, offset)`.
 fn ack_write(acked: Position, acked_offset: Offset, k: Position, offset: Offset) -> AckWrite {
     if acked > k || (acked == k && acked_offset >= offset) {
         AckWrite::Sync
@@ -1005,13 +1006,18 @@ fn durable_ack(
                 );
                 log.sync()
             }
-            AckWrite::Append => log
-                .append(&RecordBody::Ack {
+            AckWrite::Append => {
+                debug_assert!(
+                    log.acknowledged_offset() <= offset,
+                    "an ACK at or below {k:?} at an offset past {offset}"
+                );
+                log.append(&RecordBody::Ack {
                     acked: k,
                     acked_offset: offset,
                     log_bytes,
                 })
-                .and_then(|_position| log.sync()),
+                .and_then(|_position| log.sync())
+            }
         },
         Err(LogRefused::Poisoned(_)) => {
             drop(commits);
@@ -1676,6 +1682,5 @@ mod tests {
         assert_eq!(ack_write(k, past, k, w), AckWrite::Sync);
         assert_eq!(ack_write(k, short, k, w), AckWrite::Append);
         assert_eq!(ack_write(Position(6), short, k, w), AckWrite::Append);
-        assert_eq!(ack_write(Position(6), past, k, w), AckWrite::Append);
     }
 }

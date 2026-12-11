@@ -648,6 +648,14 @@ impl BindingHandle {
         }
         let n = l.count(holder);
         *n = n.saturating_add(1);
+        let first_host = holder == Holder::Host && *n == 1;
+        drop(l);
+        // The snapshot thread starts before the host connects, and an attempt finds no private
+        // connection until it does: a binding that owes a snapshot asks again now
+        // ([`crate::snapshotter::owed`]).
+        if first_host && self.snapshots.forced().is_some() {
+            self.snapshots.snapper.request();
+        }
         Some(Connected { holder, before })
     }
 
