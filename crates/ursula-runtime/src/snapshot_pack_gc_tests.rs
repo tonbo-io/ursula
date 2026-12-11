@@ -220,7 +220,7 @@ async fn sweep_cycle(runtime: &ShardRuntime, group: RaftGroupId) -> u64 {
             .sweep_cold_orphans_group_once(group, 1, 0)
             .await
             .expect("sweep step");
-        deleted += step.orphans_deleted;
+        deleted = deleted.saturating_add(step.orphans_deleted);
         if step.cycle_completed {
             return deleted;
         }
