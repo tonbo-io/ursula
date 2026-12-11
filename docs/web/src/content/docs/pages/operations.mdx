@@ -808,6 +808,8 @@ Never point two clusters at one prefix, and never point a new cluster at the sou
 
 `helm upgrade` from 0.11 stops at the first pod. The new pod finds the 0.11 data on its volume and exits at startup, so no second voter is replaced and the refused pod writes nothing. Recover with `helm rollback`. The 0.11 cluster and its prefix stay as they were, so they remain a way back until clients write to 0.12. Keep the peer lists of 0.11 and 0.12 nodes apart: a node that exchanges a Raft RPC with a node of the other release answers `503` with `format_epoch_mismatch` on `/__ursula/ready` until it restarts.
 
+0.12.1 upgrades 0.12.0 in place with an ordinary rolling restart (`helm upgrade`), with no fresh install. Its SQLite client publishes a packed snapshot at a restored database's first owner open (step 6). See the [0.12.1 release notes](/docs/release-notes#0121).
+
 ## Upgrading to 0.11
 
 **0.11.0 is a breaking release.** It moves the storage and protocol format to format epoch 7. A 0.11 node refuses epoch-6 Raft WAL directories and object-storage prefixes at startup and refuses 0.10 peers, and a 0.10 node refuses 0.11 peers. The backup format stays 5, so the data moves by backup and restore: `ursulactl restore` of 0.11 restores a 0.10 backup into a fresh 0.11 cluster. There is no in-place upgrade, no rolling upgrade and no rollback. If you cannot move your data yet, stay on 0.10.1.
