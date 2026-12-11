@@ -365,10 +365,13 @@ macro_rules! runtime_operations {
                 client { group fn plan_shared_ref_compaction }
             }
             op PlanColdOrphanSweep {
-                fields { request: ColdOrphanSweepRequest }
+                fields {
+                    request: ColdOrphanSweepRequest,
+                    candidates: std::collections::BTreeSet<String>
+                }
                 reply { response_tx: ColdOrphanSweepPlan }
                 guard { none }
-                handle { call plan_cold_orphan_sweep(engine, request, placement) }
+                handle { call plan_cold_orphan_sweep(engine, request, candidates, placement) }
                 client { group fn plan_cold_orphan_sweep }
             }
             op BucketUsage {

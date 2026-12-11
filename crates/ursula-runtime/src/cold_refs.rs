@@ -38,8 +38,10 @@ pub struct ColdOrphanSweepPlan {
     /// Snapshot part directories (`{bucket}/_parts/{group:08x}/`) to sweep,
     /// with the pack directories.
     pub part_dirs: Vec<String>,
-    /// Group-wide referenced paths: live shared objects and pending cold-GC
-    /// targets.
+    /// Group-wide referenced paths: live shared objects, visible and
+    /// pending snapshot packs, and pending cold-GC targets. A plan for a
+    /// sweep step (`GroupEngine::plan_cold_orphan_sweep_among`) holds only
+    /// those among the step's candidates.
     pub group_referenced: BTreeSet<String>,
     /// The streams of this step.
     pub streams: Vec<ColdOrphanSweepStream>,

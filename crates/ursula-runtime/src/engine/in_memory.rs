@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ursula_shard::BucketStreamId;
@@ -1392,9 +1393,43 @@ impl InMemoryGroupEngine {
     /// group's pack directories at the start of a cycle, the group-wide
     /// referenced paths, and up to `max_streams` live streams after the
     /// cursor with the paths their state references.
+    #[deprecated(
+        since = "0.12.1",
+        note = "builds every referenced path of the group; use \
+                `cold_orphan_sweep_plan_among`. Kept for the 0.12 API, removed in 0.13"
+    )]
     pub fn cold_orphan_sweep_plan(
         &self,
         request: &ColdOrphanSweepRequest,
+        raft_group_id: u32,
+    ) -> ColdOrphanSweepPlan {
+        #[expect(
+            deprecated,
+            reason = "the 0.12 API keeps the whole-group plan until 0.13"
+        )]
+        let group_referenced = self.state_machine.group_referenced_cold_paths();
+        self.cold_orphan_sweep_plan_with(request, group_referenced, raft_group_id)
+    }
+
+    /// [`Self::cold_orphan_sweep_plan`] for one sweep step:
+    /// `group_referenced` holds only the referenced paths among
+    /// `candidates`, read from applied state now.
+    pub fn cold_orphan_sweep_plan_among(
+        &self,
+        request: &ColdOrphanSweepRequest,
+        candidates: &BTreeSet<String>,
+        raft_group_id: u32,
+    ) -> ColdOrphanSweepPlan {
+        let group_referenced = self
+            .state_machine
+            .group_referenced_cold_paths_among(candidates);
+        self.cold_orphan_sweep_plan_with(request, group_referenced, raft_group_id)
+    }
+
+    fn cold_orphan_sweep_plan_with(
+        &self,
+        request: &ColdOrphanSweepRequest,
+        group_referenced: BTreeSet<String>,
         raft_group_id: u32,
     ) -> ColdOrphanSweepPlan {
         let max_streams = request.max_streams.max(1);
@@ -1458,7 +1493,7 @@ impl InMemoryGroupEngine {
             leader: true,
             pack_dirs,
             part_dirs,
-            group_referenced: self.state_machine.group_referenced_cold_paths(),
+            group_referenced,
             streams,
             next_after,
         }
@@ -2153,7 +2188,22 @@ impl GroupEngine for InMemoryGroupEngine {
         request: ColdOrphanSweepRequest,
         placement: ShardPlacement,
     ) -> GroupPlanColdOrphanSweepFuture<'a> {
+        #[expect(
+            deprecated,
+            reason = "the 0.12 API keeps the whole-group plan until 0.13"
+        )]
         let plan = self.cold_orphan_sweep_plan(&request, placement.raft_group_id.0);
+        Box::pin(async move { Ok(plan) })
+    }
+
+    fn plan_cold_orphan_sweep_among<'a>(
+        &'a mut self,
+        request: ColdOrphanSweepRequest,
+        candidates: BTreeSet<String>,
+        placement: ShardPlacement,
+    ) -> GroupPlanColdOrphanSweepFuture<'a> {
+        let plan =
+            self.cold_orphan_sweep_plan_among(&request, &candidates, placement.raft_group_id.0);
         Box::pin(async move { Ok(plan) })
     }
 
