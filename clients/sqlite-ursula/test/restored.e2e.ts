@@ -12,7 +12,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import { Child, directUrl, frames, freshDir, head, killChildren, onModel, report, stream } from "./kit.ts";
+import { Child, directUrl, frames, freshDir, head, killChildren, onModel, stream } from "./kit.ts";
 
 afterEach(killChildren);
 
@@ -75,13 +75,13 @@ async function magic(path: string, offset: number): Promise<string> {
 	return new TextDecoder().decode(body);
 }
 
-/** The latest snapshot of the stream at `path`, once it is above `above`, within 30 s. */
-async function snapshotAbove(path: string, above: number): Promise<number> {
+/** The offset of the first snapshot `child`'s binding published, once its status reports one, within 30 s. */
+async function published(child: Child): Promise<number> {
 	const deadline = Date.now() + 30_000;
 	for (;;) {
-		const { snapshot } = await head(path);
-		if (snapshot !== null && snapshot > above) return snapshot;
-		if (Date.now() > deadline) throw new Error(`no snapshot above ${above}: the latest is ${snapshot}`);
+		const { snapshot } = await status(child);
+		if (snapshot.offset !== null) return snapshot.offset;
+		if (Date.now() > deadline) throw new Error(`no snapshot published: ${JSON.stringify(snapshot)}`);
 		await new Promise((r) => setTimeout(r, 50));
 	}
 }
@@ -94,13 +94,15 @@ describe.skipIf(!onModel())("a database restored from a 0.11 backup", () => {
 		const owner = new Child(s.url, freshDir());
 		await owner.opened();
 		expect((await status(owner)).attach).toEqual({ local: "built", snapshot_offset: s.restoredAt });
-		const packed = await snapshotAbove(s.path, s.restoredAt);
+		const packed = await published(owner);
+		expect(packed).toBeGreaterThan(s.restoredAt);
 		expect(await magic(s.path, packed)).toBe("USS4");
 		// 0.11's claim and commit, then the owner's claim: no commit of the owner's.
 		expect(await frames(s.path)).toEqual({ claims: 2, commits: 1 });
 		const st = await status(owner);
 		expect(st.snapshot).toMatchObject({ offset: packed, error: null, failures: 0 });
-		report(`restored owner: packed snapshot at ${packed} over the USS3 at ${s.restoredAt}, logged ${st.commits.logged}, acknowledged ${st.commits.acknowledged}`);
+		// A whole build starts its log at position 0, so the snapshot is of k = 0: no commit at all.
+		expect(st.commits).toMatchObject({ logged: 0, acknowledged: 0 });
 		expect(await owner.rows(ROWS_SQL)).toEqual(s.rows);
 
 		const reader = new Child(s.url, freshDir(), {}, "core-child.mjs", [READ_ONLY]);
@@ -116,8 +118,8 @@ describe.skipIf(!onModel())("a database restored from a 0.11 backup", () => {
 		const dir = freshDir();
 		const owner = new Child(s.url, dir);
 		await owner.opened();
-		const packed = await snapshotAbove(s.path, s.restoredAt);
-		expect((await status(owner)).snapshot.offset).toBe(packed);
+		const packed = await published(owner);
+		expect((await head(s.path)).snapshot).toBe(packed);
 		await owner.stop();
 
 		for (const [how, at] of [
@@ -151,14 +153,14 @@ describe.skipIf(!onModel())("a database restored from a 0.11 backup", () => {
 		} finally {
 			await control("POST", "release");
 		}
-		while (Number(await control("GET", "held")) > 0) await new Promise((r) => setTimeout(r, 50));
-		// The held publish applies once released, or not at all.
-		const before = (await head(s.path)).snapshot ?? s.restoredAt;
 
+		// The held publish applies once released, or never; either way the reopen's claim moves its
+		// snapshot above it.
 		const again = new Child(s.url, dir);
 		await again.opened();
 		expect((await status(again)).attach.local).toBe("resumed");
-		const packed = await snapshotAbove(s.path, before);
+		const packed = await published(again);
+		expect(packed).toBeGreaterThan(s.restoredAt);
 		expect(await magic(s.path, packed)).toBe("USS4");
 		expect((await status(again)).snapshot).toMatchObject({ offset: packed, error: null });
 		expect(await again.rows(ROWS_SQL)).toEqual(s.rows);
