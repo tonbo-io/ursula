@@ -285,7 +285,10 @@ impl Expected {
                     }
                 }
             }
-            if !self.visible.is_empty() {
+            // A snapshot read is linearizable and served by the leader only; a
+            // follower answers NotLeader. Every replica's applied set is
+            // checked above.
+            if node == engine_index(leader) && !self.visible.is_empty() {
                 let read = engine
                     .read_snapshot(
                         ReadSnapshotRequest {
