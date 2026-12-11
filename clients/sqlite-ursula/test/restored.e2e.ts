@@ -64,11 +64,15 @@ async function status(child: Child): Promise<Status> {
 	return (await child.send({ status: true })).status as Status;
 }
 
-/** The magic of the snapshot at `offset` of the stream at `path`. */
+/** The magic of the latest snapshot of the stream at `path`, which must be at `offset`. */
 async function magic(path: string, offset: number): Promise<string> {
-	const r = await fetch(`${directUrl()}${path}/snapshot/${offset}`, { headers: { range: "bytes=0-3" } });
+	// The path names the offset as HEAD writes it, zero-padded.
+	const latest = (await fetch(`${directUrl()}${path}`, { method: "HEAD" })).headers.get("stream-snapshot-offset");
+	expect(Number(latest)).toBe(offset);
+	const r = await fetch(`${directUrl()}${path}/snapshot/${latest}`, { headers: { range: "bytes=0-3" } });
+	const body = new Uint8Array(await r.arrayBuffer());
 	expect(r.status).toBe(206);
-	return new TextDecoder().decode(await r.arrayBuffer());
+	return new TextDecoder().decode(body);
 }
 
 /** The latest snapshot of the stream at `path`, once it is above `above`, within 30 s. */
