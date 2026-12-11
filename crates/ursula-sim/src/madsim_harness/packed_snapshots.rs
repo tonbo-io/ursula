@@ -238,6 +238,22 @@ impl Expected {
             if let Some(visible) = &entry.visible_snapshot {
                 objects.extend(&visible.packs);
             }
+            // Over-release: no queued cold GC path may name a pack that this
+            // replica still holds as visible or pending.
+            let live = objects
+                .iter()
+                .filter_map(|pack| pack.object_path())
+                .collect::<BTreeSet<_>>();
+            for gc in &snapshot.stream_snapshot.pending_cold_gc {
+                if let ColdGcTarget::Paths(paths) = &gc.target {
+                    for path in paths {
+                        assert!(
+                            !live.contains(path.as_str()),
+                            "P1: GC queue names live pack {path} on node {node}"
+                        );
+                    }
+                }
+            }
             for pack in objects {
                 let path = pack.object_path().expect("cold pack");
                 match store.object_size(path).await {
