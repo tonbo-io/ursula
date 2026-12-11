@@ -9,7 +9,7 @@ description: Changes that affect clients and operators, newest first.
 
 ### `@tonbo/sqlite-ursula` and `sqlite-ursula`
 
-- **A database restored from 0.11 stops downloading whole at its owner's first open.** A restored database holds its 0.11 snapshot, one body that every fresh open of it (each new host, reader cache and empty cache root) downloaded whole, and its owner published the next, packed snapshot only after 8 to 64 MiB of commits, so a database that is mostly read could stay that way. The owner now publishes a packed snapshot as soon as it opens the database, with no commit needed, and fresh opens are lazy from then on; an owner that opened the database under 0.12.0 does so at its next open. That snapshot uploads every page once: the owner's host needs free disk of about the database's compressed size, and the WAL grows while it encodes. See [Upgrading to 0.12](/docs/operations#upgrading-to-012) (#1012).
+- **A database restored from 0.11 stops downloading whole at its owner's first open.** A restored database holds its 0.11 snapshot, one body that every fresh open of it (each new host, reader cache and empty cache root) downloaded whole, and its owner published the next, packed snapshot only after 8 to 64 MiB of commits, so a database that is mostly read could stay that way. The owner now publishes a packed snapshot as soon as it opens the database, with no commit needed, and fresh opens are lazy from then on; an owner that opened the database under 0.12.0 does so at its next open. That snapshot uploads every page once: the owner's host needs free disk of about the database's compressed size, and the WAL grows while it encodes. See [Upgrading to 0.12](/docs/operations#upgrading-to-012) (#1012, #1014).
 
 ### Server
 
