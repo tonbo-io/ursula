@@ -211,6 +211,7 @@ fn handle_role(
             max_commit_bytes: 0,
             attach: published.attach,
             provisional: false,
+            head_snapshot: None,
             dir,
             role,
             closed: false,
@@ -3414,7 +3415,7 @@ fn a_0_11_uss3_snapshot_opens_whole_and_the_next_snapshot_is_packed() {
             position: Position(1),
         },
     };
-    let body = crate::codec::snapshot_v3::encode_body(&fields, &image);
+    let body = crate::codec::snapshot_v3::encode_body(&fields, &image).unwrap();
     let mut digest = SnapshotDigester::new(CONTENT_TYPE);
     digest.update(&body);
     let request = Request {
