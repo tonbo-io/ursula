@@ -1,6 +1,11 @@
 {
   "archived": [
     {
+      "id": "0.11",
+      "ref": "v0.11.10",
+      "upgrade": "/docs/operations/#upgrading-to-012"
+    },
+    {
       "id": "0.10",
       "ref": "v0.10.1",
       "upgrade": "/docs/operations/#upgrading-to-011"
