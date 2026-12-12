@@ -1083,7 +1083,8 @@ pub struct BackupInfo {
 /// Answer of `POST /__ursula/backup/group/{group}/cold-check`, whose body is
 /// one backup group object: whether the answering node's cold store holds
 /// every cold object the group references. `ursulactl restore` asks it for
-/// every group before the first import.
+/// every group before the first import. A group that already holds the backup
+/// answers with both counts at zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupColdCheck {
     pub raft_group_id: u32,

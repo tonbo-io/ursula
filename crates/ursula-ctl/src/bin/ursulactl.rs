@@ -69,7 +69,7 @@ enum Command {
     BackupVerify(BackupLocationArgs),
     /// Restore a verified backup into a fresh, empty cluster with the same
     /// raft group count.
-    Restore(BackupCreateArgs),
+    Restore(RestoreArgs),
     /// Accept the unsynced loss of one stalled group, the meta group or a
     /// data group: plan it from every reachable replica, send the plan to
     /// its leader first and then to the other members, and wait until its
@@ -365,6 +365,16 @@ struct BackupCreateArgs {
 }
 
 #[derive(Args, Debug)]
+struct RestoreArgs {
+    #[command(flatten)]
+    backup: BackupCreateArgs,
+    /// Run every check and import nothing. Repeat the copy of the cold
+    /// objects until it passes; after the first import, copy no page again.
+    #[arg(long)]
+    check_only: bool,
+}
+
+#[derive(Args, Debug)]
 struct BackupLocationArgs {
     /// Backup location: local directory or `s3://bucket/prefix`.
     #[arg(long, value_name = "LOCATION")]
@@ -610,10 +620,18 @@ async fn run_backup_verify_subcommand(args: BackupLocationArgs) -> Result<()> {
     Ok(())
 }
 
-async fn run_restore_subcommand(args: BackupCreateArgs) -> Result<()> {
-    let nodes = load_nodes(&args.config).await?;
-    let client = backup_client(&nodes, args.http_timeout_secs)?;
-    let store = backup::BackupStore::open(&args.location)?;
+async fn run_restore_subcommand(args: RestoreArgs) -> Result<()> {
+    let nodes = load_nodes(&args.backup.config).await?;
+    let client = backup_client(&nodes, args.backup.http_timeout_secs)?;
+    let store = backup::BackupStore::open(&args.backup.location)?;
+    if args.check_only {
+        let check = backup::check_restore(&client, &store).await?;
+        println!(
+            "restore check passed: {} groups, {} cold objects present; nothing imported",
+            check.groups, check.cold_objects
+        );
+        return Ok(());
+    }
     let report = backup::restore(&client, &store).await?;
     println!(
         "restore complete: {} groups ({} imported by an earlier run), {} buckets, {} streams, \

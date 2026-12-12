@@ -493,12 +493,15 @@ impl BackupClient {
     }
 
     /// Asks the target whether its cold store holds every cold object one
-    /// group references. Any node answers; they share one cold store.
+    /// group references. The nodes share one cold store, but only a replica
+    /// that applied an earlier run's import of this backup knows that the
+    /// group needs no check, so a refusal goes on to the next node.
     async fn check_cold_objects(
         &self,
         raft_group_id: u32,
         body: Vec<u8>,
     ) -> Result<BackupColdCheck, BackupError> {
+        let mut incomplete = None;
         let mut last_error = None;
         for node in &self.nodes {
             let url = node.admin_url.join(&format!(
@@ -519,16 +522,20 @@ impl BackupClient {
                 .await
             {
                 Ok(response) if response.status().is_success() => {
-                    return response
+                    let check = response
                         .json::<BackupColdCheck>()
                         .await
-                        .map_err(|source| BackupError::Request { url, source });
+                        .map_err(|source| BackupError::Request { url, source })?;
+                    if check.missing_objects == 0 {
+                        return Ok(check);
+                    }
+                    incomplete = Some(check);
                 }
                 Ok(response) => last_error = Some(status_error(url, response).await),
                 Err(source) => last_error = Some(BackupError::Request { url, source }),
             }
         }
-        Err(last_error.unwrap_or(BackupError::NoNodes))
+        incomplete.ok_or_else(|| last_error.unwrap_or(BackupError::NoNodes))
     }
 }
 
@@ -651,7 +658,9 @@ pub struct RestoreReport {
     /// Buckets and streams the target reports for its imported groups.
     pub buckets: u64,
     pub streams: u64,
-    /// Cold objects the target confirmed it holds, index pages included.
+    /// Cold objects the target confirmed it holds, index pages included. A
+    /// group that an earlier run imported is not checked again and counts
+    /// none.
     pub cold_objects: u64,
     /// Each group's import: the history it started (every restored stream
     /// answers with a new `Stream-Incarnation`) and whether an earlier run
@@ -736,10 +745,29 @@ pub async fn verify(store: &BackupStore) -> Result<VerifyReport, BackupError> {
     })
 }
 
-pub async fn restore(
+/// What [`check_restore`] found in the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreCheck {
+    pub groups: u32,
+    /// Cold objects the target confirmed it holds, index pages included. A
+    /// group that already holds the backup counts none.
+    pub cold_objects: u64,
+}
+
+/// Runs every check of [`restore`] and imports nothing, so a copy of the
+/// cold objects can be repeated until it passes.
+pub async fn check_restore(
     client: &BackupClient,
     store: &BackupStore,
-) -> Result<RestoreReport, BackupError> {
+) -> Result<RestoreCheck, BackupError> {
+    let (_, check) = check_target(client, store).await?;
+    Ok(check)
+}
+
+async fn check_target(
+    client: &BackupClient,
+    store: &BackupStore,
+) -> Result<(BackupManifest, RestoreCheck), BackupError> {
     // Never push unverified bytes at a cluster: restore always verifies the
     // whole backup first and fails closed before the first import.
     let report = verify(store).await?;
@@ -779,6 +807,17 @@ pub async fn restore(
             sample,
         });
     }
+    Ok((manifest, RestoreCheck {
+        groups: report.groups,
+        cold_objects: referenced,
+    }))
+}
+
+pub async fn restore(
+    client: &BackupClient,
+    store: &BackupStore,
+) -> Result<RestoreReport, BackupError> {
+    let (manifest, check) = check_target(client, store).await?;
     let mut buckets = 0u64;
     let mut streams = 0u64;
     let mut imports = Vec::with_capacity(manifest.groups.len());
@@ -799,10 +838,10 @@ pub async fn restore(
         });
     }
     Ok(RestoreReport {
-        groups: report.groups,
+        groups: check.groups,
         buckets,
         streams,
-        cold_objects: referenced,
+        cold_objects: check.cold_objects,
         imports,
     })
 }

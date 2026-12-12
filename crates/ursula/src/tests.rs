@@ -12217,17 +12217,19 @@ async fn backup_cold_check_refuses_a_page_compacted_after_the_backup() {
 
         // What the refusal prevents.
         let digest = blake3::hash(&export).to_hex().to_string();
-        let response = http_post(
-            &target,
-            "/__ursula/backup/group/0/import",
-            &[
-                (CONTENT_TYPE.as_str(), "application/x-msgpack"),
-                ("x-ursula-backup-blake3", digest.as_str()),
-            ],
-            Body::from(export),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        let headers = [
+            (CONTENT_TYPE.as_str(), "application/x-msgpack"),
+            ("x-ursula-backup-blake3", digest.as_str()),
+        ];
+        let import = || {
+            http_post(
+                &target,
+                "/__ursula/backup/group/0/import",
+                &headers,
+                Body::from(export.clone()),
+            )
+        };
+        assert_eq!(import().await.status(), StatusCode::OK);
         let response = http_get(&target, "/tenant-a/cold?offset=0").await;
         assert_eq!(body_bytes(response).await, "abcdefgh");
         restored.repair_cold_index_all_groups_once(16).await;
@@ -12252,6 +12254,14 @@ async fn backup_cold_check_refuses_a_page_compacted_after_the_backup() {
         assert_eq!(merged, 1);
         let response = http_get(&target, "/tenant-a/cold?offset=0").await;
         assert_eq!(body_bytes(response).await, "abcdefgh");
+        // The merged entry no longer fits the backup, yet a restore that was
+        // interrupted after this import still runs again.
+        assert_eq!(backup_cold_check(&target, &export).await.missing_objects, 0);
+        let again = import().await;
+        assert_eq!(again.status(), StatusCode::OK);
+        let again: ursula_proto::admin::BackupImportResponse =
+            serde_json::from_slice(&body_bytes(again).await).expect("import answer");
+        assert!(again.already);
     }
 }
 
