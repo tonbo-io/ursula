@@ -8,9 +8,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ursula_runtime::AppendRequest;
+use ursula_runtime::ColdChunkRef;
 use ursula_runtime::ColdStore;
+use ursula_runtime::ColdStoreColdIndexPageStore;
 use ursula_runtime::CreateStreamRequest;
 use ursula_runtime::FollowerRead;
+use ursula_runtime::PlanColdFlushRequest;
 use ursula_runtime::PlanGroupColdFlushRequest;
 use ursula_runtime::ReadStreamRequest;
 use ursula_runtime::RuntimeConfig;
@@ -20,6 +23,7 @@ use ursula_runtime::cold_pack_dir;
 use ursula_runtime::new_cold_chunk_path_in_generation;
 use ursula_runtime::new_cold_pack_path;
 use ursula_runtime::new_external_payload_path;
+use ursula_runtime::write_cold_chunk_index_pages_in_generation;
 use ursula_shard::BucketStreamId;
 use ursula_shard::RaftGroupId;
 
@@ -71,6 +75,21 @@ async fn pack_flush(runtime: &ShardRuntime) -> usize {
         .await
         .expect("packed flush")
         .len()
+}
+
+/// The generation of the stream's live incarnation, which its chunks and
+/// index pages live under (C7/F14g).
+async fn generation_of(runtime: &ShardRuntime, stream_id: &BucketStreamId) -> u64 {
+    runtime
+        .snapshot_group(runtime.locate(stream_id).raft_group_id)
+        .await
+        .expect("snapshot group")
+        .stream_snapshot
+        .streams
+        .into_iter()
+        .find(|entry| entry.metadata.stream_id == *stream_id)
+        .map(|entry| entry.cold_index_generation)
+        .expect("stream in snapshot")
 }
 
 async fn read_all(runtime: &ShardRuntime, stream_id: &BucketStreamId) -> Vec<u8> {
@@ -151,18 +170,7 @@ async fn raft_orphan_sweep_reclaims_only_unreferenced_objects() {
     assert_eq!(live_packs.len(), 1);
 
     let orphan_pack = new_cold_pack_path(BUCKET, GROUP.0);
-    // C7/F14g: chunks live under the stream's incarnation generation, the
-    // directory the sweep lists.
-    let generation = runtime
-        .snapshot_group(runtime.locate(&a).raft_group_id)
-        .await
-        .expect("snapshot group")
-        .stream_snapshot
-        .streams
-        .into_iter()
-        .find(|entry| entry.metadata.stream_id == a)
-        .map(|entry| entry.cold_index_generation)
-        .expect("stream in snapshot");
+    let generation = generation_of(&runtime, &a).await;
     let orphan_chunk = new_cold_chunk_path_in_generation(&a, generation, 0, 2);
     let orphan_external = new_external_payload_path(&b);
     for path in [&orphan_pack, &orphan_chunk, &orphan_external] {
@@ -185,4 +193,61 @@ async fn raft_orphan_sweep_reclaims_only_unreferenced_objects() {
     );
     assert_eq!(read_all(&runtime, &a).await, b"a1");
     assert_eq!(read_all(&runtime, &b).await, b"b1");
+}
+
+/// A leader that fails between a flush's page write and its commit leaves
+/// the entry beside committed ones, and the next leader still holds the bytes
+/// hot. It flushes them into a pack, which writes no page, so the entry
+/// stays. The raw compaction must not merge it with its neighbour: the pack's
+/// own compaction would clip the merged entry, and the neighbour's bytes
+/// would be in no page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raft_compaction_leaves_an_entry_whose_flush_never_committed() {
+    let cold_store = Arc::new(ColdStore::memory().expect("memory cold store"));
+    let runtime = spawn(cold_store.clone());
+    let a = stream("uncommitted");
+    create(&runtime, &a).await;
+    append(&runtime, &a, b"abcd").await;
+    runtime
+        .flush_cold_once(PlanColdFlushRequest {
+            stream_id: a.clone(),
+            min_hot_bytes: 4,
+            max_flush_bytes: 4,
+        })
+        .await
+        .expect("flush")
+        .expect("a hot range");
+    append(&runtime, &a, b"efgh").await;
+
+    let generation = generation_of(&runtime, &a).await;
+    let path = new_cold_chunk_path_in_generation(&a, generation, 4, 8);
+    let object_size = cold_store.write_chunk(&path, b"efgh").await.expect("chunk");
+    let store = ColdStoreColdIndexPageStore::new(cold_store.clone());
+    write_cold_chunk_index_pages_in_generation(&store, &a, generation, &ColdChunkRef {
+        start_offset: 4,
+        end_offset: 8,
+        s3_path: path,
+        object_size,
+        ..Default::default()
+    })
+    .await
+    .expect("index the uncommitted chunk");
+
+    for packed in [false, true] {
+        if packed {
+            assert_eq!(pack_flush(&runtime).await, 1);
+        }
+        runtime.repair_cold_index_all_groups_once(16).await;
+        let merged = runtime
+            .compact_cold_once(8, 16, 16, 0)
+            .await
+            .expect("compaction pass");
+        assert_eq!(merged, 0, "packed: {packed}");
+    }
+    let report = runtime
+        .compact_shared_refs_group_once(GROUP, &driver(1, 0))
+        .await
+        .expect("driver pass");
+    assert_eq!(report.compacted_streams, 1);
+    assert_eq!(read_all(&runtime, &a).await, b"abcdefgh");
 }

@@ -180,6 +180,7 @@ Coverage is the complement of the hot buffer. In read planning and in the restor
 ### F19: page-entry hygiene
 
 - **Clip on proven writes.** A page write for a range whose bytes state proves (a flush of hot bytes, an F2 replacement, an F5 offload) removes or clips every other entry overlapping the range in the same read-modify-write.
+- **Compaction guard** (`InMemoryGroupEngine::check_cold_compaction`). An entry whose flush never committed, or one in a page that was copied after the backup, covers bytes that state still holds. Merging it with a neighbour would make one entry that the next flush or shared-ref compaction clips whole, and the neighbour's bytes would be in no page. So the leader refuses, in the group actor and before the page write, a compaction of raw chunks whose range overlaps hot bytes or a state-held ref, or ends beyond the tail. The entry goes with the next write that clips it, and the compaction follows.
 - **Repair cursor** (`spawn_cold_index_repair_worker`). Every 60 s each led group repairs the pages of up to 16 streams after its cursor. Per page it keeps only the last-written external entry at each start offset, and drops external entries that overlap a chunk entry or another object's state ref, start at or beyond the tail, or whose objects predate the stream's incarnation. The cursor also drives F14d and F14f. Two overlapping page-only external entries with different starts written before F5 cannot be told apart and remain a documented hazard.
 
 ### F20: per-stream usage
