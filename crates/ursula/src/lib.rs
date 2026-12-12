@@ -2936,6 +2936,13 @@ fn cold_reference_error_response(err: &ursula_runtime::ColdReferenceError) -> Re
     let status = match err {
         ursula_runtime::ColdReferenceError::InvalidSnapshot(_)
         | ursula_runtime::ColdReferenceError::Unplannable { .. } => StatusCode::BAD_REQUEST,
+        // What the store holds contradicts the snapshot: asking again cannot
+        // help, another backup or copy can.
+        ursula_runtime::ColdReferenceError::ColdStore { source, .. }
+            if source.kind() == std::io::ErrorKind::InvalidData =>
+        {
+            StatusCode::CONFLICT
+        }
         ursula_runtime::ColdReferenceError::ColdStore { .. } => StatusCode::SERVICE_UNAVAILABLE,
     };
     let message = std::iter::successors(Some(err as &(dyn std::error::Error + 'static)), |error| {

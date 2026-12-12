@@ -354,6 +354,12 @@ struct BackupCreateArgs {
     /// the current wall clock.
     #[arg(long)]
     created_unix_ms: Option<u64>,
+    /// Fail when a node does not answer one group's export, instead of
+    /// keeping the freshest answer of the others. Set it for the last backup
+    /// of a cluster that is being replaced: without the leader's answer the
+    /// backup may lack the newest acknowledged writes. `restore` ignores it.
+    #[arg(long)]
+    require_every_node: bool,
     #[arg(long, default_value_t = 30)]
     http_timeout_secs: u64,
 }
@@ -576,7 +582,8 @@ fn wall_clock_unix_ms() -> u64 {
 
 async fn run_backup_create_subcommand(args: BackupCreateArgs) -> Result<()> {
     let nodes = load_nodes(&args.config).await?;
-    let client = backup_client(&nodes, args.http_timeout_secs)?;
+    let client =
+        backup_client(&nodes, args.http_timeout_secs)?.require_every_node(args.require_every_node);
     let store = backup::BackupStore::open(&args.location)?;
     let created_unix_ms = args.created_unix_ms.unwrap_or_else(wall_clock_unix_ms);
     let manifest = backup::create(&client, &store, created_unix_ms).await?;

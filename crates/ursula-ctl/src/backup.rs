@@ -28,6 +28,8 @@
 
 use std::collections::HashSet;
 
+use futures_util::StreamExt;
+use futures_util::TryStreamExt;
 use serde::Deserialize;
 use serde::Serialize;
 use ursula_proto::admin::BackupColdCheck;
@@ -44,6 +46,9 @@ use crate::NodeInfo;
 const MANIFEST_OBJECT: &str = "manifest.json";
 /// The procedure that copies a source cluster's cold objects into the target.
 const COLD_COPY_GUIDE_URL: &str = "https://ursula.tonbo.io/docs/operations#copying-cold-objects";
+/// Groups a backup, a cold check or a restore works on at once. Each may hold
+/// two exports of one group in memory.
+const GROUP_CONCURRENCY: usize = 4;
 /// How many missing cold object keys a restore refusal names.
 const MISSING_COLD_OBJECT_SAMPLE: usize = 5;
 
@@ -81,11 +86,12 @@ pub enum BackupError {
          {BACKUP_FORMAT_VERSION}"
     )]
     UnsupportedManifest { found: u32 },
-    /// E9: a target cluster of another backup format, checked before the
-    /// first export or import.
+    /// E9: a cluster of another backup format, checked before the first
+    /// export or import.
     #[error(
-        "target cluster speaks backup format {found}; this ursulactl backs up and restores \
-         into clusters of backup format {BACKUP_FORMAT_VERSION} only"
+        "the cluster speaks backup format {found}; this ursulactl restores into clusters of \
+         backup format {BACKUP_FORMAT_VERSION} only, and backs up clusters of formats \
+         {RESTORED_OLDER_BACKUP_FORMAT} and {BACKUP_FORMAT_VERSION}"
     )]
     UnsupportedCluster { found: u32 },
     #[error("manifest lists {listed} group objects but declares {declared} raft groups")]
@@ -292,9 +298,9 @@ fn group_object_name(raft_group_id: u32) -> String {
     format!("group-{raft_group_id:04}.snapshot")
 }
 
-/// E9: the target cluster must speak this tool's backup format, checked
-/// before the first export or import.
-fn check_cluster_format(info: &BackupInfo) -> Result<(), BackupError> {
+/// E9: the cluster a backup is restored into must speak this tool's backup
+/// format, checked before the first import.
+fn check_target_format(info: &BackupInfo) -> Result<(), BackupError> {
     if info.format_version != BACKUP_FORMAT_VERSION {
         return Err(BackupError::UnsupportedCluster {
             found: info.format_version,
@@ -307,6 +313,7 @@ pub struct BackupClient {
     http: reqwest::Client,
     metrics: MetricsClient,
     nodes: Vec<NodeInfo>,
+    every_node: bool,
 }
 
 impl BackupClient {
@@ -318,7 +325,19 @@ impl BackupClient {
             http: metrics.http_client().clone(),
             metrics,
             nodes,
+            every_node: false,
         })
+    }
+
+    /// Whether a backup fails when a node does not answer one group's export.
+    /// By default the freshest answer wins and a node that is down is passed
+    /// over, so that a degraded cluster can be backed up. If the node passed
+    /// over is the group's leader, the backup may then lack its newest
+    /// acknowledged writes, and nothing in it says so.
+    #[must_use]
+    pub fn require_every_node(mut self, every_node: bool) -> Self {
+        self.every_node = every_node;
+        self
     }
 
     async fn info(&self) -> Result<BackupInfo, BackupError> {
@@ -342,7 +361,8 @@ impl BackupClient {
     }
 
     /// Exports one group, preferring the freshest replica: every node is
-    /// asked and the response with the highest commit index wins.
+    /// asked and the response with the highest commit index wins. With
+    /// [`Self::require_every_node`], one node without an answer fails it.
     async fn export_group(&self, raft_group_id: u32) -> Result<(Vec<u8>, u64), BackupError> {
         let mut best: Option<(Vec<u8>, u64)> = None;
         let mut last_error = None;
@@ -398,7 +418,11 @@ impl BackupClient {
                 best = Some((body, commit_index));
             }
         }
-        best.ok_or_else(|| last_error.unwrap_or(BackupError::NoNodes))
+        match (best, last_error) {
+            (Some(best), None) => Ok(best),
+            (Some(best), Some(_)) if !self.every_node => Ok(best),
+            (_, last_error) => Err(last_error.unwrap_or(BackupError::NoNodes)),
+        }
     }
 
     /// Imports one group. The import is keyed by the backup's BLAKE3
@@ -558,33 +582,49 @@ fn validate_snapshot(
     Ok((buckets, streams))
 }
 
+/// Exports one group of a cluster of backup format `format` into `store`.
+async fn create_group(
+    client: &BackupClient,
+    store: &BackupStore,
+    format: u32,
+    raft_group_id: u32,
+) -> Result<GroupObject, BackupError> {
+    let (body, group_commit_index) = client.export_group(raft_group_id).await?;
+    let (buckets, streams) = validate_snapshot(raft_group_id, format, &body)?;
+    let object = group_object_name(raft_group_id);
+    let checksum = blake3::hash(&body).to_hex().to_string();
+    let bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
+    store.write(&object, body).await?;
+    Ok(GroupObject {
+        raft_group_id,
+        object,
+        bytes,
+        blake3: checksum,
+        group_commit_index,
+        buckets,
+        streams,
+    })
+}
+
+/// Backs up a cluster of any backup format [`restore`] reads, so that one
+/// tool moves data from an older line. The manifest names the cluster's.
 pub async fn create(
     client: &BackupClient,
     store: &BackupStore,
     created_unix_ms: u64,
 ) -> Result<BackupManifest, BackupError> {
     let info = client.info().await?;
-    check_cluster_format(&info)?;
-    let mut groups = Vec::with_capacity(info.raft_group_count as usize);
-    for raft_group_id in 0..info.raft_group_count {
-        let (body, group_commit_index) = client.export_group(raft_group_id).await?;
-        let (buckets, streams) = validate_snapshot(raft_group_id, BACKUP_FORMAT_VERSION, &body)?;
-        let object = group_object_name(raft_group_id);
-        let checksum = blake3::hash(&body).to_hex().to_string();
-        let bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
-        store.write(&object, body).await?;
-        groups.push(GroupObject {
-            raft_group_id,
-            object,
-            bytes,
-            blake3: checksum,
-            group_commit_index,
-            buckets,
-            streams,
-        });
+    let format = info.format_version;
+    if !ursula_stream::restores_backup_format(format) {
+        return Err(BackupError::UnsupportedCluster { found: format });
     }
+    let groups = futures_util::stream::iter(0..info.raft_group_count)
+        .map(|raft_group_id| create_group(client, store, format, raft_group_id))
+        .buffered(GROUP_CONCURRENCY)
+        .try_collect()
+        .await?;
     let manifest = BackupManifest {
-        format_version: BACKUP_FORMAT_VERSION,
+        format_version: format,
         created_unix_ms,
         raft_group_count: info.raft_group_count,
         groups,
@@ -705,7 +745,7 @@ pub async fn restore(
     let report = verify(store).await?;
     let info = client.info().await?;
     // E9: never push snapshots into a cluster of another backup format.
-    check_cluster_format(&info)?;
+    check_target_format(&info)?;
     let manifest = store.read_manifest().await?;
     if info.raft_group_count != manifest.raft_group_count {
         return Err(BackupError::TargetGroupCount {
@@ -720,9 +760,13 @@ pub async fn restore(
     let mut referenced = 0u64;
     let mut missing = 0u64;
     let mut sample = Vec::new();
-    for group in &manifest.groups {
-        let body = store.read(&group.object).await?;
-        let check = client.check_cold_objects(group.raft_group_id, body).await?;
+    let mut checks = futures_util::stream::iter(&manifest.groups)
+        .map(|group| async move {
+            let body = store.read(&group.object).await?;
+            client.check_cold_objects(group.raft_group_id, body).await
+        })
+        .buffered(GROUP_CONCURRENCY);
+    while let Some(check) = checks.try_next().await? {
         referenced = referenced.saturating_add(check.referenced_objects);
         missing = missing.saturating_add(check.missing_objects);
         let room = MISSING_COLD_OBJECT_SAMPLE.saturating_sub(sample.len());
@@ -738,13 +782,18 @@ pub async fn restore(
     let mut buckets = 0u64;
     let mut streams = 0u64;
     let mut imports = Vec::with_capacity(manifest.groups.len());
-    for group in &manifest.groups {
-        let body = store.read(&group.object).await?;
-        let imported = client.import_group(group.raft_group_id, body).await?;
+    let mut imported_groups = futures_util::stream::iter(&manifest.groups)
+        .map(|group| async move {
+            let body = store.read(&group.object).await?;
+            let imported = client.import_group(group.raft_group_id, body).await?;
+            Ok::<_, BackupError>((group.raft_group_id, imported))
+        })
+        .buffered(GROUP_CONCURRENCY);
+    while let Some((raft_group_id, imported)) = imported_groups.try_next().await? {
         buckets = buckets.saturating_add(imported.buckets);
         streams = streams.saturating_add(imported.streams);
         imports.push(RestoredGroup {
-            raft_group_id: group.raft_group_id,
+            raft_group_id,
             history: imported.history,
             already: imported.already,
         });
@@ -941,6 +990,84 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    /// A node that does not answer is passed over by default, since a
+    /// degraded cluster must stay possible to back up, and fails a backup
+    /// that requires every node: if it leads the group, what the others hold
+    /// may lack acknowledged writes. A cluster of backup format 5 is backed
+    /// up under its own format.
+    #[tokio::test]
+    async fn create_requires_every_node_only_when_asked() {
+        use axum::Json;
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+
+        let mut nodes = Vec::new();
+        for (id, answers) in [(1u64, true), (2, false)] {
+            let app = Router::new()
+                .route(
+                    "/__ursula/backup/info",
+                    get(|| async {
+                        Json(BackupInfo {
+                            format_version: RESTORED_OLDER_BACKUP_FORMAT,
+                            raft_group_count: 6,
+                        })
+                    }),
+                )
+                .route(
+                    "/__ursula/backup/group/{group}",
+                    get(move || async move {
+                        if !answers {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        format_bytes(RESTORED_OLDER_BACKUP_FORMAT, vec!["tenant-a".to_owned()])
+                            .into_response()
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            nodes.push(NodeInfo {
+                id,
+                admin_url: format!("http://{address}").parse().unwrap(),
+                host: address.to_string(),
+                http_url: None,
+                metrics_url: None,
+                client_url: None,
+            });
+        }
+        let client = |every_node| {
+            BackupClient::new(
+                MetricsClient::new(std::time::Duration::from_secs(1)).unwrap(),
+                nodes.clone(),
+            )
+            .unwrap()
+            .require_every_node(every_node)
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_in(dir.path()).await;
+
+        let manifest = create(&client(false), &store, 1).await.expect("create");
+        assert_eq!(manifest.format_version, RESTORED_OLDER_BACKUP_FORMAT);
+        let listed = manifest.groups.iter().map(|group| group.raft_group_id);
+        assert!(listed.eq(0..6), "{:?}", manifest.groups);
+        verify(&store).await.expect("the backup verifies");
+
+        let err = create(&client(true), &store, 1)
+            .await
+            .expect_err("a silent node fails the backup");
+        assert!(
+            matches!(err, BackupError::Status {
+                status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                ..
+            }),
+            "{err}"
+        );
     }
 
     /// E9: restore checks the target's format before the first import, so

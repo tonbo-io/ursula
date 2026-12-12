@@ -617,8 +617,11 @@ pub enum GroupInfraError {
         end: u64,
     },
     /// A compaction's input no longer matches the stream's cold index (a
-    /// concurrent change won). Nothing was proposed.
-    #[error("cold compaction input of stream '{stream_id}' no longer matches the cold index")]
+    /// concurrent change won), or state still holds some of its bytes.
+    /// Nothing was proposed.
+    #[error(
+        "cold compaction input of stream '{stream_id}' does not match its cold index and state"
+    )]
     ColdCompactionStale { stream_id: BucketStreamId },
     /// A forwarded leader RPC got no answer of the leader's group.
     #[error("forwarded {rpc} failed: {failure:?}")]
