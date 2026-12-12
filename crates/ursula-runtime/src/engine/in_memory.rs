@@ -1250,6 +1250,36 @@ impl InMemoryGroupEngine {
             .map_err(stream_response_error)
     }
 
+    /// Leader-side pre-check before a compaction of raw chunks replaces their
+    /// page entries: state must hold none of their bytes. Otherwise one entry
+    /// would cover bytes state still holds and bytes only that entry
+    /// describes, and the next flush or shared-ref compaction of the former
+    /// would clip it whole (bounded-state F19 step 1), leaving the latter in
+    /// no page. Nothing is lost by refusing: that same write removes the
+    /// input state still holds, and the others are merged later. Shared
+    /// inputs are state-held by definition, and apply matches them.
+    pub fn check_cold_compaction(
+        &self,
+        request: &CompactColdRequest,
+    ) -> Result<(), GroupEngineError> {
+        let (Some(first), Some(last)) = (request.old_chunks.first(), request.old_chunks.last())
+        else {
+            return Ok(());
+        };
+        if request.old_chunks.iter().any(|chunk| chunk.shared_object)
+            || self
+                .cold_index_repair_input(request.stream_id.clone())
+                .is_none_or(|state| state.pages_alone_describe(first.start_offset, last.end_offset))
+        {
+            return Ok(());
+        }
+        Err(GroupEngineError::Infra(
+            GroupInfraError::ColdCompactionStale {
+                stream_id: request.stream_id.clone(),
+            },
+        ))
+    }
+
     /// What applied state proves about up to `max_streams` streams after
     /// `after`, for cold-index page repair (bounded-state F19 step 2).
     pub fn cold_index_repair_inputs(
@@ -2112,6 +2142,7 @@ impl GroupEngine for InMemoryGroupEngine {
         placement: ShardPlacement,
     ) -> GroupCompactColdFuture<'a> {
         Box::pin(async move {
+            self.check_cold_compaction(&request)?;
             let mut index_rollback = None;
             if let Some(cold_store) = self.cold_store.as_ref() {
                 let index_compacted_chunk = || ColdOperation::IndexCompactedChunk {
