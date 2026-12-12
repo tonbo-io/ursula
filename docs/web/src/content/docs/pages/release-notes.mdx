@@ -3,6 +3,22 @@ title: Release notes
 description: Changes that affect clients and operators, newest first.
 ---
 
+## 0.11.11
+
+0.11.11 is a patch of 0.11 and interoperates with 0.11.0 through 0.11.10: format epoch 7, backup format 5, protocol line `11` and every storage, wire and protocol format are unchanged. Nodes, gateways and extensions of 0.11.0 through 0.11.11 run in one cluster and open, read and import the same streams. Upgrade a cluster in place with an ordinary rolling restart (`helm upgrade`), and the Python client by installing `sqlite-ursula` 0.11.11. Rolling back to any earlier 0.11 release is safe.
+
+### Server
+
+- **Cold compaction never merges an index entry over bytes that state still holds.** An index entry whose flush never committed covers bytes that the stream's state still holds, hot or in a packed or external ref. Merging it with a neighbour made one entry that the next flush or shared-ref compaction clipped whole, so the neighbour's bytes were left in no index page and could no longer be read. The leader now refuses such a compaction before it writes the page; the entry goes with the next write that clips it, and the compaction follows (#1017).
+
+### Python
+
+- **The `langgraph` extra installs `orjson`.** `langgraph-checkpoint-sqlite`'s store imports `orjson` without declaring it, so `pip install 'sqlite-ursula[langgraph]'` could leave an import that failed; the extra now requires `orjson>=3.10.1` (#1008).
+
+### Known issues
+
+The known issues of [0.11.0](#0110) are unchanged.
+
 ## 0.11.10
 
 0.11.10 is a patch of 0.11 and interoperates with 0.11.0 through 0.11.9: format epoch 7, backup format 5, protocol line `11` and every storage, wire and protocol format are unchanged, and the server, the gateway and `ursulactl` change only their version. Nodes, gateways and extensions of 0.11.0 through 0.11.10 run in one cluster and open, read and import the same streams. Upgrade a cluster in place with an ordinary rolling restart (`helm upgrade`), and the SQLite client by installing `@tonbo/sqlite-ursula` 0.11.10. Rolling back to any earlier 0.11 release is safe.
