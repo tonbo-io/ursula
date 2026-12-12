@@ -12168,7 +12168,9 @@ async fn backup_cold_check_names_cold_objects_the_target_lacks() {
 /// byte, so reads of the restored stream pass until its first flush: the
 /// flush clips the one entry that also held older bytes, and those are lost.
 /// The cold check refuses that page before anything is imported. A source
-/// that only flushed, with its compaction off, leaves a page that fits.
+/// that only flushed, with its compaction off, leaves a page that fits, also
+/// when the stream grew. The restored cluster's own compaction must not then
+/// merge the copied entry of bytes it still holds into an older one.
 #[tokio::test]
 async fn backup_cold_check_refuses_a_page_compacted_after_the_backup() {
     for compacted in [true, false] {
@@ -12177,19 +12179,17 @@ async fn backup_cold_check_refuses_a_page_compacted_after_the_backup() {
         let runtime = cold_runtime(Some(cold_store.clone()));
         let source = router(runtime.clone());
         let flush = "/__ursula/flush-cold/tenant-a/cold?min_hot_bytes=4&max_bytes=4";
-        let response = http_put(
-            &source,
-            "/tenant-a/cold",
-            &[(CONTENT_TYPE.as_str(), "text/plain")],
-            Body::from("abcdefgh"),
-        )
-        .await;
+        let text = [(CONTENT_TYPE.as_str(), "text/plain")];
+        let response = http_put(&source, "/tenant-a/cold", &text, Body::from("abcdefgh")).await;
         assert_eq!(response.status(), StatusCode::CREATED);
         let response = http_post(&source, flush, &[], Body::empty()).await;
         assert_eq!(response.status(), StatusCode::OK);
         // The backup: "abcd" is cold, "efgh" still hot.
         let export = body_bytes(http_get(&source, "/__ursula/backup/group/0").await).await;
-        let response = http_post(&source, flush, &[], Body::empty()).await;
+        let response = http_post(&source, "/tenant-a/cold", &text, Body::from("ij")).await;
+        assert!(response.status().is_success(), "{}", response.status());
+        let grown = "/__ursula/flush-cold/tenant-a/cold?min_hot_bytes=6&max_bytes=6";
+        let response = http_post(&source, grown, &[], Body::empty()).await;
         assert_eq!(response.status(), StatusCode::OK);
         if compacted {
             let merged = runtime
@@ -12199,7 +12199,8 @@ async fn backup_cold_check_refuses_a_page_compacted_after_the_backup() {
             assert_eq!(merged, 1);
         }
 
-        let target = cold_runtime_router(Some(cold_store));
+        let restored = cold_runtime(Some(cold_store));
+        let target = router(restored.clone());
         let check = http_post(
             &target,
             "/__ursula/backup/group/0/cold-check",
@@ -12229,14 +12230,28 @@ async fn backup_cold_check_refuses_a_page_compacted_after_the_backup() {
         assert_eq!(response.status(), StatusCode::OK);
         let response = http_get(&target, "/tenant-a/cold?offset=0").await;
         assert_eq!(body_bytes(response).await, "abcdefgh");
+        restored.repair_cold_index_all_groups_once(16).await;
+        let merged = restored
+            .compact_cold_once(8, 16, 1, 60_000)
+            .await
+            .expect("compact");
+        assert_eq!(merged, 0, "state still holds an input's bytes");
         let response = http_post(&target, flush, &[], Body::empty()).await;
         assert_eq!(response.status(), StatusCode::OK);
         let response = http_get(&target, "/tenant-a/cold?offset=0").await;
         if compacted {
             assert!(!response.status().is_success(), "{}", response.status());
-        } else {
-            assert_eq!(body_bytes(response).await, "abcdefgh");
+            continue;
         }
+        assert_eq!(body_bytes(response).await, "abcdefgh");
+        // Once the bytes are cold, the compaction goes on.
+        let merged = restored
+            .compact_cold_once(8, 16, 1, 60_000)
+            .await
+            .expect("compact");
+        assert_eq!(merged, 1);
+        let response = http_get(&target, "/tenant-a/cold?offset=0").await;
+        assert_eq!(body_bytes(response).await, "abcdefgh");
     }
 }
 
