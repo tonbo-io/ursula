@@ -10,17 +10,17 @@ description: Changes that affect clients and operators, newest first.
 ### Server
 
 - **Cold compaction never merges an index entry over bytes that state still holds.** An index entry whose flush never committed, or one in a page copied after a backup, covers bytes the stream's state still holds. Merging it with a neighbour made one entry that the next flush or shared-ref compaction clipped whole, and the neighbour's bytes were left in no index page. The leader now refuses such a compaction before it writes the page; the entry goes with the next write that clips it, and the compaction follows (#1016).
-- **A restore checks that the copied cold-index pages belong to the backup.** Before the first import, the target's cold check (`POST /__ursula/backup/group/{group}/cold-check`) also refuses an index entry that covers bytes the snapshot holds itself together with bytes only the page describes, or bytes past the snapshot's tail, and an object the snapshot's deletion queue would delete although the restored streams read it. A group that already holds this backup answers with both counts at zero, so an interrupted restore runs again without a new copy (#1016).
+- **A restore checks that the copied cold-index pages belong to the backup.** Before the first import, the target's cold check (`POST /__ursula/backup/group/{group}/cold-check`) also refuses an index entry that covers bytes the snapshot holds itself together with bytes only the page describes, or bytes past the snapshot's tail, and an object the snapshot's deletion queue would delete although the restored streams read it. A group that already holds this backup answers with both counts at zero, so an interrupted restore runs again without a new copy. A page that does not fit the backup is answered with `409`. These checks run on the target's nodes, so against 0.12.0 or 0.12.1 nodes `--check-only` checks only that the objects are there. [Copying cold objects](/docs/operations#copying-cold-objects) gives the procedure that leaves the source running with its compaction off (#1016).
 
 ### `ursulactl`
 
-- **`restore --check-only`** runs every check of `restore` and imports nothing, so a copy of the cold objects can be repeated until it passes. `restore` asks the next node when one refuses or answers only in part (#1016).
+- **`restore --check-only`** runs every check of `restore` and imports nothing, so a copy of the cold objects can be repeated until it passes. The cold check also asks the next node when one answers only in part, so a replica that applied the import can answer (#1016).
 - **`backup-create` backs up a cluster of backup format 5**, as 0.9 through 0.11 write, so one `ursulactl` moves data from 0.11 to 0.12; the manifest then names format 5 (#1016).
-- **`backup-create` passes over a node that does not answer**, so a cluster with a node down can still be backed up; if that node leads a group, the backup may lack its newest acknowledged writes. `--require-every-node` fails the backup instead: set it for the last backup of a cluster you are replacing (#1016).
+- **`backup-create --require-every-node`** fails the backup when a node does not answer. Without it, as before, such a node is passed over, so a cluster with a node down can still be backed up, and if that node leads a group the backup may lack its newest acknowledged writes. Set it for the last backup of a cluster you are replacing (#1016).
 
 ### Known issues
 
-The known issues of [0.12.0](#0120) are unchanged.
+The known issues of [0.12.1](#0121) are unchanged.
 
 ## 0.12.1
 
