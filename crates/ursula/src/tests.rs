@@ -12062,15 +12062,17 @@ async fn backup_import_refuses_groups_of_another_backup_format() {
     }
 }
 
-fn cold_runtime_router(cold_store: Option<ColdStoreHandle>) -> Router {
-    router(
-        ShardRuntime::spawn_with_engine_factory_and_cold_store(
-            RuntimeConfig::new(1, 1),
-            InMemoryGroupEngineFactory::with_cold_store(cold_store.clone()),
-            cold_store,
-        )
-        .expect("runtime"),
+fn cold_runtime(cold_store: Option<ColdStoreHandle>) -> ShardRuntime {
+    ShardRuntime::spawn_with_engine_factory_and_cold_store(
+        RuntimeConfig::new(1, 1),
+        InMemoryGroupEngineFactory::with_cold_store(cold_store.clone()),
+        cold_store,
     )
+    .expect("runtime")
+}
+
+fn cold_runtime_router(cold_store: Option<ColdStoreHandle>) -> Router {
+    router(cold_runtime(cold_store))
 }
 
 async fn backup_cold_check(app: &Router, body: &Bytes) -> ursula_proto::admin::BackupColdCheck {
@@ -12159,6 +12161,83 @@ async fn backup_cold_check_names_cold_objects_the_target_lacks() {
     let partial = backup_cold_check(&source, &export).await;
     assert_eq!(partial.missing_objects, 1, "{partial:?}");
     assert_eq!(partial.missing_sample, vec![lost]);
+}
+
+/// A source cluster that keeps running after its backup rewrites the index
+/// pages the restored cluster needs. The copy of such a page covers every
+/// byte, so reads of the restored stream pass until its first flush: the
+/// flush clips the one entry that also held older bytes, and those are lost.
+/// The cold check refuses that page before anything is imported. A source
+/// that only flushed, with its compaction off, leaves a page that fits.
+#[tokio::test]
+async fn backup_cold_check_refuses_a_page_compacted_after_the_backup() {
+    for compacted in [true, false] {
+        // One store stands for the source's and its copy.
+        let cold_store: ColdStoreHandle = Arc::new(ColdStore::memory().expect("memory cold store"));
+        let runtime = cold_runtime(Some(cold_store.clone()));
+        let source = router(runtime.clone());
+        let flush = "/__ursula/flush-cold/tenant-a/cold?min_hot_bytes=4&max_bytes=4";
+        let response = http_put(
+            &source,
+            "/tenant-a/cold",
+            &[(CONTENT_TYPE.as_str(), "text/plain")],
+            Body::from("abcdefgh"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let response = http_post(&source, flush, &[], Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // The backup: "abcd" is cold, "efgh" still hot.
+        let export = body_bytes(http_get(&source, "/__ursula/backup/group/0").await).await;
+        let response = http_post(&source, flush, &[], Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        if compacted {
+            let merged = runtime
+                .compact_cold_once(8, 16, 1, 60_000)
+                .await
+                .expect("compact");
+            assert_eq!(merged, 1);
+        }
+
+        let target = cold_runtime_router(Some(cold_store));
+        let check = http_post(
+            &target,
+            "/__ursula/backup/group/0/cold-check",
+            &[(CONTENT_TYPE.as_str(), "application/x-msgpack")],
+            Body::from(export.clone()),
+        )
+        .await;
+        let expected = if compacted {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(check.status(), expected);
+
+        // What the refusal prevents.
+        let digest = blake3::hash(&export).to_hex().to_string();
+        let response = http_post(
+            &target,
+            "/__ursula/backup/group/0/import",
+            &[
+                (CONTENT_TYPE.as_str(), "application/x-msgpack"),
+                ("x-ursula-backup-blake3", digest.as_str()),
+            ],
+            Body::from(export),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = http_get(&target, "/tenant-a/cold?offset=0").await;
+        assert_eq!(body_bytes(response).await, "abcdefgh");
+        let response = http_post(&target, flush, &[], Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = http_get(&target, "/tenant-a/cold?offset=0").await;
+        if compacted {
+            assert!(!response.status().is_success(), "{}", response.status());
+        } else {
+            assert_eq!(body_bytes(response).await, "abcdefgh");
+        }
+    }
 }
 
 // #136: the full recovery drill against the HTTP surface. Build a cluster,
