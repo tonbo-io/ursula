@@ -795,8 +795,9 @@ For MinIO or another S3-compatible store, add `--endpoint-url`. The copy must ma
 2. Copy the cold-index pages (every key with `/cold-index/` in it), after the backup. Each copy takes the pages again, since a flush rewrites them in place.
 3. Copy the other objects.
 4. Check with `ursulactl restore --check-only`; while it refuses, go back to step 1.
+5. Restore with `ursulactl restore`. From the first import on, copy no cold-index page again: the target may have rewritten it, and an old copy over it loses data. A restore that stops half way runs again without a new copy.
 
-A source without compaction still flushes, which is harmless: a flush only adds entries for bytes the backup holds itself. Otherwise, stop the source's nodes once the backup verifies, then copy. `restore` checks that the copy is complete and that every page fits the backup, and imports nothing if not.
+A source without compaction still flushes, which is harmless: a flush only adds entries for bytes the backup holds itself or for bytes past its tail. Otherwise, stop the source's nodes once the backup verifies, then copy. `restore` checks that the copy is complete and that every page fits the backup, and imports nothing if not.
 
 Never point two clusters at one prefix, and never point a new cluster at the source's prefix in place. After a restore both clusters hold the same streams under the same keys, but each one deletes cold objects by its own state alone: the cold GC after a delete, a retention advance or a compaction, the orphan sweep for unreferenced objects older than a day, and each node's snapshot GC of its own directory under `snapshots/`. Two clusters on one prefix delete objects the other still reads. A copy also leaves the source cluster and its prefix as they were, so the source stays a way back until clients switch.
 

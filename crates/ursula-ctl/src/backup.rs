@@ -800,6 +800,8 @@ async fn check_target(
         let room = MISSING_COLD_OBJECT_SAMPLE.saturating_sub(sample.len());
         sample.extend(check.missing_sample.into_iter().take(room));
     }
+    // The stream borrows the manifest until it is dropped.
+    drop(checks);
     if missing > 0 {
         return Err(BackupError::ColdObjectsMissing {
             missing,
