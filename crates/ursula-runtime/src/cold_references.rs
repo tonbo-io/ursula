@@ -9,14 +9,22 @@
 //! objects holding published snapshot bodies. The ranges come from the
 //! production read planner over each stream's whole retained range, so the
 //! check follows the same rules a read does.
+//!
+//! Pages are rewritten in place, so a copied page can be newer or older than
+//! the backup, and then every read passes and bytes are lost later. The check
+//! therefore also holds each page against the state ([`ColdPageMismatch`]).
 
 use std::collections::BTreeSet;
 use std::io;
+use std::ops::Range;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
 use futures_util::TryStreamExt;
 use ursula_shard::BucketStreamId;
+use ursula_stream::ColdGcTarget;
+use ursula_stream::ObjectPayloadRef;
+use ursula_stream::StreamReadPlan;
 use ursula_stream::StreamReadSegment;
 use ursula_stream::StreamResponse;
 use ursula_stream::StreamSnapshot;
@@ -76,6 +84,75 @@ pub enum ColdReferenceError {
     },
 }
 
+/// Why a page that covers every byte it should does not belong to the
+/// snapshot. It is the source of a [`ColdReferenceError::ColdStore`] of kind
+/// [`io::ErrorKind::InvalidData`]: the store and the snapshot were copied at
+/// different moments, and only another backup or copy helps.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+enum ColdPageMismatch {
+    /// The source flushed and compacted after the backup: one entry now holds
+    /// bytes the snapshot holds itself together with bytes only this page
+    /// describes. The restored group's next flush of the former clips the
+    /// whole entry (bounded-state F19), and the latter are in no page.
+    #[error(
+        "its entry [{start}, {end}) also covers bytes the snapshot holds itself, so page and \
+         snapshot are of different moments"
+    )]
+    EntryCrossesState { start: u64, end: u64 },
+    /// The source compacted between the page copy and the backup: the
+    /// snapshot's GC queue deletes an object the restored streams read.
+    #[error("the snapshot reads this object and also queues it for deletion")]
+    QueuedForDeletion,
+}
+
+impl ColdPageMismatch {
+    fn at(self, key: String) -> ColdReferenceError {
+        ColdReferenceError::ColdStore {
+            key,
+            source: io::Error::new(io::ErrorKind::InvalidData, self),
+        }
+    }
+}
+
+/// The ranges of `plan` that the stream's state does not hold, neither hot
+/// nor by a reference of its own, so only cold-index pages describe them.
+/// Ranges that meet at a page boundary are one.
+fn page_only_ranges(plan: &StreamReadPlan) -> Vec<Range<u64>> {
+    let mut ranges = Vec::<Range<u64>>::new();
+    for segment in &plan.segments {
+        let StreamReadSegment::ColdIndex(segment) = segment else {
+            continue;
+        };
+        let start = segment.read_start_offset;
+        let end = start.saturating_add(u64::try_from(segment.len).unwrap_or(u64::MAX));
+        match ranges.last_mut() {
+            Some(last) if last.end == start => last.end = end,
+            _ => ranges.push(start..end),
+        }
+    }
+    ranges
+}
+
+/// Refuses an entry that also covers bytes the state holds, or bytes past the
+/// snapshot's tail. Bytes below `retained` are gone and do not count.
+fn check_entry(
+    entry: &ObjectPayloadRef,
+    retained: u64,
+    page_only: &[Range<u64>],
+) -> Result<(), ColdPageMismatch> {
+    let start = entry.start_offset.max(retained);
+    if page_only
+        .iter()
+        .any(|range| range.start <= start && entry.end_offset <= range.end)
+    {
+        return Ok(());
+    }
+    Err(ColdPageMismatch::EntryCrossesState {
+        start: entry.start_offset,
+        end: entry.end_offset,
+    })
+}
+
 fn plan_refusal(response: &StreamResponse) -> String {
     match response {
         StreamResponse::Error { code, message, .. } => format!("{code:?}: {message}"),
@@ -83,7 +160,8 @@ fn plan_refusal(response: &StreamResponse) -> String {
     }
 }
 
-/// Checks that `cold_store` holds every cold object `snapshot` references.
+/// Checks that `cold_store` holds every cold object `snapshot` references,
+/// and that its index pages belong to this snapshot ([`ColdPageMismatch`]).
 /// Without a cold store, every reference is missing.
 pub async fn check_cold_references(
     cold_store: Option<&ColdStoreHandle>,
@@ -101,6 +179,17 @@ pub async fn check_cold_references(
             objects.insert(object.s3_path.clone());
         }
     }
+    let queued = snapshot
+        .pending_cold_gc
+        .iter()
+        .flat_map(|entry| match &entry.target {
+            ColdGcTarget::Paths(paths) => paths.as_slice(),
+            // A removed stream. One that has its name again has another
+            // generation, which the GC leaves alone (F14g).
+            ColdGcTarget::Stream(_) => &[],
+        })
+        .cloned()
+        .collect::<BTreeSet<_>>();
     let machine = StreamStateMachine::restore(snapshot)?;
 
     let pages = cold_store.map(|cold_store| {
@@ -129,6 +218,7 @@ pub async fn check_cold_references(
                 stream_id: stream_id.clone(),
                 response: Box::new(response),
             })?;
+        let page_only = page_only_ranges(&plan);
         for segment in plan.segments {
             match segment {
                 StreamReadSegment::Hot(_) => {}
@@ -151,7 +241,11 @@ pub async fn check_cold_references(
                     };
                     match pages.object_segments_for_read(stream_id, &segment).await {
                         Ok(page_objects) => {
-                            objects.extend(page_objects.into_iter().map(|object| object.s3_path));
+                            for entry in page_objects {
+                                check_entry(&entry, retained, &page_only)
+                                    .map_err(|mismatch| mismatch.at(path.clone()))?;
+                                objects.insert(entry.s3_path);
+                            }
                         }
                         Err(err) if err.kind() == io::ErrorKind::NotFound => {
                             if new_page {
@@ -165,6 +259,9 @@ pub async fn check_cold_references(
                 }
             }
         }
+    }
+    if let Some(key) = objects.intersection(&queued).next() {
+        return Err(ColdPageMismatch::QueuedForDeletion.at(key.clone()));
     }
     report.referenced =
         u64::try_from(page_keys.len().saturating_add(objects.len())).unwrap_or(u64::MAX);

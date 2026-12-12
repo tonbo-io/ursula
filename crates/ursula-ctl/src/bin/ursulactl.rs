@@ -69,7 +69,7 @@ enum Command {
     BackupVerify(BackupLocationArgs),
     /// Restore a verified backup into a fresh, empty cluster with the same
     /// raft group count.
-    Restore(BackupCreateArgs),
+    Restore(RestoreArgs),
     /// Accept the unsynced loss of one stalled group, the meta group or a
     /// data group: plan it from every reachable replica, send the plan to
     /// its leader first and then to the other members, and wait until its
@@ -354,8 +354,24 @@ struct BackupCreateArgs {
     /// the current wall clock.
     #[arg(long)]
     created_unix_ms: Option<u64>,
+    /// Fail when a node does not answer one group's export, instead of
+    /// keeping the freshest answer of the others. Set it for the last backup
+    /// of a cluster that is being replaced: without the leader's answer the
+    /// backup may lack the newest acknowledged writes. `restore` ignores it.
+    #[arg(long)]
+    require_every_node: bool,
     #[arg(long, default_value_t = 30)]
     http_timeout_secs: u64,
+}
+
+#[derive(Args, Debug)]
+struct RestoreArgs {
+    #[command(flatten)]
+    backup: BackupCreateArgs,
+    /// Run every check and import nothing. Repeat the copy of the cold
+    /// objects until it passes; after the first import, copy no page again.
+    #[arg(long)]
+    check_only: bool,
 }
 
 #[derive(Args, Debug)]
@@ -576,7 +592,8 @@ fn wall_clock_unix_ms() -> u64 {
 
 async fn run_backup_create_subcommand(args: BackupCreateArgs) -> Result<()> {
     let nodes = load_nodes(&args.config).await?;
-    let client = backup_client(&nodes, args.http_timeout_secs)?;
+    let client =
+        backup_client(&nodes, args.http_timeout_secs)?.require_every_node(args.require_every_node);
     let store = backup::BackupStore::open(&args.location)?;
     let created_unix_ms = args.created_unix_ms.unwrap_or_else(wall_clock_unix_ms);
     let manifest = backup::create(&client, &store, created_unix_ms).await?;
@@ -603,10 +620,18 @@ async fn run_backup_verify_subcommand(args: BackupLocationArgs) -> Result<()> {
     Ok(())
 }
 
-async fn run_restore_subcommand(args: BackupCreateArgs) -> Result<()> {
-    let nodes = load_nodes(&args.config).await?;
-    let client = backup_client(&nodes, args.http_timeout_secs)?;
-    let store = backup::BackupStore::open(&args.location)?;
+async fn run_restore_subcommand(args: RestoreArgs) -> Result<()> {
+    let nodes = load_nodes(&args.backup.config).await?;
+    let client = backup_client(&nodes, args.backup.http_timeout_secs)?;
+    let store = backup::BackupStore::open(&args.backup.location)?;
+    if args.check_only {
+        let check = backup::check_restore(&client, &store).await?;
+        println!(
+            "restore check passed: {} groups, {} cold objects present; nothing imported",
+            check.groups, check.cold_objects
+        );
+        return Ok(());
+    }
     let report = backup::restore(&client, &store).await?;
     println!(
         "restore complete: {} groups ({} imported by an earlier run), {} buckets, {} streams, \

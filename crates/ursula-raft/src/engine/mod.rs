@@ -2833,6 +2833,13 @@ impl GroupEngine for RaftGroupEngine {
         Box::pin(async move {
             self.require_local_leader_for_read("cold_compaction")
                 .await?;
+            // As for a flush, the group actor runs this check, the page write
+            // and the proposal one at a time with every other page writer.
+            let check = request.clone();
+            self.with_state_machine(move |state_machine| {
+                Box::pin(async move { state_machine.engine.check_cold_compaction(&check) })
+            })
+            .await??;
             let mut index_rollback = None;
             if let Some(cold_store) = self.cold_store.as_ref() {
                 let generation = self

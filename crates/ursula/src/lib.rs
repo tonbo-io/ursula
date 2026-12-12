@@ -2907,6 +2907,11 @@ pub(crate) async fn import_backup_group(
 /// references, not the objects, so `ursulactl restore` asks this for every
 /// group before its first import. Any node answers: they share one cold
 /// store.
+///
+/// A group that already holds this backup passes with nothing left to
+/// check: an interrupted restore runs again, and the group may have
+/// compacted or deleted the backup's objects since its import. Only a
+/// replica that applied the import can say so.
 pub(crate) async fn check_backup_group_cold_objects(
     State(state): State<HttpState>,
     Path(raft_group_id): Path<u64>,
@@ -2916,6 +2921,26 @@ pub(crate) async fn check_backup_group_cold_objects(
         Ok(decoded) => decoded,
         Err(response) => return *response,
     };
+    let digest = *blake3::hash(&body).as_bytes();
+    // A node that cannot read the group checks the store as before, which
+    // at worst refuses; the caller then asks another node.
+    if let Ok(applied) = state.runtime.snapshot_group(raft_group_id).await
+        && applied
+            .stream_snapshot
+            .history
+            .is_some_and(|event| event.imported == Some(digest))
+    {
+        return (
+            StatusCode::OK,
+            axum::Json(ursula_proto::admin::BackupColdCheck {
+                raft_group_id: raft_group_id.0,
+                referenced_objects: 0,
+                missing_objects: 0,
+                missing_sample: Vec::new(),
+            }),
+        )
+            .into_response();
+    }
     let cold_store = state.runtime.cold_store();
     match ursula_runtime::check_cold_references(cold_store.as_ref(), snapshot).await {
         Ok(report) => (
@@ -2936,6 +2961,13 @@ fn cold_reference_error_response(err: &ursula_runtime::ColdReferenceError) -> Re
     let status = match err {
         ursula_runtime::ColdReferenceError::InvalidSnapshot(_)
         | ursula_runtime::ColdReferenceError::Unplannable { .. } => StatusCode::BAD_REQUEST,
+        // What the store holds contradicts the snapshot: asking again cannot
+        // help, another backup or copy can.
+        ursula_runtime::ColdReferenceError::ColdStore { source, .. }
+            if source.kind() == std::io::ErrorKind::InvalidData =>
+        {
+            StatusCode::CONFLICT
+        }
         ursula_runtime::ColdReferenceError::ColdStore { .. } => StatusCode::SERVICE_UNAVAILABLE,
     };
     let message = std::iter::successors(Some(err as &(dyn std::error::Error + 'static)), |error| {
