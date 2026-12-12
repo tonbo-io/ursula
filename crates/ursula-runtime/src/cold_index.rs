@@ -1302,6 +1302,27 @@ pub struct ColdIndexRepairInput {
     pub state_refs: Vec<ObjectPayloadRef>,
 }
 
+impl ColdIndexRepairInput {
+    /// Whether only cold-index pages describe any of `[start, end)`: none of
+    /// it is hot, named by a reference in state, or beyond the tail.
+    ///
+    /// A page entry says nothing about this. A flush writes its entry before
+    /// it proposes, so an entry whose flush never committed stays beside
+    /// committed ones while state still holds its bytes, and so does one in a
+    /// page that was copied after the backup a group was restored from.
+    pub(crate) fn pages_alone_describe(&self, start: u64, end: u64) -> bool {
+        end <= self.tail_offset
+            && !self
+                .hot_ranges
+                .iter()
+                .any(|(hot_start, hot_end)| ranges_overlap(start, end, *hot_start, *hot_end))
+            && !self
+                .state_refs
+                .iter()
+                .any(|object| ranges_overlap(start, end, object.start_offset, object.end_offset))
+    }
+}
+
 /// Counts from one repair pass. `pages_rewritten` pages changed; every
 /// dropped entry is counted once, under the first rule that dropped it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
