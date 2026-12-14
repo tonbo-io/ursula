@@ -9,8 +9,8 @@ description: Changes that affect clients and operators, newest first.
 
 ### `@tonbo/sqlite-ursula` and `sqlite-ursula`
 
-- **A database folder that a 0.11 client was started on once keeps every commit, if 0.12.3 is the next to open it.** A 0.11 client started on a folder of 0.12 is refused by the server, but only after it applied the commits of the local log to the database file. A 0.12 client that opened the folder next did not see that: it later fetched the older snapshot's copy of those pages over the commits, or left them out of the next snapshot it published. 0.12.3 reads those commits back from the local log when it opens the folder, before it fetches a page or publishes a snapshot (#1021). Two cases are not covered. Do not use the folder again after either, open the database with an empty `dir`, which rebuilds it from the stream, and keep the old folder: commits that the stream had not acknowledged are only there.
-  - 0.12.0, 0.12.1 or 0.12.2 opened the folder after 0.11 did. Old pages may then be in the file already. If that release also published a snapshot, the stream may lack the commits too.
+- **A database folder that a 0.11 client was started on once keeps every commit, if 0.12.3 is the next to open it.** A 0.11 client started on a folder of 0.12 is refused by the server, but only after it applied the commits of the local log to the database file. A 0.12 client that opened the folder next did not see that: it later fetched the older snapshot's copy of those pages over the commits, or left them out of the next snapshot it published. 0.12.3 reads those commits back from the local log when it opens the folder, before it fetches a page or publishes a snapshot (#1021). Two cases are not covered. Do not use the folder again after either, open the database with an empty `dir`, which rebuilds it from the stream, and keep the old folder: it may hold the only copy of some commits, those the stream had not acknowledged and, in the first case, others.
+  - 0.12.0, 0.12.1 or 0.12.2 opened the folder after 0.11 did. Old pages may then be in the file already. If that release then wrote to the database or published a snapshot, the stream may lack commits too, also ones it had acknowledged, because a write sends whole pages.
   - 0.11 was started while the server was out of reach. It then opened the database on those files.
 - **A refused server line names the package to install.** The message of `protocol_mismatch` gives the install commands of the 0.11 packages for a 0.11 server, for Node.js and for Python (#1021).
 
@@ -18,7 +18,7 @@ description: Changes that affect clients and operators, newest first.
 
 The known issues of [0.12.2](#0122) are unchanged. One more was found in it and remains:
 
-- **The rest of a large database arrives slowly.** An open does not download the database, and its other pages arrive in the background afterwards, one 256 KiB request at a time: with 30 ms for each object read, about two minutes for 900 MiB where a 0.11 client took about 12 seconds to download it whole. Until its page is there, a statement waits for it.
+- **The rest of a large database arrives slowly.** An open does not download the database, and its other pages arrive in the background afterwards, at most two 256 KiB requests at a time: with 30 ms for each object read, about two minutes for 900 MiB where a 0.11 client took about 12 seconds to download it whole. Until its page is there, a statement waits for it.
 
 ## 0.12.2
 
