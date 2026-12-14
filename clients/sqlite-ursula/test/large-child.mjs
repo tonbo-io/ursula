@@ -20,7 +20,12 @@
 //   bounds between status polls: a commit can hide the crossing, and the published log count and
 //   offset are not updated atomically. `during` counts only small commits followed by a poll that
 //   still sees the old offset; a publish with no observed crossing has no such samples.
-import { randomBytes } from "node:crypto";
+// - `owner` goes on with two more publishes in the same open: `again` after the same churn, which
+//   shows what only the first publish of an open costs, and `scattered` after commits that rewrite
+//   SCATTERED_ROWS rows at random each, the worst case for what one snapshot uploads. Each reports
+//   the objects and bytes in MinIO before and after it (null on AWS).
+import { execFileSync } from "node:child_process";
+import { randomBytes, randomInt } from "node:crypto";
 import { readFileSync, rmSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import * as zlib from "node:zlib";
@@ -33,6 +38,7 @@ const ROW_BYTES = 4000;
 const RANDOM_BYTES = 1000;
 const CHURN_BYTES = 3.5 * (1 << 20);
 const SMALL_COMMITS = 200;
+const SCATTERED_ROWS = 256;
 const since = (t) => Math.round((performance.now() - t) * 100) / 100;
 const pct = (xs, p) => {
 	const s = [...xs].sort((a, b) => a - b);
@@ -102,6 +108,22 @@ async function commit(db, sql, ...params) {
 	return { local, synced: since(t) };
 }
 
+/** The objects and bytes the cold store holds, in MinIO mode. */
+function stored() {
+	const endpoint = process.env.URSULA_S3_ENDPOINT;
+	if (!endpoint) return null;
+	const env = { ...process.env, AWS_ACCESS_KEY_ID: process.env.URSULA_S3_ACCESS_KEY, AWS_SECRET_ACCESS_KEY: process.env.URSULA_S3_SECRET_KEY, AWS_DEFAULT_REGION: "us-east-1" };
+	const aws = (...a) => execFileSync("aws", ["--endpoint-url", endpoint, "s3", "ls", ...a], { env, encoding: "utf8", maxBuffer: 1 << 28 });
+	const total = { objects: 0, bytes: 0 };
+	for (const line of aws().split("\n").filter(Boolean)) {
+		for (const object of aws("--recursive", `s3://${line.split(/\s+/).at(-1)}`).split("\n").filter(Boolean)) {
+			total.objects += 1;
+			total.bytes += Number(object.trim().split(/\s+/)[2]);
+		}
+	}
+	return total;
+}
+
 async function owner() {
 	const db = await cold(true);
 	const local = [];
@@ -112,6 +134,26 @@ async function owner() {
 		synced.push(c.synced);
 	}
 	say({ event: "small", local: summary(local), synced: summary(synced) });
+	const churned = () => commit(db, "UPDATE churn SET b = ? WHERE i = 1", randomBytes(CHURN_BYTES));
+	const first = await untilPublished(db, churned);
+	say({ event: "due", ...first.due });
+	say({ event: "published", ...first.published });
+	while (db.status().fill.absent_pages > 0) await new Promise((r) => setTimeout(r, 100));
+	const rows = db.prepare("SELECT max(i) AS n FROM blobs").get().n;
+	const scatter = () => {
+		const ids = Array.from({ length: SCATTERED_ROWS }, () => randomInt(1, rows + 1));
+		return commit(db, `UPDATE blobs SET b = randomblob(${RANDOM_BYTES}) || zeroblob(${ROW_BYTES - RANDOM_BYTES}) WHERE i IN (${ids.join(",")})`);
+	};
+	for (const [event, write] of [["again", churned], ["scattered", scatter]]) {
+		const before = stored();
+		const publish = await untilPublished(db, write);
+		say({ event, ...publish, stored: { before, after: stored() } });
+	}
+	db.close();
+}
+
+/** Commits with `write` until a snapshot is due, then small commits until it is published. */
+async function untilPublished(db, write) {
 	const before = db.status().snapshot;
 	const churn = [];
 	const during = [];
@@ -158,7 +200,7 @@ async function owner() {
 		if (due === null && status.log_bytes <= status.due_bytes) {
 			notDue = started;
 			if (churn.length > 10_000) throw new Error(`no snapshot due after ${churn.length} churn commits: ${JSON.stringify(status)}`);
-			churn.push((await commit(db, "UPDATE churn SET b = ? WHERE i = 1", randomBytes(CHURN_BYTES))).synced);
+			churn.push((await write()).synced);
 			continue;
 		}
 		if (due === null) {
@@ -170,9 +212,10 @@ async function owner() {
 	// No observed crossing means it lies somewhere after the last below-threshold poll and before
 	// the changed offset. Do not invent an instant or latency samples for that unobserved window.
 	const crossing = due ?? { min: notDue, max: published, status: null };
-	say({ event: "due", ms: null, ms_bounds: { min: crossing.min, max: crossing.max }, observed: due !== null, commits: churn.length, synced: summary(churn), status: crossing.status });
-	say({ event: "published", ms: null, ms_bounds: { min: Math.max(0, unpublished - crossing.max), max: published - crossing.min }, during: summary(during), status });
-	db.close();
+	return {
+		due: { ms: null, ms_bounds: { min: crossing.min, max: crossing.max }, observed: due !== null, commits: churn.length, synced: summary(churn), status: crossing.status },
+		published: { ms: null, ms_bounds: { min: Math.max(0, unpublished - crossing.max), max: published - crossing.min }, during: summary(during), status },
+	};
 }
 
 try {

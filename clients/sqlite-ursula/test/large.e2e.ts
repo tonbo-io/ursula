@@ -56,6 +56,12 @@ const p = (s: unknown): string => {
 	const { n, p50, p99 } = s as { n: number; p50: number | null; p99: number | null };
 	return n === 0 ? "not observed (0 samples)" : `${p50} / ${p99} ms (${n} samples)`;
 };
+/** A later publish: its bounds, the commits that made it due and what the cold store gained. */
+const later = (event: Record<string, unknown>): string => {
+	const { due, published, stored } = event as { due: Record<string, unknown>; published: Record<string, unknown>; stored: Record<"before" | "after", { objects: number; bytes: number } | null> };
+	const gain = stored.before && stored.after ? `, cold store ${mib(stored.before.bytes)} in ${stored.before.objects} objects to ${mib(stored.after.bytes)} in ${stored.after.objects}` : "";
+	return `${bounds(published)} after ${due.commits} commits, small commit meanwhile ${p(published.during)}${gain}`;
+};
 const bounds = (event: Record<string, unknown>): string => {
 	const { min, max } = event.ms_bounds as { min: number; max: number };
 	return `${Math.floor(min)}–${Math.ceil(max)} ms`;
@@ -83,7 +89,7 @@ describe.runIf(sizes.length > 0 && !onModel())("a large database on a real Ursul
 					rmSync(fillDir, { recursive: true, force: true });
 					const ownerDir = freshDir();
 					const ownerEvents = await run(s.url, ownerDir, ["owner"]);
-					const owner = { opened: ownerEvents("opened"), small: ownerEvents("small"), due: ownerEvents("due"), published: ownerEvents("published") };
+					const owner = { opened: ownerEvents("opened"), small: ownerEvents("small"), due: ownerEvents("due"), published: ownerEvents("published"), again: ownerEvents("again"), scattered: ownerEvents("scattered") };
 					rmSync(ownerDir, { recursive: true, force: true });
 					expect(owner.opened.rows).toBe(generated.rows);
 					const second = await snapshot(s.path);
@@ -113,6 +119,8 @@ describe.runIf(sizes.length > 0 && !onModel())("a large database on a real Ursul
 							`| snapshot due, bounds from churn start | ${bounds(owner.due)} (${owner.due.observed ? "crossing observed" : "crossing not observed"}) |`,
 							`| snapshot publish, bounds from due to offset moved | ${bounds(owner.published)} |`,
 							`| small commit + synced() after observed due, before a poll still sees the old offset, p50 / p99 | ${p(owner.published.during)} |`,
+							`| second publish of the same open | ${later(owner.again)} |`,
+							`| publish after scattered changes | ${later(owner.scattered)} |`,
 							`| cold open in an empty root, after publish | ${cold2.ms} ms |`,
 							"",
 						].join("\n"),

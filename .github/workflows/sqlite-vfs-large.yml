@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       sizes:
-        description: Distinct compressed snapshot sizes in MiB, space separated (the node's limit is 1024)
+        description: Distinct compressed snapshot sizes in MiB, space separated (at most 10240)
         default: "512 1024"
       max_request_bytes:
         description: The gateway's request body limit in bytes
@@ -41,7 +41,7 @@ jobs:
         env:
           SIZES: ${{ github.event.inputs.sizes }}
         run: |
-          json="$(python3 -c 'import json, os, sys; s = [int(x) for x in os.environ["SIZES"].split()]; assert s and len(set(s)) == len(s) and all(0 < x <= 1024 for x in s), s; print(json.dumps(s))')"
+          json="$(python3 -c 'import json, os, sys; s = [int(x) for x in os.environ["SIZES"].split()]; assert s and len(set(s)) == len(s) and all(0 < x <= 10240 for x in s), s; print(json.dumps(s))')"
           echo "sizes=$json" >> "$GITHUB_OUTPUT"
 
   build:
@@ -90,10 +90,11 @@ jobs:
       matrix:
         size: ${{ fromJSON(needs.sizes.outputs.sizes) }}
     # A database of n MiB of snapshot takes about 4n MiB of file, three nodes' state, the staged
-    # parts and, in MinIO mode, the local object store: 1024 MiB filled the 29 GB root disk. gp3's
+    # parts and, in MinIO mode, the local object store: 1024 MiB filled the 29 GB root disk, and
+    # 10240 MiB needs the source file and the import's copy of it, about 80 GB, beside the rest. gp3's
     # most throughput and IOPS, so the volume does not cap what is measured (125 MB/s did).
-    runs-on: runs-on=${{ github.run_id }}/cpu=8/ram=32/family=m7a+m8a/image=ubuntu24-full-x64/volume=80gb:gp3:1000mbs:16000iops/extras=s3-cache
-    timeout-minutes: 75
+    runs-on: runs-on=${{ github.run_id }}/cpu=8/ram=32/family=m7a+m8a/image=ubuntu24-full-x64/volume=240gb:gp3:1000mbs:16000iops/extras=s3-cache
+    timeout-minutes: 180
     permissions:
       contents: read
       id-token: write
@@ -140,7 +141,7 @@ jobs:
           job-key: large-${{ matrix.size }}
 
       - name: Measure
-        timeout-minutes: 55
+        timeout-minutes: 160
         env:
           E2E_SERVER: ursula
           E2E_NODES: "3"
