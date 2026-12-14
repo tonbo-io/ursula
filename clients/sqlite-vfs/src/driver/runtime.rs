@@ -6,13 +6,13 @@
 //! Outcomes are published to a table the callers wait on with a condition variable
 //! ([`Driver::wait_open`], [`Driver::wait`], [`Driver::events`]).
 //!
-//! Each stream has two request queues, each with its worker: reads (the reconcile's, a build's,
-//! the `synced()` probe) and everything else, so a stream's probe never waits behind its append,
-//! and no stream waits behind another's. A split snapshot read fans out inside its blocking
-//! worker on at most four scoped threads, which call the transport directly and never wait on
-//! the driver's queues. Each disk job runs on a thread of its own, so one
-//! database's catch-up never stalls the others. A panic in the core is contained: inside a
-//! binding's step it resets that binding `internal`.
+//! Each stream has request workers of two kinds, each with its queue: up to [`READERS`] for reads
+//! (the reconcile's, a build's, a fill's, the `synced()` probe) and one for everything else, so a
+//! stream's probe never waits behind its append, and no stream waits behind another's. A split
+//! snapshot read fans out inside its blocking worker on at most four scoped threads, which call the
+//! transport directly and never wait on the driver's queues. Each disk job runs on a thread of its
+//! own, so one database's catch-up never stalls the others. A panic in the core is contained:
+//! inside a binding's step it resets that binding `internal`.
 //!
 //! A token change reaches the core as [`Core::token_changed`] ([`token_changed`]): from
 //! `ursula_set_token` at once, and from the token file when a read finds a new token in it, a
@@ -31,6 +31,7 @@ use std::sync::MutexGuard;
 use std::sync::OnceLock;
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -550,10 +551,26 @@ impl Drop for Driver {
     }
 }
 
-/// A stream's two queues: reads, and everything else.
+/// The most read workers of a stream: the background filler's reads, one a caller waits for, and
+/// one whose answer took too long for its caller.
+const READERS: usize = 5;
+
+/// A stream's workers: one for everything but reads, and for reads as many as were busy at once.
 struct Lane {
-    reads: mpsc::Sender<HttpIo>,
-    writes: mpsc::Sender<HttpIo>,
+    reads: Vec<Worker>,
+    writes: Worker,
+}
+
+struct Worker {
+    jobs: mpsc::Sender<HttpIo>,
+    /// Requests queued or under way.
+    queued: Arc<AtomicUsize>,
+}
+
+impl Worker {
+    fn load(&self) -> usize {
+        self.queued.load(Ordering::Acquire)
+    }
 }
 
 /// The driver thread's workers.
@@ -566,8 +583,10 @@ struct Threads {
 
 impl Threads {
     /// A worker thread with its queue, or `None` when no thread could be made.
-    fn worker(&mut self) -> Option<mpsc::Sender<HttpIo>> {
+    fn worker(&mut self) -> Option<Worker> {
         let (jobs, queue) = mpsc::channel::<HttpIo>();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let left = Arc::clone(&queued);
         let completions = self.completions.clone();
         let transports = Arc::clone(&self.transports);
         let spawned = std::thread::Builder::new()
@@ -581,6 +600,7 @@ impl Threads {
                             io.attempt,
                         )
                     });
+                    left.fetch_sub(1, Ordering::AcqRel);
                     let done = Command::Completed {
                         io: io.id,
                         exchange,
@@ -593,7 +613,7 @@ impl Threads {
         match spawned {
             Ok(handle) => {
                 self.handles.push(handle);
-                Some(jobs)
+                Some(Worker { jobs, queued })
             }
             Err(e) => {
                 crate::log::emit(crate::log::Level::Error, "driver_worker_failed", &[(
@@ -607,8 +627,8 @@ impl Threads {
     /// Queues a request on its stream's lane. A lane whose worker died is spawned again; a
     /// request no worker takes is answered as lost, so the core retries it.
     ///
-    /// Lanes are not removed: two idle threads per stream URL the process opened, a bound set by
-    /// the streams an application opens.
+    /// Lanes are not removed: two idle threads per stream URL the process opened, and up to four
+    /// more where a database filled, a bound set by the streams an application opens.
     fn http(&mut self, io: HttpIo) {
         let mut io = io;
         for _ in 0..2 {
@@ -616,18 +636,32 @@ impl Threads {
                 let (Some(reads), Some(writes)) = (self.worker(), self.worker()) else {
                     break;
                 };
-                self.lanes
-                    .insert(Arc::clone(&io.url), Lane { reads, writes });
+                self.lanes.insert(Arc::clone(&io.url), Lane {
+                    reads: vec![reads],
+                    writes,
+                });
             }
-            let Some(lane) = self.lanes.get(&io.url) else {
+            let read = io.request.method == Method::Get;
+            let grow = read
+                && self.lanes.get(&io.url).is_some_and(|lane| {
+                    lane.reads.len() < READERS && lane.reads.iter().all(|w| w.load() > 0)
+                });
+            // Without a thread for one more, the request queues behind another.
+            let more = if grow { self.worker() } else { None };
+            let Some(lane) = self.lanes.get_mut(&io.url) else {
                 break;
             };
-            let queue = if io.request.method == Method::Get {
-                &lane.reads
+            lane.reads.extend(more);
+            let worker = if read {
+                lane.reads.iter().min_by_key(|w| w.load())
             } else {
-                &lane.writes
+                Some(&lane.writes)
             };
-            match queue.send(io) {
+            let Some(worker) = worker else {
+                break;
+            };
+            worker.queued.fetch_add(1, Ordering::AcqRel);
+            match worker.jobs.send(io) {
                 Ok(()) => return,
                 Err(mpsc::SendError(back)) => {
                     crate::log::emit(crate::log::Level::Error, "driver_lane_died", &[(

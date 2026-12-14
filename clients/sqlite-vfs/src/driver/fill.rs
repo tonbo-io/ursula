@@ -42,9 +42,20 @@ pub(crate) struct Fill {
     pub(crate) reserved: Option<u64>,
     pub(crate) handle: Arc<BindingHandle>,
     pub(crate) url: Arc<str>,
+    /// The fill's segments, `segment` the first of `count`. It is done once none of them lacks a
+    /// page, so every waiter's segment is one of them.
     pub(crate) segment: u32,
-    pub(crate) waiters: Vec<Sender<Result<(), FetchError>>>,
+    pub(crate) count: u32,
+    /// The most of them its next range holds, half as many after each failure.
+    most: u32,
+    /// When its pack read went out.
+    sent_ms: u64,
+    /// The reads that wait for it, each with its segment.
+    pub(crate) waiters: Vec<(u32, Sender<Result<(), FetchError>>)>,
     pub(crate) deadline: u64,
+    /// When the reads waiting for a longer run give it up, each for its own segment: half of
+    /// their time is left, and a link that became slow still brings one segment in it.
+    pub(crate) split_at: Option<u64>,
     pub(crate) wake_at: Option<u64>,
     base: SnapshotRef,
     acknowledged: Offset,
@@ -86,6 +97,17 @@ impl Fill {
         segment: u32,
         now_ms: u64,
     ) -> Result<Self, FetchError> {
+        Self::run(handle, url, segment, 1, now_ms)
+    }
+
+    /// A fill of the `count` segments from `segment` on.
+    pub(crate) fn run(
+        handle: Arc<BindingHandle>,
+        url: Arc<str>,
+        segment: u32,
+        count: u32,
+        now_ms: u64,
+    ) -> Result<Self, FetchError> {
         if handle.fills_retired() {
             return Err(FetchError::Retired);
         }
@@ -111,18 +133,7 @@ impl Fill {
         // A verified index of a snapshot that still qualifies serves the segment from its pack at
         // once, under the token it was read under. The HEAD and the index come back only after a
         // refusal or a release.
-        let cached = handle
-            .fill
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .index
-            .clone()
-            .filter(|c| crate::lazy::qualifies(base.offset, c.snapshot.offset, acknowledged))
-            .and_then(|c| {
-                PackDownload::new(&c.index, c.snapshot, c.token, segment, c.limit)
-                    .ok()
-                    .map(|pack| (pack, c.limit, c.token))
-            });
+        let cached = Self::cached(&handle, base, acknowledged, segment, count, count);
         let (stage, limit, token) = match cached {
             Some((pack, limit, token)) => (Stage::Pack(pack), limit, token),
             None => (
@@ -143,8 +154,12 @@ impl Fill {
             handle,
             url,
             segment,
+            count,
+            most: count,
+            sent_ms: 0,
             waiters: Vec::new(),
             deadline,
+            split_at: None,
             wake_at: None,
             base,
             acknowledged,
@@ -158,6 +173,76 @@ impl Fill {
             recheck: Policy::default(),
             history_check: false,
         })
+    }
+
+    /// The run's next range from the binding's verified index, of `most` segments at most, with the
+    /// request limit and the token it was read under.
+    fn cached(
+        handle: &BindingHandle,
+        base: SnapshotRef,
+        acknowledged: Offset,
+        segment: u32,
+        count: u32,
+        most: u32,
+    ) -> Option<(PackDownload, u64, Incarnation)> {
+        let cache = handle.fill.lock().unwrap_or_else(PoisonError::into_inner);
+        let index = cache
+            .index
+            .as_ref()
+            .filter(|c| crate::lazy::qualifies(base.offset, c.snapshot.offset, acknowledged))?;
+        let (first, count) = cache.absent_run(segment, count);
+        PackDownload::run(
+            &index.index,
+            index.snapshot,
+            index.token,
+            first,
+            count.min(most),
+            index.limit,
+        )
+        .ok()
+        .map(|pack| (pack, index.limit, index.token))
+    }
+
+    /// A read of `segment`, one of the fill's, waits for it from now on.
+    pub(crate) fn wait(
+        &mut self,
+        segment: u32,
+        waiter: Sender<Result<(), FetchError>>,
+        now_ms: u64,
+    ) {
+        self.waiters.push((segment, waiter));
+        if self.count > 1 && self.split_at.is_none() {
+            let time = self
+                .handle
+                .page_fetch_ms
+                .load(std::sync::atomic::Ordering::Acquire);
+            self.split_at = Some(now_ms.saturating_add(time / 2));
+        }
+    }
+
+    /// Its request went out: a pack read is timed from its first one.
+    pub(crate) fn sent(&mut self, now_ms: u64) {
+        if !matches!(&self.stage, Stage::Pack(pack) if pack.started()) {
+            self.sent_ms = now_ms;
+        }
+    }
+
+    /// Its result, once none of its segments lacks a page or the map is gone.
+    fn over(&self) -> Option<Result<(), FetchError>> {
+        let absent = self
+            .handle
+            .fill
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .segments(
+                u64::from(self.segment).saturating_mul(crate::lazy::SEGMENT_BYTES),
+                u64::from(self.count).saturating_mul(crate::lazy::SEGMENT_BYTES),
+            );
+        match absent {
+            Ok(absent) if absent.is_empty() => Some(Ok(())),
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        }
     }
 
     pub(crate) fn next(&self) -> Step {
@@ -179,20 +264,8 @@ impl Fill {
                 jitter_ms: 0,
             };
         }
-        let segments = self
-            .handle
-            .fill
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .segments(
-                u64::from(self.segment)
-                    .saturating_mul(64_u64.saturating_mul(crate::codec::PAGE as u64)),
-                64_u64.saturating_mul(crate::codec::PAGE as u64),
-            );
-        match segments {
-            Ok(segments) if segments.is_empty() => return Step::Done(Ok(())),
-            Err(error) => return Step::Done(Err(error)),
-            _ => {}
+        if let Some(result) = self.over() {
+            return Step::Done(result);
         }
         let request = match &self.stage {
             Stage::Head { .. } => Request::new(Method::Head, Target::Stream),
@@ -340,13 +413,20 @@ impl Fill {
                         }
                         bytes.extend_from_slice(&answer.body);
                         if chunk.complete {
+                            let (first, count) = self
+                                .handle
+                                .fill
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .absent_run(self.segment, self.count);
                             let result = crate::lazy::check_index(bytes, download.snapshot)
                                 .and_then(|index| {
-                                    PackDownload::new(
+                                    PackDownload::run(
                                         &index,
                                         download.snapshot,
                                         self.token,
-                                        self.segment,
+                                        first,
+                                        count.min(self.most),
                                         self.limit,
                                     )
                                     .map(|pack| (index, pack))
@@ -390,11 +470,20 @@ impl Fill {
                     if let Ok(result) = pack.feed(answer) {
                         match result {
                             Some(bytes) => {
+                                self.handle
+                                    .fill
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .reads
+                                    .read(
+                                        pack.segments().len() as u32,
+                                        now_ms.saturating_sub(self.sent_ms),
+                                    );
                                 let job = Job {
                                     handle: Arc::clone(&self.handle),
                                     token: self.binding_token,
-                                    segment: self.segment,
-                                    entry: pack.segment.clone(),
+                                    segment: pack.first(),
+                                    segments: pack.segments().to_vec(),
                                     bytes,
                                 };
                                 self.stage = Stage::Disk;
@@ -420,12 +509,34 @@ impl Fill {
 
     pub(crate) fn disk_done(&mut self, result: Result<(), FetchError>, now_ms: u64) -> Step {
         match result {
-            Ok(()) => Step::Done(Ok(())),
+            Ok(()) => {
+                if let Some(result) = self.over() {
+                    return Step::Done(result);
+                }
+                // A run whose segments are not all in one range of a pack goes on with the rest.
+                let cached = Self::cached(
+                    &self.handle,
+                    self.base,
+                    self.acknowledged,
+                    self.segment,
+                    self.count,
+                    self.most,
+                );
+                self.stage = match cached {
+                    Some((pack, limit, token)) => {
+                        (self.limit, self.token) = (limit, token);
+                        Stage::Pack(pack)
+                    }
+                    None => Stage::Head { released: false },
+                };
+                self.next()
+            }
             Err(FetchError::Retired) => Step::Done(Err(FetchError::Retired)),
             Err(FetchError::Reset(kind)) => Step::Done(Err(FetchError::Reset(kind))),
             Err(_) => {
                 // Corrupt pack bytes are retried from an index, with the ordinary backoff.
                 self.stage = Stage::Head { released: false };
+                self.most = (self.most / 2).max(1);
                 self.failed(
                     &Exchange::NoAnswer(crate::wire::NoAnswer::Lost {
                         reason: "segment decode or disk fill failed".into(),
@@ -437,6 +548,11 @@ impl Fill {
     }
 
     fn failed(&mut self, exchange: &Exchange, now_ms: u64) -> Step {
+        // A path that cuts large answers off still carries small ones.
+        if let Stage::Pack(pack) = &mut self.stage {
+            self.most = (self.most / 2).max(1);
+            pack.shorten(self.most);
+        }
         match self.retry.failed(exchange, now_ms) {
             Failure::Again {
                 at_ms,
@@ -529,25 +645,54 @@ impl Fill {
     }
 }
 
+/// The most segments a job writes before it lets go of the fill lock: commits and reads of the
+/// database wait for the lock, and a write is followed by an fdatasync.
+const LOCKED_SEGMENTS: usize = 4;
+
 #[derive(Debug)]
 pub(crate) struct Job {
     handle: Arc<BindingHandle>,
     /// The binding's token when its fill began.
     token: Incarnation,
+    /// The first of `segments`, which are neighbours.
     segment: u32,
-    entry: crate::codec::packed_snapshot::Segment,
+    segments: Vec<crate::codec::packed_snapshot::Segment>,
     bytes: Vec<u8>,
 }
 
 impl Job {
     pub(crate) fn run(self) -> Result<(), FetchError> {
-        let image = crate::lazy::decode_segment(&self.entry, &self.bytes)
-            .map_err(FetchError::Unavailable)?;
         let db = std::fs::File::options()
             .read(true)
             .write(true)
             .open(self.handle.generation.db())
             .map_err(|e| FetchError::Unavailable(e.to_string()))?;
+        let mut first = self.segment;
+        let mut rest = self.bytes.as_slice();
+        for segments in self.segments.chunks(LOCKED_SEGMENTS) {
+            let length = segments.iter().map(|s| s.length as usize).sum();
+            let (bytes, after) = rest.split_at_checked(length).ok_or_else(|| {
+                FetchError::Unavailable("pack range ends inside a segment".into())
+            })?;
+            let image =
+                crate::lazy::decode_segments(segments, bytes).map_err(FetchError::Unavailable)?;
+            self.install(&db, first, &image, length)?;
+            first = first.saturating_add(segments.len() as u32);
+            rest = after;
+        }
+        Ok(())
+    }
+
+    /// Writes the pages of `image`, whose first segment is `first` and which came as `fetched`
+    /// bytes, and only then counts them present. What held when the fill began may have ended
+    /// since the last call.
+    fn install(
+        &self,
+        db: &std::fs::File,
+        first: u32,
+        image: &[u8],
+        fetched: usize,
+    ) -> Result<(), FetchError> {
         let mut cache = self
             .handle
             .fill
@@ -576,9 +721,9 @@ impl Job {
             .map
             .as_mut()
             .ok_or_else(|| FetchError::Unavailable("missing page map".into()))?;
-        crate::lazy::install(map, &db, self.segment, &image)
+        crate::lazy::install(map, db, first, image)
             .map_err(|e| FetchError::Unavailable(e.to_string()))?;
-        cache.fetched_bytes = cache.fetched_bytes.saturating_add(self.bytes.len() as u64);
+        cache.fetched_bytes = cache.fetched_bytes.saturating_add(fetched as u64);
         cache.error = None;
         Ok(())
     }

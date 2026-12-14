@@ -31,6 +31,14 @@ use crate::replicator::ResetKind;
 
 pub(crate) const DEFAULT_PAGE_FETCH_MS: u64 = 30_000;
 
+/// Database bytes of a segment, 64 pages.
+pub(crate) const SEGMENT_BYTES: u64 = 64 * PAGE as u64;
+
+/// The most neighbouring segments one fill reads, 4 MiB of pages: a read costs a round trip and an
+/// object read whatever its size, so one segment at a time fetches a large database at 256 KiB per
+/// round trip.
+pub(crate) const RUN_SEGMENTS: u32 = 16;
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum FetchError {
     #[error(
@@ -82,6 +90,75 @@ pub(crate) struct Cache {
     /// The last index a fill verified, so later segments of its snapshot fetch only their pack
     /// range: no HEAD and no index download until a refusal or a release.
     pub(crate) index: Option<CachedIndex>,
+    pub(crate) reads: Reads,
+}
+
+/// How many neighbouring segments the binding's next fill reads. A large read makes the most of a
+/// round trip, and whoever waits for one of its pages waits for all of it: so it grows with what
+/// the link carries in [`FAST_READ_MS`], and a page read by itself reads its one segment.
+#[derive(Debug)]
+pub(crate) struct Reads {
+    /// The most segments a fill reads now.
+    most: u32,
+    /// The segment after the last run a read waited for, and the length that read asked for.
+    next: u32,
+    length: u32,
+}
+
+/// A pack read of [`Reads::most`] segments this quick doubles it. Twice as long is still no slow
+/// read, so a link that limits the bytes settles; and a lone segment from another continent, about
+/// 300 ms with its object read, is quick.
+const FAST_READ_MS: u64 = 400;
+/// A pack read this slow leaves half of what it read as the most.
+const SLOW_READ_MS: u64 = 1_000;
+
+impl Default for Reads {
+    fn default() -> Self {
+        Self {
+            most: 1,
+            next: 0,
+            length: 1,
+        }
+    }
+}
+
+impl Reads {
+    /// A pack read of `count` segments took `ms`.
+    pub(crate) fn read(&mut self, count: u32, ms: u64) {
+        if ms >= SLOW_READ_MS {
+            self.most = self.most.min(count / 2).max(1);
+        } else if ms <= FAST_READ_MS && count >= self.most {
+            self.most = self.most.saturating_mul(2).min(RUN_SEGMENTS);
+        }
+    }
+
+    /// A fill failed: the next one asks for little.
+    pub(crate) fn failed(&mut self) {
+        self.most = 1;
+    }
+
+    /// The run a background fill reads, at most a quarter of a second of its byte rate.
+    pub(crate) fn background(&self, rate: u64) -> u32 {
+        let paced = u32::try_from(rate / (4 * SEGMENT_BYTES)).unwrap_or(u32::MAX);
+        self.most.min(paced.max(1))
+    }
+
+    /// The run a read of `segment` asks for. Reads in order ask for twice as much each time; the
+    /// caller says where what it gets ends ([`Self::passed`]).
+    pub(crate) fn demanded(&mut self, segment: u32) -> u32 {
+        let ahead = segment.checked_sub(self.next);
+        self.length = if ahead.is_some_and(|n| n < RUN_SEGMENTS) {
+            self.length.saturating_mul(2).min(self.most)
+        } else {
+            1
+        };
+        self.length
+    }
+
+    /// A read waits for a run that ends before segment `next`.
+    pub(crate) fn passed(&mut self, next: u32) {
+        self.next = next;
+    }
 }
 
 /// A USS4 index of the binding's stream whose digest matched `snapshot`, and the request limit of
@@ -210,6 +287,37 @@ impl Cache {
         Ok(segments)
     }
 
+    /// The first run of neighbours among the `count` segments from `first` on that lack a page,
+    /// as its first segment and its length: `first` alone when none lacks one.
+    pub(crate) fn absent_run(&self, first: u32, count: u32) -> (u32, u32) {
+        let end = first.saturating_add(count);
+        let Some(start) = (first..end).find(|s| self.lacks(*s)) else {
+            return (first, 1);
+        };
+        let stop = (start..end).find(|s| !self.lacks(*s)).unwrap_or(end);
+        (start, stop - start)
+    }
+
+    /// Of the `count` segments from `first` on, how many one fill reads at once: those before the
+    /// first that lacks no page, and, when the index is known, that one range of a pack holds.
+    pub(crate) fn run(&self, first: u32, count: u32) -> u32 {
+        let absent = (first..first.saturating_add(count))
+            .take_while(|s| self.lacks(*s))
+            .count() as u32;
+        let together = self.index.as_ref().map_or(absent, |cached| {
+            neighbours(&cached.index, first, absent).len() as u32
+        });
+        together.max(1)
+    }
+
+    /// Whether a page of `segment` is still to be fetched.
+    pub(crate) fn lacks(&self, segment: u32) -> bool {
+        self.map.as_ref().is_some_and(|map| {
+            let first = segment.saturating_mul(64).saturating_add(1);
+            (first..=first.saturating_add(63).min(map.fetch_limit)).any(|p| !map.is_present(p))
+        })
+    }
+
     pub(crate) fn failed(&mut self, error: FetchError) {
         self.errors = self.errors.saturating_add(1);
         self.error = Some(error);
@@ -285,6 +393,25 @@ pub(crate) fn decode_segment(segment: &Segment, bytes: &[u8]) -> Result<Vec<u8>,
     Ok(image)
 }
 
+/// The image of neighbouring segments from their bytes in the pack, each checked as by
+/// [`decode_segment`] before any of them reaches the disk.
+pub(crate) fn decode_segments(segments: &[Segment], bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut image = Vec::new();
+    let mut rest = bytes;
+    for segment in segments {
+        let (one, after) = rest
+            .split_at_checked(segment.length as usize)
+            .ok_or("pack range ends inside a segment")?;
+        image.extend_from_slice(&decode_segment(segment, one)?);
+        rest = after;
+    }
+    if !rest.is_empty() {
+        return Err("pack range goes past its segments".into());
+    }
+    Ok(image)
+}
+
+/// `image` holds the pages from `segment`'s first on, of one segment or of several neighbours.
 /// Caller holds the generation's fill lock. Write only pages that are still absent (V4).
 /// A disk error leaves every bit unset, even for pages whose write reached the file.
 pub(crate) fn install(map: &mut PageMap, db: &File, segment: u32, image: &[u8]) -> io::Result<()> {
@@ -316,13 +443,31 @@ pub(crate) fn map_path(db: &Path) -> std::path::PathBuf {
     db.with_file_name("db-upm")
 }
 
-/// Bounded range download of one segment. Each answer must cover exactly the requested bytes.
+/// Of the `count` segments from `first` on, the leading ones that lie one after the other in one
+/// pack.
+fn neighbours(index: &Index, first: u32, count: u32) -> &[Segment] {
+    let rest = index.segments.get(first as usize..).unwrap_or_default();
+    let rest = rest.get(..count as usize).unwrap_or(rest);
+    let apart = rest.windows(2).position(|pair| {
+        !matches!(pair, [a, b]
+            if a.pack == b.pack && a.offset.saturating_add(u64::from(a.length)) == b.offset)
+    });
+    rest.get(..apart.map_or(rest.len(), |at| at + 1))
+        .unwrap_or(rest)
+}
+
+/// Bounded range download of neighbouring segments that lie one after the other in one pack. Each
+/// answer must cover exactly the requested bytes.
 #[derive(Debug)]
 pub(crate) struct PackDownload {
     snapshot: SnapshotRef,
     token: Incarnation,
     pack: ursula_headers::PackId,
-    pub(crate) segment: Segment,
+    first: u32,
+    segments: Vec<Segment>,
+    /// The range's first byte in the pack and its length.
+    offset: u64,
+    length: u64,
     limit: u64,
     bytes: Vec<u8>,
     total: Option<u64>,
@@ -336,22 +481,37 @@ impl PackDownload {
         segment: u32,
         limit: u64,
     ) -> Result<Self, String> {
+        Self::run(index, snapshot, token, segment, 1, limit)
+    }
+
+    /// Of the `count` segments from `first` on, those that one range of `first`'s pack holds.
+    pub(crate) fn run(
+        index: &Index,
+        snapshot: SnapshotRef,
+        token: Incarnation,
+        first: u32,
+        count: u32,
+        limit: u64,
+    ) -> Result<Self, String> {
         let entry = index
             .segments
-            .get(segment as usize)
-            .ok_or("snapshot lacks requested segment")?
-            .clone();
+            .get(first as usize)
+            .ok_or("snapshot lacks requested segment")?;
         let pack = index
             .packs
             .packs()
             .get(entry.pack as usize)
             .ok_or("snapshot lacks pack")?
             .clone();
+        let segments = neighbours(index, first, count.max(1)).to_vec();
         Ok(Self {
             snapshot,
             token,
             pack,
-            segment: entry,
+            first,
+            offset: entry.offset,
+            length: segments.iter().map(|s| u64::from(s.length)).sum(),
+            segments,
             limit: limit.max(1),
             bytes: Vec::new(),
             total: None,
@@ -363,13 +523,34 @@ impl PackDownload {
         self.snapshot
     }
 
+    /// The first segment this reads.
+    pub(crate) fn first(&self) -> u32 {
+        self.first
+    }
+
+    /// Reads only the first `count` of its segments, unless a part of the range is here already.
+    pub(crate) fn shorten(&mut self, count: u32) {
+        if !self.started() {
+            self.segments.truncate((count as usize).max(1));
+            self.length = self.segments.iter().map(|s| u64::from(s.length)).sum();
+        }
+    }
+
+    /// Whether a part of the range is here already.
+    pub(crate) fn started(&self) -> bool {
+        !self.bytes.is_empty()
+    }
+
+    pub(crate) fn segments(&self) -> &[Segment] {
+        &self.segments
+    }
+
     pub(crate) fn request(&self) -> crate::wire::Request {
         use crate::wire::Method;
         use crate::wire::Request;
         use crate::wire::Target;
-        let first = self.segment.offset + self.bytes.len() as u64;
-        let last = (first + self.limit.min(u64::from(self.segment.length)) - 1)
-            .min(self.segment.offset + u64::from(self.segment.length) - 1);
+        let first = self.offset + self.bytes.len() as u64;
+        let last = (first + self.limit.min(self.length) - 1).min(self.offset + self.length - 1);
         let mut request = Request::new(Method::Get, Target::Pack {
             offset: self.snapshot.offset,
             pack: Box::new(self.pack.clone()),
@@ -406,8 +587,7 @@ impl PackDownload {
         }
         self.total = Some(span.total());
         self.bytes.extend_from_slice(&answer.body);
-        Ok((self.bytes.len() == self.segment.length as usize)
-            .then(|| std::mem::take(&mut self.bytes)))
+        Ok((self.bytes.len() as u64 == self.length).then(|| std::mem::take(&mut self.bytes)))
     }
 }
 

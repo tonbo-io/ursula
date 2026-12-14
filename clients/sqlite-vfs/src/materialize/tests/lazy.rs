@@ -627,7 +627,7 @@ fn background_fill_matches_the_full_image_and_obeys_its_byte_budget() {
                 }
             };
             ios.extend(next);
-            assert!(ios.len() <= 2, "at most two background operations");
+            assert!(ios.len() <= 3, "at most three background operations");
         } else if handle.fill.lock().unwrap().absent_pages() == 0 {
             break;
         } else {
@@ -647,6 +647,81 @@ fn background_fill_matches_the_full_image_and_obeys_its_byte_budget() {
         "the prefix plus rest is one index download"
     );
     assert_eq!(first_segments.iter().sum::<u32>(), 258 - 64);
+    let mut expected = image;
+    marker::stamp(&mut expected, LINEAGE).unwrap();
+    assert_eq!(fs::read(handle.generation.db()).unwrap(), expected);
+}
+
+/// Reads `segment` through the core as a statement does, every request answered at once, and
+/// counts its pack reads.
+fn demand(
+    core: &mut crate::driver::core::Core,
+    server: &mut ModelServer,
+    handle: &Arc<BindingHandle>,
+    segment: u32,
+) -> usize {
+    use crate::driver::Io;
+
+    let (send, recv) = std::sync::mpsc::channel();
+    let mut ios = core.fetch_page(
+        crate::driver::BindingId(1),
+        Arc::clone(handle),
+        Arc::from("http://model/v1/stream/db"),
+        segment,
+        send,
+        0,
+    );
+    let mut packs = 0;
+    while let Some(io) = ios.pop() {
+        ios.extend(match io {
+            Io::Http(io) => {
+                packs += usize::from(matches!(io.request.target, Target::Pack { .. }));
+                let answer = server.handle(PATH, &io.request).received(&io.request);
+                core.completed(io.id, answer, 0)
+            }
+            Io::Disk(io) => core.disk_done(io.id, io.job.run(), 0),
+        });
+    }
+    assert_eq!(recv.recv().unwrap(), Ok(()));
+    packs
+}
+
+/// CLD-2503: at one segment a round trip, a 900 MiB database took two minutes.
+#[test]
+fn reads_in_order_fetch_growing_runs_and_a_lone_read_fetches_one_segment() {
+    let segments = 33;
+    let (mut server, image, offset) = source(segments * 64, 1);
+    publish(&mut server, &image, offset, 1, None);
+    server.set_limits(crate::model::Limits {
+        max_request_bytes: 32 << 20,
+        ..server.limits()
+    });
+    let dir = TempDir::new("fill-runs");
+    let (root, lazy) = build(&mut server, &dir);
+    let handle = handle(root, lazy, server.token(PATH).unwrap());
+    let mut core = crate::driver::core::Core::new([1; 32]);
+    let absent = || handle.fill.lock().unwrap().absent_pages();
+
+    let before = absent();
+    assert_eq!(demand(&mut core, &mut server, &handle, 30), 1);
+    assert_eq!(before - absent(), 64, "a lone read takes its segment only");
+
+    let mut packs = 0;
+    for segment in 0..segments {
+        let off = u64::from(segment) * 64 * PAGE as u64;
+        let lacks = !handle
+            .fill
+            .lock()
+            .unwrap()
+            .segments(off, 1)
+            .unwrap()
+            .is_empty();
+        if lacks {
+            packs += demand(&mut core, &mut server, &handle, segment);
+        }
+    }
+    assert!(packs <= 7, "{packs} pack reads for {segments} segments");
+    assert_eq!(absent(), 0);
     let mut expected = image;
     marker::stamp(&mut expected, LINEAGE).unwrap();
     assert_eq!(fs::read(handle.generation.db()).unwrap(), expected);
@@ -714,6 +789,270 @@ fn a_background_fill_yields_between_requests_to_a_demand_read() {
         ),
         "only pack reads wait on their byte reservation"
     );
+}
+
+/// A reader whose link carries the largest runs, over a server without a small request limit.
+fn fast_reader(server: &mut ModelServer, dir: &TempDir) -> Arc<BindingHandle> {
+    server.set_limits(crate::model::Limits {
+        max_request_bytes: 32 << 20,
+        ..server.limits()
+    });
+    let (root, lazy) = build(server, dir);
+    let handle = handle(root, lazy, server.token(PATH).unwrap());
+    for _ in 0..5 {
+        handle
+            .fill
+            .lock()
+            .unwrap()
+            .reads
+            .read(crate::lazy::RUN_SEGMENTS, 0);
+    }
+    handle
+}
+
+/// Two connections of one database read at once. The second read falls into a background run that
+/// waits for the first: it must not wait for itself until its deadline.
+#[test]
+fn a_read_inside_a_parked_background_run_starts_it_again() {
+    use crate::driver::BindingId;
+    use crate::driver::Io;
+    use crate::driver::core::Core;
+
+    let (mut server, image, offset) = source(33 * 64, 3);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("read-parked-run");
+    let handle = fast_reader(&mut server, &dir);
+    let url: Arc<str> = Arc::from("http://model/v1/stream/db");
+    let mut core = Core::new([1; 32]);
+    let background = core.start_fill(
+        BindingId(1),
+        Arc::clone(&handle),
+        Arc::clone(&url),
+        1 << 30,
+        0,
+    );
+    let read = |core: &mut Core, segment| {
+        let (send, recv) = std::sync::mpsc::channel();
+        let ios = core.fetch_page(
+            BindingId(1),
+            Arc::clone(&handle),
+            Arc::clone(&url),
+            segment,
+            send,
+            0,
+        );
+        (ios, recv)
+    };
+    let (mut ios, first) = read(&mut core, 30);
+    for io in background {
+        let Io::Http(io) = io else {
+            panic!("the bootstrap HEAD");
+        };
+        let answer = server.handle(PATH, &io.request).received(&io.request);
+        assert!(core.completed(io.id, answer, 0).is_empty(), "it parks");
+    }
+
+    let (none, second) = read(&mut core, 5);
+    assert!(none.is_empty(), "the read joins the run");
+    assert_eq!(core.next_deadline(), Some(0), "the run wakes for it");
+    ios.extend(core.tick(0));
+    while let Some(io) = ios.pop() {
+        ios.extend(match io {
+            Io::Http(io) => {
+                let answer = server.handle(PATH, &io.request).received(&io.request);
+                core.completed(io.id, answer, 0)
+            }
+            Io::Disk(io) => core.disk_done(io.id, io.job.run(), 0),
+        });
+    }
+    assert_eq!(second.try_recv(), Ok(Ok(())));
+    assert_eq!(first.try_recv(), Ok(Ok(())));
+}
+
+/// Some middleboxes cut a large answer off. The same fill goes on with smaller ranges.
+#[test]
+fn a_run_whose_large_answers_are_lost_comes_in_smaller_ranges() {
+    use crate::driver::BindingId;
+    use crate::driver::Io;
+    use crate::driver::core::Core;
+
+    let (mut server, image, offset) = source(33 * 64, 5);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("fill-cut-answers");
+    let handle = fast_reader(&mut server, &dir);
+    let mut core = Core::new([1; 32]);
+    let mut now = 0;
+    let mut ios = core.start_fill(
+        BindingId(1),
+        Arc::clone(&handle),
+        Arc::from("http://model/v1/stream/db"),
+        1 << 30,
+        now,
+    );
+    let mut largest = 0;
+    for _ in 0..10_000 {
+        let Some(io) = ios.pop() else {
+            if handle.fill.lock().unwrap().absent_pages() == 0 {
+                break;
+            }
+            now = core.next_deadline().expect("a wake-up").max(now);
+            ios.extend(core.tick(now));
+            continue;
+        };
+        ios.extend(match io {
+            Io::Http(io) => {
+                let pack = matches!(io.request.target, Target::Pack { .. });
+                if pack {
+                    largest = largest.max(io.request.answer_bytes);
+                }
+                let answer = if pack && io.request.answer_bytes > largest / 3 {
+                    crate::wire::Exchange::NoAnswer(crate::wire::NoAnswer::Lost {
+                        reason: "cut off".into(),
+                    })
+                } else {
+                    server.handle(PATH, &io.request).received(&io.request)
+                };
+                core.completed(io.id, answer, now)
+            }
+            Io::Disk(io) => core.disk_done(io.id, io.job.run(), now),
+        });
+    }
+    let cache = handle.fill.lock().unwrap();
+    assert_eq!(cache.absent_pages(), 0);
+    assert_eq!(cache.errors, 0, "no fill failed");
+    drop(cache);
+    let mut expected = image;
+    marker::stamp(&mut expected, LINEAGE).unwrap();
+    assert_eq!(fs::read(handle.generation.db()).unwrap(), expected);
+}
+
+/// A link that became slow cannot bring a long run in time: the read that waits for it asks for
+/// its own segment while there is time. The request it left counts until its answer ends, and the
+/// rest of the run still arrives.
+#[test]
+fn a_read_leaves_a_run_too_long_for_its_link_and_reads_its_own_segment() {
+    use crate::driver::BindingId;
+    use crate::driver::Io;
+    use crate::driver::core::Core;
+
+    let (mut server, image, offset) = source(33 * 64, 6);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("read-leaves-run");
+    let handle = fast_reader(&mut server, &dir);
+    let url: Arc<str> = Arc::from("http://model/v1/stream/db");
+    let mut core = Core::new([1; 32]);
+    let spare = core.spare_segments();
+    let mut ios = core.start_fill(
+        BindingId(1),
+        Arc::clone(&handle),
+        Arc::clone(&url),
+        1 << 30,
+        0,
+    );
+    let mut now = 0;
+    let mut left = None;
+    let mut read = None;
+    for _ in 0..10_000 {
+        let Some(io) = ios.pop() else {
+            if handle.fill.lock().unwrap().absent_pages() == 0 {
+                break;
+            }
+            now = core.next_deadline().expect("a wake-up").max(now);
+            ios.extend(core.tick(now));
+            continue;
+        };
+        ios.extend(match io {
+            Io::Http(io) if left.is_none() && matches!(io.request.target, Target::Pack { .. }) => {
+                left = Some(io);
+                let (send, recv) = std::sync::mpsc::channel();
+                read = Some((now, recv));
+                core.fetch_page(
+                    BindingId(1),
+                    Arc::clone(&handle),
+                    Arc::clone(&url),
+                    3,
+                    send,
+                    now,
+                )
+            }
+            Io::Http(io) => {
+                let answer = server.handle(PATH, &io.request).received(&io.request);
+                core.completed(io.id, answer, now)
+            }
+            Io::Disk(io) => {
+                let ios = core.disk_done(io.id, io.job.run(), now);
+                if let Some((since, recv)) = &read
+                    && let Ok(result) = recv.try_recv()
+                {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(now - since, crate::lazy::DEFAULT_PAGE_FETCH_MS / 2);
+                    read = None;
+                }
+                ios
+            }
+        });
+    }
+    assert!(read.is_none(), "the read was answered");
+    assert_eq!(handle.fill.lock().unwrap().absent_pages(), 0);
+    let left = left.unwrap();
+    assert_eq!(
+        core.spare_segments(),
+        spare - (crate::lazy::RUN_SEGMENTS - 1)
+    );
+    let answer = server.handle(PATH, &left.request).received(&left.request);
+    assert!(core.completed(left.id, answer, now).is_empty());
+    assert_eq!(core.spare_segments(), spare);
+}
+
+/// A process may open many databases at once: what their runs hold is bounded for all of them
+/// together, and each of them still fills.
+#[test]
+fn the_runs_of_all_databases_share_one_bound() {
+    use crate::driver::BindingId;
+    use crate::driver::Io;
+    use crate::driver::core::Core;
+
+    const DATABASES: u64 = 6;
+    let (mut server, image, offset) = source(40 * 64, 9);
+    publish(&mut server, &image, offset, 1, None);
+    let mut core = Core::new([1; 32]);
+    let mut ios = Vec::new();
+    let mut opened = Vec::new();
+    for id in 1..=DATABASES {
+        let dir = TempDir::new(&format!("fill-bound-{id}"));
+        let handle = fast_reader(&mut server, &dir);
+        ios.extend(core.start_fill(
+            BindingId(id),
+            Arc::clone(&handle),
+            Arc::from(format!("http://model/v1/stream/db-{id}")),
+            1 << 30,
+            0,
+        ));
+        opened.push((dir, handle));
+    }
+    // Every pack read stays out.
+    let mut held = Vec::new();
+    for now in 0..200 {
+        while let Some(io) = ios.pop() {
+            let Io::Http(io) = io else {
+                panic!("no pack was answered");
+            };
+            if matches!(io.request.target, Target::Pack { .. }) {
+                held.push(io);
+            } else {
+                let answer = server.handle(PATH, &io.request).received(&io.request);
+                ios.extend(core.completed(io.id, answer, now));
+            }
+        }
+        ios.extend(core.tick(now));
+    }
+    let (_, handle) = opened.first().unwrap();
+    let cache = handle.fill.lock().unwrap();
+    let segment = cache.index.as_ref().unwrap().index.segments.iter();
+    let segment = segment.map(|s| u64::from(s.length)).max().unwrap();
+    let reading: u64 = held.iter().map(|io| io.request.answer_bytes).sum();
+    assert_eq!(held.len() as u64, 3 * DATABASES, "every database fills");
+    assert!(reading <= (64 + 3 * DATABASES) * segment, "{reading} bytes");
 }
 
 #[test]
@@ -1715,7 +2054,7 @@ fn a_demand_behind_a_tombstone_is_served_when_its_disk_job_returns() {
     use crate::driver::core::Core;
     use crate::driver::disk::DiskDone;
 
-    let (mut server, image, offset) = source(65, 1);
+    let (mut server, image, offset) = source(129, 1);
     publish(&mut server, &image, offset, 1, None);
     let dir = TempDir::new("demand-behind-tombstone");
     let (root, lazy) = build(&mut server, &dir);
@@ -1723,6 +2062,8 @@ fn a_demand_behind_a_tombstone_is_served_when_its_disk_job_returns() {
     let binding = BindingId(1);
     let mut core = Core::new([1; 32]);
     core.adopt_reader(binding, Arc::clone(&handle));
+    // The earlier demand reads the two segments from 1 on, the later one asks for the second.
+    handle.fill.lock().unwrap().reads.read(1, 0);
     let (send, recv) = std::sync::mpsc::channel();
     let mut ios = core.fetch_page(
         binding,
@@ -1754,7 +2095,7 @@ fn a_demand_behind_a_tombstone_is_served_when_its_disk_job_returns() {
             binding,
             Arc::clone(&handle),
             Arc::from("http://model/v1/stream/db"),
-            1,
+            2,
             send,
             30_001
         )
@@ -1777,10 +2118,10 @@ fn a_demand_behind_a_tombstone_is_served_when_its_disk_job_returns() {
             .map
             .as_ref()
             .unwrap()
-            .is_present(65)
+            .is_present(129)
     );
     let found = fs::read(handle.generation.db()).unwrap();
-    assert_eq!(&found[64 * PAGE..65 * PAGE], &image[64 * PAGE..65 * PAGE]);
+    assert_eq!(&found[64 * PAGE..], &image[64 * PAGE..]);
     assert_eq!(core.next_deadline(), None, "no Fill remains");
 }
 
