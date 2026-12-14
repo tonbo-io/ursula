@@ -9,8 +9,11 @@ name: npm Publish
 # platform) -> publish (platform packages first, the main package last). With dry_run, the default,
 # the last step is `npm publish --dry-run`. Either way the tarballs are kept as the run's
 # `npm-packages` artifact.
+#
+# With `latest` set, the run builds and publishes nothing: it only moves the dist-tag `latest` of
+# every package to that version. It lives here because npm trusts this workflow file alone.
 
-run-name: npm ${{ inputs.dry_run == false && 'publish' || 'dry run' }} of ${{ inputs.ref }}
+run-name: npm ${{ inputs.dry_run == false && 'publish' || 'dry run' }} of ${{ inputs.latest != '' && format('latest -> {0}', inputs.latest) || inputs.ref }}
 
 on:
   workflow_dispatch:
@@ -25,6 +28,11 @@ on:
         required: true
         default: true
         type: boolean
+      latest:
+        description: "Publish nothing, only move the dist-tag `latest` to this published version (X.Y.Z)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -39,6 +47,7 @@ env:
 jobs:
   source:
     name: Resolve ${{ inputs.ref }}
+    if: inputs.latest == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -54,9 +63,9 @@ jobs:
           persist-credentials: false
 
       # Every later job builds this commit, even if the ref moves meanwhile. Only an explicit
-      # dry_run=false publishes. The dist-tag is `latest` only for the highest stable release, as
-      # for the `latest` image tag (scripts/release-is-highest.sh), and `release-<major>.<minor>`
-      # otherwise, so a patch to an older line never moves `latest` back.
+      # dry_run=false publishes. The dist-tag is `latest` only within the line that `latest` is on
+      # (scripts/npm-dist-tag.sh), and `release-<major>.<minor>` otherwise, so a release never moves
+      # `latest` to another line. If npm does not answer, the run stops.
       - name: Resolve the commit, the version and the dist-tag
         id: resolve
         env:
@@ -66,7 +75,8 @@ jobs:
           set -euo pipefail
           sha=$(git rev-parse HEAD)
           version=$(jq -r .version clients/sqlite-ursula/package.json)
-          dist_tag=$(git ls-remote --tags --refs origin 'refs/tags/v*' | ./scripts/npm-dist-tag.sh "$version")
+          latest=$(curl -fsS --retry 3 https://registry.npmjs.org/-/package/@tonbo%2fsqlite-ursula/dist-tags | jq -er .latest)
+          dist_tag=$(./scripts/npm-dist-tag.sh "$version" "$latest")
           if [ "$DRY_RUN" = false ]; then dry_run=false; else dry_run=true; fi
           # npm provenance names the commit the run was dispatched on as the packages' source.
           if [ "$dry_run" = false ] && [ "$sha" != "$RUN_SHA" ]; then
@@ -265,3 +275,71 @@ jobs:
             fi
             npm publish "./$tarball" --provenance --access public --tag "$DIST_TAG" "${dry_run[@]}"
           done <publish-order.txt
+
+  latest:
+    name: ${{ inputs.dry_run == false && 'Move latest' || 'Move latest (dry run)' }}
+    if: inputs.latest != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - name: Install Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      # `npm dist-tag` signs in with the job's OIDC token from npm 11.21.0 on. Each package's
+      # trusted publisher on npmjs.com must also allow the action `npm dist-tag`, which is separate
+      # from publishing. The version that loses `latest` goes under `release-<major>.<minor>`,
+      # unless that tag already names a newer one. Safe to run again: a tag that is right stays.
+      - name: Move the dist-tags
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          LATEST: ${{ inputs.latest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$LATEST" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::latest must be a stable version, X.Y.Z"
+            exit 1
+          fi
+          if [ "$DRY_RUN" = false ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Move latest only from main."
+            exit 1
+          fi
+          npm install --global --no-audit --no-fund npm@11.21.3
+          echo "npm $(npm --version)"
+
+          registry=https://registry.npmjs.org
+          dist_tags() { curl -fsS --retry 3 "$registry/-/package/${1/\//%2f}/dist-tags"; }
+          tag() {
+            echo "$1 -> $2" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$DRY_RUN" = false ]; then npm dist-tag add "$1" "$2"; fi
+          }
+
+          # The platform packages this version installs, then the main package. Every one must have
+          # the version before any tag moves.
+          main=@tonbo/sqlite-ursula
+          platforms=$(curl -fsS --retry 3 "$registry/${main/\//%2f}/$LATEST" | jq -er '.optionalDependencies | keys_unsorted[]')
+          mapfile -t packages <<<"$platforms"
+          packages+=("$main")
+          for package in "${packages[@]}"; do
+            curl -fsS --retry 3 -o /dev/null "$registry/${package/\//%2f}/$LATEST"
+          done
+
+          for package in "${packages[@]}"; do
+            tags=$(dist_tags "$package")
+            current=$(jq -er .latest <<<"$tags")
+            if [ "$current" = "$LATEST" ]; then continue; fi
+            line="release-${current%.*}"
+            kept=$(jq -r --arg line "$line" '.[$line] // ""' <<<"$tags")
+            if [ "$(printf '%s\n' "$kept" "$current" | sort -V | tail -n 1)" != "$kept" ]; then
+              tag "$package@$current" "$line"
+            fi
+            tag "$package@$LATEST" latest
+          done
+          for package in "${packages[@]}"; do
+            echo "$package $(dist_tags "$package" | jq -c .)" | tee -a "$GITHUB_STEP_SUMMARY"
+          done

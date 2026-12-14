@@ -76,16 +76,19 @@ test "$(tags 0.9.0 0.10.0 | "$is_highest" 0.9.1)" = false
 test "$(tags | "$is_highest" 0.1.0)" = true
 test "$(tags 0.7.6 | "$is_highest" '')" = false
 
-test "$(tags "${released[@]}" | "$dist_tag" 0.8.0)" = latest
-test "$(tags "${released[@]}" 0.8.0 | "$dist_tag" 0.8.1)" = latest
-test "$(tags "${released[@]}" 0.8.0 | "$dist_tag" 0.7.7)" = release-0.7
-test "$(tags "${released[@]}" 0.8.0 | "$dist_tag" 0.7.6-patch2)" = release-0.7
-test "$(tags "${released[@]}" | "$dist_tag" 0.0.0-stage)" = release-0.0
-test "$(tags 0.10.0 | "$dist_tag" 0.9.3)" = release-0.9
+test "$("$dist_tag" 0.11.12 0.11.11)" = latest
+test "$("$dist_tag" 0.11.11 0.11.11)" = latest
+test "$("$dist_tag" 0.11.10 0.11.9)" = latest
+test "$("$dist_tag" 0.11.9 0.11.10)" = release-0.11
+test "$("$dist_tag" 0.12.3 0.11.11)" = release-0.12
+test "$("$dist_tag" 1.11.0 0.11.11)" = release-1.11
+test "$("$dist_tag" 0.11.12 0.12.2)" = release-0.11
+test "$("$dist_tag" 0.12.2-patch1 0.12.2)" = release-0.12
+test "$("$dist_tag" 0.0.0-stage 0.12.2)" = release-0.0
 
-for version in '' v0.8.0 0.8 main; do
-  if tags 0.7.6 | "$dist_tag" "$version" >/dev/null 2>&1; then
-    echo "dist-tag unexpectedly chose a tag for: ${version:-<empty>}" >&2
+for args in ' 0.12.2' 'v0.12.3 0.12.2' '0.12 0.12.2' 'main 0.12.2' '0.12.3 ' '0.12.3 null' '0.12.3 0.12' '0.12.3 0.12.2-patch1'; do
+  if "$dist_tag" "${args%% *}" "${args#* }" >/dev/null 2>&1; then
+    echo "dist-tag unexpectedly chose a tag for: $args" >&2
     exit 1
   fi
 done

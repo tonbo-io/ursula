@@ -400,6 +400,13 @@ at the release's version. The PyPI run waits for the `pypi` environment's
 reviewer. Either can be dispatched again by hand on the tag
 (`gh workflow run pypi-publish.yml --ref v<version> -f ref=v<version> -f dry_run=false`).
 
+An install without a version gets npm's `latest`, so a release takes `latest`
+only while `latest` is already on its `<major>.<minor>` line, and goes under
+`release-<major>.<minor>` otherwise (`scripts/npm-dist-tag.sh`). Move `latest`
+to another line on its own, once the servers people use run that line. It is a
+dry run without `-f dry_run=false`:
+`gh workflow run npm-publish.yml --ref main -f latest=<version>`.
+
 ## Security Considerations
 
 - `unsafe_code = "deny"` at the workspace level.

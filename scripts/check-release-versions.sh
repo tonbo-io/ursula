@@ -94,12 +94,12 @@ if [ -f "${notice}" ]; then
   fi
 fi
 
-# The docs' install commands pin the released image and chart.
-pins=$(grep -rhoE 'ghcr\.io/tonbo-io/ursula:[0-9][^ ]*|charts/ursula --version [0-9][^ ]*' \
+# The docs' install commands pin the released image, chart and npm package.
+pins=$(grep -rhoE 'ghcr\.io/tonbo-io/ursula:[0-9][^ ]*|charts/ursula --version [0-9][^ ]*|@tonbo/sqlite-ursula@[0-9][^ ]*' \
   docs/web/src/content/docs/pages || true)
 while IFS= read -r pin; do
   [ -n "${pin}" ] || continue
-  if [ "${pin##*[: ]}" != "${workspace}" ]; then
+  if [ "${pin##*[: @]}" != "${workspace}" ]; then
     echo "docs pin '${pin}' is not ${workspace}" >&2
     status=1
   fi
