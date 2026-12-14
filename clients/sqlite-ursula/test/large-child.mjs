@@ -10,7 +10,9 @@
 // - `import <file>`: `importSqlite` into the missing stream, which publishes its first snapshot.
 // - `cold`: opens the stream as its owner in the empty cache root, which builds the database from
 //   the latest snapshot and the log after it, counts `blobs` and exits: `opened`, with the open's
-//   epoch start_ms and end_ms for the runner samples (test/large-sample.py).
+//   epoch start_ms and end_ms for the runner samples (test/large-sample.py). The count reads every
+//   leaf page in order while the rest of the database still arrives: `scan_ms`.
+// - `fill`: opens like `cold` and waits, reading nothing, until no page is absent: `filled`.
 // - `owner`: opens like `cold`, then measures commits: SMALL_COMMITS small commits each followed by
 //   `synced()` (`small`), then rewrites the churn row, each commit followed by `synced()`, until the
 //   snapshot is due by the extension's own rule, `log_bytes` past `due_bytes`, then makes a small
@@ -74,9 +76,22 @@ async function cold(owner) {
 	const db = await open(url, { dir, signal: AbortSignal.timeout(LIMIT_MS) });
 	const ms = since(t);
 	const end_ms = Date.now();
+	const scan = performance.now();
 	const rows = db.prepare("SELECT count(*) AS n FROM blobs").get().n;
-	say({ event: "opened", ms, rows, owner, start_ms, end_ms });
+	say({ event: "opened", ms, rows, scan_ms: since(scan), owner, start_ms, end_ms });
 	return db;
+}
+
+async function filled() {
+	const t = performance.now();
+	const db = await open(url, { dir, signal: AbortSignal.timeout(LIMIT_MS) });
+	const absent = db.status().fill.absent_pages;
+	while (db.status().fill.absent_pages > 0) {
+		if (since(t) > LIMIT_MS) throw new Error(`still filling: ${JSON.stringify(db.status().fill)}`);
+		await new Promise((r) => setTimeout(r, 20));
+	}
+	say({ event: "filled", ms: since(t), absent, fill: db.status().fill });
+	db.close();
 }
 
 async function commit(db, sql, ...params) {
@@ -178,6 +193,8 @@ try {
 		say({ event: "imported", ms: since(t), imported });
 	} else if (command === "cold") {
 		(await cold(false)).close();
+	} else if (command === "fill") {
+		await filled();
 	} else if (command === "owner") {
 		await owner();
 	} else {
