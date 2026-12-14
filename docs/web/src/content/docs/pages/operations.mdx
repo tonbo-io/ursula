@@ -820,6 +820,8 @@ Never point two clusters at one prefix, and never point a new cluster at the sou
 
 0.12.2 upgrades 0.12.0 and 0.12.1 in place with an ordinary rolling restart (`helm upgrade`), with no fresh install. Its cold compaction never merges an index entry over bytes that state still holds, and `ursulactl restore --check-only` checks a copy of the cold objects without importing (see [Copying cold objects](#copying-cold-objects)). See the [0.12.2 release notes](/docs/release-notes#0122).
 
+0.12.3 changes only the SQLite client, so a cluster of 0.12.2 needs no upgrade for it. See the [0.12.3 release notes](/docs/release-notes#0123).
+
 ## Upgrading to 0.11
 
 **0.11.0 is a breaking release.** It moves the storage and protocol format to format epoch 7. A 0.11 node refuses epoch-6 Raft WAL directories and object-storage prefixes at startup and refuses 0.10 peers, and a 0.10 node refuses 0.11 peers. The backup format stays 5, so the data moves by backup and restore: `ursulactl restore` of 0.11 restores a 0.10 backup into a fresh 0.11 cluster. There is no in-place upgrade, no rolling upgrade and no rollback. If you cannot move your data yet, stay on 0.10.1.

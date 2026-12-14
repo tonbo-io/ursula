@@ -3,6 +3,21 @@ title: Release notes
 description: Changes that affect clients and operators, newest first.
 ---
 
+## 0.12.3
+
+0.12.3 is a patch of 0.12 and interoperates with 0.12.0 through 0.12.2: format epoch 8, backup format 8, protocol line `12` and every storage, wire and protocol format are unchanged. Nodes, gateways and extensions of 0.12.0 through 0.12.3 run in one cluster and open, read and import the same streams. Only the SQLite client changes: the server, the gateway and `ursulactl` are those of 0.12.2 under a new version. Upgrade the client by installing `@tonbo/sqlite-ursula` or `sqlite-ursula` 0.12.3; a cluster upgrades in place with an ordinary rolling restart (`helm upgrade`), at any time. Rolling back to 0.12.2 is safe.
+
+### `@tonbo/sqlite-ursula` and `sqlite-ursula`
+
+- **A database folder that a 0.11 client was started on once keeps every commit.** A 0.11 client started on a folder of 0.12 is refused by the server, but only after it applied the commits of the local log to the database file. A 0.12 client that opened the folder next did not see that: it later fetched the older snapshot's copy of those pages over the commits, or left them out of the next snapshot it published. 0.12.3 reads those commits back from the local log when it opens the folder, before it fetches a page or publishes a snapshot (#1021). A start of 0.11 while the server is out of reach is not covered: 0.11 then opens the database on those files, so open the database with an empty `dir` after one.
+- **A refused server line names the package to install.** The message of `protocol_mismatch` gives the install commands of the 0.11 packages for a 0.11 server, for Node.js and for Python (#1021).
+
+### Known issues
+
+The known issues of [0.12.2](#0122) are unchanged. One more was found in it and remains:
+
+- **The rest of a large database arrives slowly.** An open does not download the database, and its other pages arrive in the background afterwards, one 256 KiB request at a time: about two minutes for 900 MiB where a 0.11 client took about 12 seconds to download it whole. Until its page is there, a statement waits for it.
+
 ## 0.12.2
 
 0.12.2 is a patch of 0.12 and interoperates with 0.12.0 and 0.12.1: format epoch 8, backup format 8, protocol line `12` and every storage, wire and protocol format are unchanged. Nodes, gateways and extensions of 0.12.0 through 0.12.2 run in one cluster and open, read and import the same streams. Upgrade a cluster in place with an ordinary rolling restart (`helm upgrade`); the SQLite client changes only its version. Rolling back to 0.12.0 or 0.12.1 is safe.

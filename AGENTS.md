@@ -6,7 +6,7 @@ Ursula is a self-hosted, distributed Durable Streams server for replayable, appe
 
 The server uses a thread-per-core, multi-Raft architecture: each stream hashes to one Raft group, that group has one replica on each voter node, and the same group ID is owned by a deterministic core on every node. Groups replicate independently with no cross-group transaction path.
 
-- **Version**: 0.12.2 (pre-1.0)
+- **Version**: 0.12.3 (pre-1.0)
 - **License**: Apache-2.0
 - **Repository**: <https://github.com/tonbo-io/ursula>
 - **Homepage**: <https://ursula.tonbo.io>
@@ -408,7 +408,8 @@ dry run without `-f dry_run=false`:
 `gh workflow run npm-publish.yml --ref main -f latest=<version>`. A release runs
 the workflow of its own tag: cut `release/<major>.<minor>` from a commit that has
 this rule. `release/0.11` does not have it, so a patch of 0.11 takes `latest`:
-move `latest` back to the newest release of its line with the same command.
+move `latest` back to the newest release of the line it was on with the same
+command.
 
 PyPI has no tags: pip takes the highest version that is not yanked. While npm's
 `latest` is on an older line, do not approve a newer line's release in the
