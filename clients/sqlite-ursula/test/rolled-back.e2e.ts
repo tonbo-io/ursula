@@ -6,11 +6,8 @@
 // - where it held every page, so the next snapshot would keep the older segments of the last one;
 //   the database there has several packs, since a snapshot of a single one writes all of it again
 // 0.11 is its last release, from npm.
-import { execFileSync } from "node:child_process";
-import { readdirSync } from "node:fs";
-import { join } from "node:path";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
-import { Child, fromStream, freshDir, killChildren, stream } from "./kit.ts";
+import { Child, fromStream, freshDir, killChildren, released, stream } from "./kit.ts";
 
 afterEach(killChildren);
 
@@ -40,16 +37,7 @@ async function synced(c: Child): Promise<void> {
 describe("one start of release 0.11 in the folder", () => {
 	let older = "";
 	beforeAll(() => {
-		const dest = freshDir();
-		const arch = process.arch === "arm64" ? "arm64" : "x64";
-		const platform = process.platform === "darwin" ? `darwin-${arch}` : `linux-${arch}-gnu`;
-		execFileSync("npm", ["pack", `@tonbo/sqlite-ursula-${platform}@0.11.11`, "--pack-destination", dest]);
-		const tarball = readdirSync(dest).find((n) => n.endsWith(".tgz"));
-		expect(tarball).toBeDefined();
-		execFileSync("tar", ["-xzf", join(dest, tarball as string), "-C", dest]);
-		const library = readdirSync(join(dest, "package")).find((n) => n.startsWith("libsqlite_ursula_vfs."));
-		expect(library).toBeDefined();
-		older = join(dest, "package", library as string);
+		older = released("0.11.11");
 	});
 
 	for (const held of [false, true]) {
