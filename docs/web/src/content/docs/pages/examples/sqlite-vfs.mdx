@@ -8,13 +8,13 @@ sidebarTitle: SQLite (VFS)
 Start a single node in a terminal of its own. It keeps nothing across restarts.
 
 ```bash
-docker run --rm -p 4437:4437 ghcr.io/tonbo-io/ursula:0.12.2
+docker run --rm -p 4437:4437 ghcr.io/tonbo-io/ursula:0.12.3
 ```
 
 Install the package, which needs Node.js 22.19 or later, and run:
 
 ```bash
-npm install @tonbo/sqlite-ursula@0.12.2
+npm install @tonbo/sqlite-ursula@0.12.3
 ```
 
 ```ts
@@ -199,7 +199,7 @@ Alerts worth setting:
 Install Pi Durable next to the package:
 
 ```bash
-npm install @tonbo/sqlite-ursula@0.12.2 @earendil-works/pi-durable
+npm install @tonbo/sqlite-ursula@0.12.3 @earendil-works/pi-durable
 ```
 
 Persist a Pi harness in an Ursula stream with Pi's own idiom, only the storage swapped. `@tonbo/sqlite-ursula/pi` opens the storage by URL:
