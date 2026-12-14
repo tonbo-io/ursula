@@ -14,21 +14,21 @@ set -euo pipefail
 version=${1:-}
 latest=${2:-}
 
-if [[ ! "$latest" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+if [[ ! "$latest" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
   echo "not a stable version under latest: ${latest:-<empty>}" >&2
   exit 1
 fi
-latest_line="${BASH_REMATCH[1]}"
+latest_major=$((10#${BASH_REMATCH[1]})) latest_minor=$((10#${BASH_REMATCH[2]}))
 
-if [[ ! "$version" =~ ^([0-9]+\.[0-9]+)\.[0-9]+ ]]; then
+if [[ ! "$version" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+ ]]; then
   echo "not a release version: ${version:-<empty>}" >&2
   exit 1
 fi
-line="${BASH_REMATCH[1]}"
+major=$((10#${BASH_REMATCH[1]})) minor=$((10#${BASH_REMATCH[2]}))
 
-if [ "$line" = "$latest_line" ]; then
+if ((major == latest_major && minor == latest_minor)); then
   echo same
-elif [ "$(printf '%s\n' "$line" "$latest_line" | sort -V | tail -n 1)" = "$line" ]; then
+elif ((major > latest_major || (major == latest_major && minor > latest_minor))); then
   echo newer
 else
   echo older
