@@ -15,21 +15,13 @@ set -euo pipefail
 version=${1:-}
 latest=${2:-}
 
-if [[ ! "$latest" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
-  echo "not a stable version under latest: ${latest:-<empty>}" >&2
-  exit 1
-fi
-latest_line="${BASH_REMATCH[1]}"
+# Also refuses a <version> or <latest> that is none.
+line=$("$(dirname -- "$0")/npm-latest-line.sh" "$version" "$latest")
 
-if [[ ! "$version" =~ ^([0-9]+\.[0-9]+)\.[0-9]+ ]]; then
-  echo "not a release version: ${version:-<empty>}" >&2
-  exit 1
-fi
-line="${BASH_REMATCH[1]}"
-
-if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$line" = "$latest_line" ] &&
+if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$line" = same ] &&
   [ "$(printf '%s\n' "$latest" "$version" | sort -V | tail -n 1)" = "$version" ]; then
   echo latest
 else
-  echo "release-${line}"
+  IFS=. read -r major minor _ <<<"$version"
+  echo "release-${major}.${minor}"
 fi
