@@ -1,5 +1,5 @@
-import { type ChildProcess, spawn } from "node:child_process";
-import { appendFileSync, mkdtempSync } from "node:fs";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { appendFileSync, mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -24,6 +24,20 @@ export const ext = (): string => {
 	if (path === undefined || path.length === 0) throw new Error("set SQLITE_URSULA_VFS");
 	return path;
 };
+
+/** The extension of the published release `version`, from npm. */
+export function released(version: string): string {
+	const dest = freshDir();
+	const arch = process.arch === "arm64" ? "arm64" : "x64";
+	const platform = process.platform === "darwin" ? `darwin-${arch}` : `linux-${arch}-gnu`;
+	execFileSync("npm", ["pack", `@tonbo/sqlite-ursula-${platform}@${version}`, "--pack-destination", dest]);
+	const tarball = readdirSync(dest).find((name) => name.endsWith(".tgz"));
+	if (tarball === undefined) throw new Error(`npm packed nothing for ${version}`);
+	execFileSync("tar", ["-xzf", join(dest, tarball), "-C", dest]);
+	const library = readdirSync(join(dest, "package")).find((name) => name.startsWith("libsqlite_ursula_vfs."));
+	if (library === undefined) throw new Error(`the package of ${version} holds no extension`);
+	return join(dest, "package", library);
+}
 
 let n = 0;
 /** Paths allocated by this test, including streams a failed open never created. */

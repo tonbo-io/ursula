@@ -3,6 +3,27 @@ title: Release notes
 description: Changes that affect clients and operators, newest first.
 ---
 
+## 0.12.4
+
+0.12.4 is a patch of 0.12 and interoperates with 0.12.0 through 0.12.3: format epoch 8, backup format 8, protocol line `12` and every storage, wire and protocol format are unchanged. Nodes, gateways and extensions of 0.12.0 through 0.12.4 run in one cluster and open, read and import the same streams. Only the SQLite client changes: the server, the gateway and `ursulactl` are those of 0.12.2 under a new version. Upgrade the client by installing `@tonbo/sqlite-ursula` or `sqlite-ursula` 0.12.4; a cluster upgrades in place with an ordinary rolling restart (`helm upgrade`), at any time. Rolling back to 0.12.3 is safe.
+
+### `@tonbo/sqlite-ursula` and `sqlite-ursula`
+
+- **The rest of a large database arrives much faster.** An open does not download the database; its other pages arrive in the background. With 30 ms for each object read, the pages of a 900 MiB database now arrive in about 10 seconds where 0.12.3 took about two minutes, and a query that reads the whole database right after the open takes about 13 seconds. A background read now fetches up to 4 MiB at once instead of 256 KiB, three run at a time, and a statement that reads the file in order fetches ahead the same way. After a failure it asks for less, and a statement that waits too long for a large answer asks again for its own pages alone (#1023).
+- **Two connections reading a database that is still arriving no longer block each other.** In 0.12.0 to 0.12.3 a read could wait for a background read that was paused for another statement. It failed with `unavailable` after 30 seconds (`pageFetchMs`), and the rest of the database stopped arriving until the database was opened again (#1023).
+
+What this changes for an application:
+
+- **The default download limit is 128 MiB/s**, up from 32 MiB/s. Set `fillBytesPerSecond` (`fill_bytes_per_second` in Python) to keep the old one.
+- **Memory.** The databases of one process that are still arriving together use up to about 16 MiB more than before.
+- **Threads.** A large database can use up to four more threads for its requests. They stay until the process ends.
+
+### Known issues
+
+The known issues of [0.12.3](#0123) are unchanged, except that the rest of a large database no longer arrives slowly. One remains of it:
+
+- **A query waits for data that has not arrived.** While a statement fetches pages from the server, the thread that runs it waits. In Node.js that blocks the event loop, unless the statement runs in a worker thread.
+
 ## 0.12.3
 
 0.12.3 is a patch of 0.12 and interoperates with 0.12.0 through 0.12.2: format epoch 8, backup format 8, protocol line `12` and every storage, wire and protocol format are unchanged. Nodes, gateways and extensions of 0.12.0 through 0.12.3 run in one cluster and open, read and import the same streams. Only the SQLite client changes: the server, the gateway and `ursulactl` are those of 0.12.2 under a new version. Upgrade the client by installing `@tonbo/sqlite-ursula` or `sqlite-ursula` 0.12.3; a cluster upgrades in place with an ordinary rolling restart (`helm upgrade`), at any time. Rolling back to 0.12.2 is safe.

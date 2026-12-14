@@ -8,13 +8,13 @@ sidebarTitle: SQLite (VFS)
 Start a single node in a terminal of its own. It keeps nothing across restarts.
 
 ```bash
-docker run --rm -p 4437:4437 ghcr.io/tonbo-io/ursula:0.12.3
+docker run --rm -p 4437:4437 ghcr.io/tonbo-io/ursula:0.12.4
 ```
 
 Install the package, which needs Node.js 22.19 or later, and run:
 
 ```bash
-npm install @tonbo/sqlite-ursula@0.12.3
+npm install @tonbo/sqlite-ursula@0.12.4
 ```
 
 ```ts
@@ -166,7 +166,7 @@ A moved cache goes into `salvage/` in the stream's cache directory as a plain SQ
 
 A database whose stream holds a packed snapshot (a server of 0.12 or later) opens without downloading it whole: the open fetches the snapshot's index, the pages around page 1 and the log after the snapshot, so its time does not depend on the database's size. The other pages are absent until read.
 
-- A statement that reads an absent page fetches its 64-page segment (256 KiB) from the snapshot and waits for it, up to `pageFetchMs`. Reads that go through the file in order fetch ahead, up to 4 MiB at a time. Past it the statement fails with `SQLITE_IOERR_READ` and `refused` `unavailable` (action `retry`). SQLite rolls back its transaction, nothing resets and the database stays usable.
+- A statement that reads an absent page fetches its 64-page segment (256 KiB) from the snapshot and waits for it, up to `pageFetchMs`. Past it the statement fails with `SQLITE_IOERR_READ` and `refused` `unavailable` (action `retry`). SQLite rolls back its transaction, nothing resets and the database stays usable. Statements that read the file in order fetch ahead, up to 4 MiB at a time.
 - With `fill: "background"` (the default) the absent pages arrive in the background at up to `fillBytesPerSecond`, statements' reads first. `status().fill.absent_pages` reaching 0 means the whole database is local.
 - A snapshot publishes only the 64-page segments written since the snapshot before it, so its cost follows the changes, not the database's size. A snapshot falls due once 8 to 64 MiB of commits accumulate.
 - A database whose latest snapshot is one body, such as one restored from a 0.11 backup, downloads that snapshot whole, in concurrent ranged reads, at every fresh open (each new host, reader cache and empty cache root) until its owner replaces it with a packed snapshot. The owner publishes that snapshot as soon as it opens the database, with no commit needed; it uploads every page once, needs free disk of about the database's compressed size, and grows the WAL while it encodes.
@@ -199,7 +199,7 @@ Alerts worth setting:
 Install Pi Durable next to the package:
 
 ```bash
-npm install @tonbo/sqlite-ursula@0.12.3 @earendil-works/pi-durable
+npm install @tonbo/sqlite-ursula@0.12.4 @earendil-works/pi-durable
 ```
 
 Persist a Pi harness in an Ursula stream with Pi's own idiom, only the storage swapped. `@tonbo/sqlite-ursula/pi` opens the storage by URL:
