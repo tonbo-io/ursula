@@ -1,7 +1,8 @@
 // The large-database measurement (runs only with LARGE_SIZES set, against a real Ursula with a cold
 // store; .github/workflows/sqlite-vfs-large.yml dispatches it): for each size in LARGE_SIZES, MiB of
 // compressed snapshot, test/large-child.mjs generates a database whose snapshot is about that size,
-// imports it into a stream of its own, opens it cold in an empty cache root, opens it as the owner
+// imports it into a stream of its own, opens it cold in an empty cache root and reads it through,
+// opens it in another and waits until it is all there, opens it as the owner
 // and measures commits until the extension's own rule makes a snapshot due and it is published,
 // and opens it cold again. It reports each size's numbers in the job summary and, with LARGE_OUT,
 // one JSON line per size there. It asserts only that each step completes and that every open sees
@@ -77,6 +78,9 @@ describe.runIf(sizes.length > 0 && !onModel())("a large database on a real Ursul
 					const cold1 = (await run(s.url, coldDir, ["cold"]))("opened");
 					rmSync(coldDir, { recursive: true, force: true });
 					expect(cold1.rows).toBe(generated.rows);
+					const fillDir = freshDir();
+					const filled = (await run(s.url, fillDir, ["fill"]))("filled");
+					rmSync(fillDir, { recursive: true, force: true });
 					const ownerDir = freshDir();
 					const ownerEvents = await run(s.url, ownerDir, ["owner"]);
 					const owner = { opened: ownerEvents("opened"), small: ownerEvents("small"), due: ownerEvents("due"), published: ownerEvents("published") };
@@ -88,7 +92,7 @@ describe.runIf(sizes.length > 0 && !onModel())("a large database on a real Ursul
 					const cold2 = (await run(s.url, coldDir2, ["cold"]))("opened");
 					rmSync(coldDir2, { recursive: true, force: true });
 					expect(cold2.rows).toBe(generated.rows);
-					const result = { size_mib: size, generated, imported, first, cold1, owner, second, cold2 };
+					const result = { size_mib: size, generated, imported, first, cold1, filled, owner, second, cold2 };
 					if (process.env.LARGE_OUT) appendFileSync(process.env.LARGE_OUT, `${JSON.stringify(result)}\n`);
 					report(
 						[
@@ -100,6 +104,8 @@ describe.runIf(sizes.length > 0 && !onModel())("a large database on a real Ursul
 							`| database file | ${mib(Number(generated.db_bytes))} (${generated.rows} rows) |`,
 							`| import (first snapshot published) | ${imported.ms} ms |`,
 							`| cold open in an empty root, after import | ${cold1.ms} ms |`,
+							`| then a read of every row in order, while the rest arrives | ${cold1.scan_ms} ms |`,
+							`| open in an empty root until no page is absent | ${filled.ms} ms (${filled.absent} pages absent at the open) |`,
 							`| owner open in an empty root | ${owner.opened.ms} ms |`,
 							`| small commit, local p50 / p99 | ${p(owner.small.local)} |`,
 							`| small commit + synced(), p50 / p99 | ${p(owner.small.synced)} |`,
