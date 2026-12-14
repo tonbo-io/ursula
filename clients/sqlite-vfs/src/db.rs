@@ -703,7 +703,9 @@ fn take(name: &OpenKey, open: OpenId, timeout_ms: u64) -> Result<Option<Opened>,
             entry.page_fetch_ms
         });
     let background_fill = entry.as_ref().is_none_or(|e| e.background_fill);
-    let fill_rate = entry.as_ref().map_or(32 << 20, |e| e.fill_bytes_per_second);
+    let fill_rate = entry
+        .as_ref()
+        .map_or(128 << 20, |e| e.fill_bytes_per_second);
     let url = entry.map(|entry| entry.url).unwrap_or_default();
     let bound = match outcome {
         Ok(bound) => bound,

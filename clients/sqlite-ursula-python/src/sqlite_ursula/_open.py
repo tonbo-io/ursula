@@ -140,7 +140,7 @@ def open(  # noqa: A001 - the package's entry point, as Node's `open`
       writes fail with ``backlog_full``. By default 64 MiB.
     - ``page_fetch_ms``: an absent page fetch deadline in milliseconds, 30000 by default.
     - ``fill``: ``"background"`` (default) fills missing segments, ``"lazy"`` fetches only on reads.
-    - ``fill_bytes_per_second``: background download limit, 32 MiB/s by default.
+    - ``fill_bytes_per_second``: background download limit, 128 MiB/s by default.
     - ``timeout``: how many seconds the open may take, 30 by default.
     - ``busy_timeout``: ``sqlite3.connect``'s ``timeout``, 5 seconds by default, since the
       connections of a binding share its files.

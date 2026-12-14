@@ -63,7 +63,7 @@ impl Default for OpenOptions {
         OpenOptions {
             page_fetch_ms: crate::lazy::DEFAULT_PAGE_FETCH_MS,
             background_fill: true,
-            fill_bytes_per_second: 32 << 20,
+            fill_bytes_per_second: 128 << 20,
             max_pending_bytes: DEFAULT_MAX_PENDING_BYTES,
             activation: None,
             token: None,

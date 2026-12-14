@@ -134,6 +134,10 @@ use crate::wire::Request;
 /// preparing its source.
 const REKEY_RECHECK_MS: u64 = 1_000;
 
+/// Background fills of a binding at once, after the first has brought the index: each reads at most
+/// [`crate::lazy::RUN_SEGMENTS`] and holds it twice, so with a demand read they hold at most 32 MiB.
+const BACKGROUND_FILLS: usize = 3;
+
 /// A local operation that failed: the binding resets `local_damage`.
 #[derive(Debug, thiserror::Error)]
 enum LocalFailure {
@@ -152,9 +156,11 @@ enum LocalFailure {
 enum Owner {
     Open(OpenId),
     Donor(BindingId),
+    /// The fill of the run from this segment on.
     Fill(BindingId, u32),
-    /// Retained through cancellation until the worker returns; retirement waits for it.
-    FillDisk(BindingId, u32),
+    /// The same, with the run's length. Retained through cancellation until the worker returns;
+    /// retirement waits for it.
+    FillDisk(BindingId, u32, u32),
     Replicator(BindingId, RequestId),
     /// A rebuild's read.
     Rebuild(BindingId),
@@ -408,6 +414,22 @@ impl Unconnected {
     }
 }
 
+/// The run `segment` lies in, if it lies in one.
+fn run_of(runs: &[(u32, u32)], segment: u32) -> Option<(u32, u32)> {
+    runs.iter().copied().find(|(first, count)| {
+        segment
+            .checked_sub(*first)
+            .is_some_and(|within| within < *count)
+    })
+}
+
+/// Of the `count` segments from `segment` on, those before the next run.
+fn before_runs(runs: &[(u32, u32)], segment: u32, count: u32) -> u32 {
+    runs.iter()
+        .filter_map(|(first, _)| first.checked_sub(segment))
+        .fold(count, u32::min)
+}
+
 fn min(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -428,7 +450,7 @@ struct Background {
     /// Pages only become present within a binding; never scan the filled prefix again.
     cursor: u32,
     exhausted: bool,
-    /// Bootstrap one index download, then allow the ordinary two pack reads.
+    /// Bootstrap one index download, then allow [`BACKGROUND_FILLS`].
     slots: usize,
 }
 
@@ -458,6 +480,7 @@ struct RekeyWork {
 #[derive(Debug)]
 pub(crate) struct Core {
     background: BTreeMap<BindingId, Background>,
+    /// By the first segment of their runs, which never overlap within a binding.
     fills: BTreeMap<(BindingId, u32), super::fill::Fill>,
     rekeys: BTreeMap<BindingId, RekeyWork>,
     rekey_ready: BTreeSet<BindingId>,
@@ -565,7 +588,7 @@ impl Core {
             {
                 return None;
             }
-            let active = self.active_fills(*id);
+            let active = self.fill_runs(*id).len();
             (active < bg.slots && (!bg.exhausted || active == 0)).then_some(Some(bg.retry_at))
         });
         opens
@@ -575,11 +598,7 @@ impl Core {
             .chain(readers)
             .chain(self.rekeys.values().map(|r| r.donor.wake_at))
             .chain(self.fills.iter().map(|(key, f)| {
-                if self
-                    .ios
-                    .values()
-                    .any(|owner| *owner == Owner::FillDisk(key.0, key.1))
-                {
+                if self.disk_pending(*key) {
                     return (!f.background).then_some(f.deadline);
                 }
                 if f.parked && self.demand_pending(key.0) {
@@ -1667,28 +1686,30 @@ impl Core {
             .retain(|_, owner| !matches!(owner, Owner::Fill(id, _) if *id == binding));
     }
 
-    /// A timed-out demand leaves its dispatched disk job as a tombstone. It still occupies a
+    /// The runs no new fill of the binding may touch, each its first segment and its length. A
+    /// timed-out demand leaves its dispatched disk job as a tombstone: its run still occupies a
     /// slot after the Fill and its waiters are gone.
-    fn active_fills(&self, binding: BindingId) -> usize {
-        self.fills
-            .keys()
-            .filter(|(id, _)| *id == binding)
-            .count()
-            .saturating_add(
-                self.ios
-                    .values()
-                    .filter(|owner| {
-                        matches!(owner, Owner::FillDisk(id, segment)
-                if *id == binding && !self.fills.contains_key(&(*id, *segment)))
-                    })
-                    .count(),
-            )
+    fn fill_runs(&self, binding: BindingId) -> Vec<(u32, u32)> {
+        let fills = self
+            .fills
+            .iter()
+            .filter(|((id, _), _)| *id == binding)
+            .map(|((_, segment), fill)| (*segment, fill.count));
+        let tombstones = self.ios.values().filter_map(|owner| match owner {
+            Owner::FillDisk(id, segment, count)
+                if *id == binding && !self.fills.contains_key(&(*id, *segment)) =>
+            {
+                Some((*segment, *count))
+            }
+            _ => None,
+        });
+        fills.chain(tombstones).collect()
     }
 
-    fn segment_disk_pending(&self, binding: BindingId, segment: u32) -> bool {
-        self.ios
-            .values()
-            .any(|owner| *owner == Owner::FillDisk(binding, segment))
+    fn disk_pending(&self, (binding, segment): (BindingId, u32)) -> bool {
+        self.ios.values().any(
+            |owner| matches!(owner, Owner::FillDisk(id, s, _) if (*id, *s) == (binding, segment)),
+        )
     }
 
     fn retire_now(&mut self, binding: BindingId, now_ms: u64) {
@@ -1796,7 +1817,8 @@ impl Core {
             if bg.retry_at > now_ms || self.demand_pending(binding) {
                 continue;
             }
-            let active = self.active_fills(binding);
+            let runs = self.fill_runs(binding);
+            let active = runs.len();
             if active >= bg.slots {
                 continue;
             }
@@ -1808,8 +1830,9 @@ impl Core {
             }
             let handle = Arc::clone(&bg.handle);
             let url = Arc::clone(&bg.url);
+            let (rate, free) = (bg.rate, bg.slots.saturating_sub(active));
             let mut cursor = bg.cursor;
-            let mut segments = Vec::new();
+            let mut starts = Vec::new();
             let count;
             {
                 let cache = handle.fill.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1829,19 +1852,18 @@ impl Core {
                 // At most 256 segments (16K page bits) under xWrite's lock per wake. The next
                 // wake resumes at cursor even if this slice contained no absent segment.
                 let stop = cursor.saturating_add(256).min(count);
-                while cursor < stop && segments.len() < bg.slots.saturating_sub(active) {
+                while cursor < stop && starts.len() < free {
                     let segment = cursor;
-                    cursor = cursor.saturating_add(1);
-                    if self.fills.contains_key(&(binding, segment))
-                        || self.segment_disk_pending(binding, segment)
-                    {
-                        continue;
-                    }
-                    let first = segment.saturating_mul(64).saturating_add(1);
-                    if (first..=first.saturating_add(63).min(map.fetch_limit))
-                        .any(|p| !map.is_present(p))
-                    {
-                        segments.push(segment);
+                    if let Some((first, run)) = run_of(&runs, segment) {
+                        cursor = first.saturating_add(run);
+                    } else if cache.lacks(segment) {
+                        let most = before_runs(&runs, segment, cache.reads.background(rate))
+                            .min(stop.saturating_sub(segment));
+                        let run = cache.run(segment, most);
+                        starts.push((segment, run));
+                        cursor = segment.saturating_add(run);
+                    } else {
+                        cursor = segment.saturating_add(1);
                     }
                 }
             }
@@ -1849,9 +1871,14 @@ impl Core {
                 bg.cursor = cursor;
                 bg.exhausted = cursor >= count;
             }
-            for segment in segments {
-                match super::fill::Fill::new(Arc::clone(&handle), Arc::clone(&url), segment, now_ms)
-                {
+            for (segment, run) in starts {
+                match super::fill::Fill::run(
+                    Arc::clone(&handle),
+                    Arc::clone(&url),
+                    segment,
+                    run,
+                    now_ms,
+                ) {
                     Ok(mut fill) => {
                         fill.background = true;
                         let step = fill.next();
@@ -1938,10 +1965,11 @@ impl Core {
                     if let Some(old) = self.fills.remove(&key) {
                         self.ios
                             .retain(|_, owner| *owner != Owner::Fill(key.0, key.1));
-                        match super::fill::Fill::new(
+                        match super::fill::Fill::run(
                             Arc::clone(&old.handle),
                             Arc::clone(&old.url),
                             key.1,
+                            old.count,
                             now_ms,
                         ) {
                             Ok(mut fill) => {
@@ -1949,7 +1977,7 @@ impl Core {
                                 fill.waiters = old.waiters;
                                 fill.background = old.background;
                                 fill.reserved = old.reserved;
-                                if self.segment_disk_pending(key.0, key.1) {
+                                if self.disk_pending(key) {
                                     // As in `fetch_page`: the disk job still out answers it.
                                     self.fills.insert(key, fill);
                                 } else {
@@ -1994,12 +2022,25 @@ impl Core {
         waiter: std::sync::mpsc::Sender<Result<(), crate::lazy::FetchError>>,
         now_ms: u64,
     ) -> Vec<Io> {
-        let key = (binding, segment);
-        if !self.fills.contains_key(&key) && self.segment_disk_pending(binding, segment) {
+        let runs = self.fill_runs(binding);
+        let (first, count) = {
+            let mut cache = handle.fill.lock().unwrap_or_else(PoisonError::into_inner);
+            let run = run_of(&runs, segment).unwrap_or_else(|| {
+                let most = cache.reads.demanded(segment);
+                (
+                    segment,
+                    cache.run(segment, before_runs(&runs, segment, most)),
+                )
+            });
+            cache.reads.passed(run.0.saturating_add(run.1));
+            run
+        };
+        let key = (binding, first);
+        if !self.fills.contains_key(&key) && self.disk_pending(key) {
             // A disk job of an earlier attempt is still out: the demand waits for it, under its
             // own deadline, with no request of its own. Its result answers the demand, a failure
             // through the ordinary retry from an index.
-            match super::fill::Fill::new(handle, url, segment, now_ms) {
+            match super::fill::Fill::run(handle, url, first, count, now_ms) {
                 Ok(mut fill) => {
                     fill.waiters.push(waiter);
                     self.fills.insert(key, fill);
@@ -2023,7 +2064,7 @@ impl Core {
             }
             return Vec::new();
         }
-        let mut fill = match super::fill::Fill::new(handle, url, segment, now_ms) {
+        let mut fill = match super::fill::Fill::run(handle, url, first, count, now_ms) {
             Ok(fill) => fill,
             Err(e) => {
                 let _sent = waiter.send(Err(e));
@@ -2074,6 +2115,12 @@ impl Core {
                 // A demand takeover that fails still leaves this segment for the background
                 // cursor; retry it later without counting the demand error in this layer.
                 if matches!(&result, Err(error) if *error != crate::lazy::FetchError::Retired) {
+                    fill.handle
+                        .fill
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .reads
+                        .failed();
                     self.background_failed(key.0, key.1, now_ms);
                 }
                 // A `stale` reader resets too: reviving it would fail every absent read again.
@@ -2100,7 +2147,7 @@ impl Core {
                 if matches!(request.target, crate::wire::Target::Pack { .. })
                     && let Some(bg) = self.background.get_mut(&key.0)
                 {
-                    bg.slots = 2;
+                    bg.slots = BACKGROUND_FILLS;
                 }
                 if fill.background && self.demand_pending(key.0) {
                     fill.parked = true;
@@ -2132,6 +2179,7 @@ impl Core {
                     return;
                 }
                 fill.reserved = None;
+                fill.sent(now_ms);
                 let id = IoId(self.id());
                 self.ios.insert(id, Owner::Fill(key.0, key.1));
                 ios.push(Io::Http(HttpIo {
@@ -2143,7 +2191,8 @@ impl Core {
             }
             Step::Disk(job) => {
                 let id = IoId(self.id());
-                self.ios.insert(id, Owner::FillDisk(key.0, key.1));
+                self.ios
+                    .insert(id, Owner::FillDisk(key.0, key.1, fill.count));
                 ios.push(Io::Disk(DiskIo {
                     id,
                     job: DiskJob::Fill(job),
@@ -2158,11 +2207,7 @@ impl Core {
             .fills
             .iter()
             .filter_map(|(key, f)| {
-                if self
-                    .ios
-                    .values()
-                    .any(|owner| *owner == Owner::FillDisk(key.0, key.1))
-                {
+                if self.disk_pending(*key) {
                     return (!f.background && now_ms >= f.deadline).then_some(*key);
                 }
                 if f.parked
@@ -2290,7 +2335,7 @@ impl Core {
                     self.donor_step(binding, work, step, now_ms, &mut ios);
                 }
             }
-            Some(Owner::FillDisk(binding, segment)) => {
+            Some(Owner::FillDisk(binding, segment, _)) => {
                 let result = match done {
                     DiskDone::Filled(result) => result,
                     _ => Err(crate::lazy::FetchError::Unavailable(
@@ -2301,9 +2346,13 @@ impl Core {
                     let step = fill.disk_done(result, now_ms);
                     self.fill_step((binding, segment), fill, step, now_ms, &mut ios);
                 } else if result.is_err() {
-                    // A tombstone failed: the background filler passed over the segment while
-                    // the job was out, so it comes back to it.
+                    // A tombstone failed: the background filler passed over the run while the job
+                    // was out, so it comes back to it.
                     self.background_failed(binding, segment, now_ms);
+                } else if let Some(bg) = self.background.get_mut(&binding) {
+                    // The job may have filled only a part of the run.
+                    bg.cursor = bg.cursor.min(segment);
+                    bg.exhausted = false;
                 }
             }
             None | Some(Owner::Replicator(..) | Owner::Rebuild(_) | Owner::Fill(..)) => {}

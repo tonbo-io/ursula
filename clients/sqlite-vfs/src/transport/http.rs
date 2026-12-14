@@ -311,7 +311,7 @@ const MAX_IDLE: usize = 1024;
 /// An agent whose requests time out after `timeout` and that keeps a connection for
 /// `max_idle_age` after its last request. Resolving and connecting time out after
 /// `CONNECT_TIMEOUT` each. The pool keeps at most [`MAX_IDLE_PER_HOST`] idle connections per host
-/// and [`MAX_IDLE`] in all: every database has two request lanes, so a process with many databases
+/// and [`MAX_IDLE`] in all: every database has two request lanes or more, so a process with many databases
 /// on one host reuses its connections rather than handshaking under load. Hosts resolve through the shared cache of `net::Resolver`, and a failure to resolve
 /// or to connect proves the request never went out (`net`). ureq's proxy from the environment
 /// applies, as it always did (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY`): a CONNECT

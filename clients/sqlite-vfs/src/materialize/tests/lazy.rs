@@ -627,7 +627,7 @@ fn background_fill_matches_the_full_image_and_obeys_its_byte_budget() {
                 }
             };
             ios.extend(next);
-            assert!(ios.len() <= 2, "at most two background operations");
+            assert!(ios.len() <= 3, "at most three background operations");
         } else if handle.fill.lock().unwrap().absent_pages() == 0 {
             break;
         } else {
@@ -647,6 +647,81 @@ fn background_fill_matches_the_full_image_and_obeys_its_byte_budget() {
         "the prefix plus rest is one index download"
     );
     assert_eq!(first_segments.iter().sum::<u32>(), 258 - 64);
+    let mut expected = image;
+    marker::stamp(&mut expected, LINEAGE).unwrap();
+    assert_eq!(fs::read(handle.generation.db()).unwrap(), expected);
+}
+
+/// Reads `segment` through the core as a statement does, every request answered at once, and
+/// counts its pack reads.
+fn demand(
+    core: &mut crate::driver::core::Core,
+    server: &mut ModelServer,
+    handle: &Arc<BindingHandle>,
+    segment: u32,
+) -> usize {
+    use crate::driver::Io;
+
+    let (send, recv) = std::sync::mpsc::channel();
+    let mut ios = core.fetch_page(
+        crate::driver::BindingId(1),
+        Arc::clone(handle),
+        Arc::from("http://model/v1/stream/db"),
+        segment,
+        send,
+        0,
+    );
+    let mut packs = 0;
+    while let Some(io) = ios.pop() {
+        ios.extend(match io {
+            Io::Http(io) => {
+                packs += usize::from(matches!(io.request.target, Target::Pack { .. }));
+                let answer = server.handle(PATH, &io.request).received(&io.request);
+                core.completed(io.id, answer, 0)
+            }
+            Io::Disk(io) => core.disk_done(io.id, io.job.run(), 0),
+        });
+    }
+    assert_eq!(recv.recv().unwrap(), Ok(()));
+    packs
+}
+
+/// CLD-2503: at one segment a round trip, a 900 MiB database took two minutes.
+#[test]
+fn reads_in_order_fetch_growing_runs_and_a_lone_read_fetches_one_segment() {
+    let segments = 33;
+    let (mut server, image, offset) = source(segments * 64, 1);
+    publish(&mut server, &image, offset, 1, None);
+    server.set_limits(crate::model::Limits {
+        max_request_bytes: 32 << 20,
+        ..server.limits()
+    });
+    let dir = TempDir::new("fill-runs");
+    let (root, lazy) = build(&mut server, &dir);
+    let handle = handle(root, lazy, server.token(PATH).unwrap());
+    let mut core = crate::driver::core::Core::new([1; 32]);
+    let absent = || handle.fill.lock().unwrap().absent_pages();
+
+    let before = absent();
+    assert_eq!(demand(&mut core, &mut server, &handle, 30), 1);
+    assert_eq!(before - absent(), 64, "a lone read takes its segment only");
+
+    let mut packs = 0;
+    for segment in 0..segments {
+        let off = u64::from(segment) * 64 * PAGE as u64;
+        let lacks = !handle
+            .fill
+            .lock()
+            .unwrap()
+            .segments(off, 1)
+            .unwrap()
+            .is_empty();
+        if lacks {
+            packs += demand(&mut core, &mut server, &handle, segment);
+        }
+    }
+    assert!(packs <= 7, "{packs} pack reads for {segments} segments");
+    assert_eq!(absent(), 0);
     let mut expected = image;
     marker::stamp(&mut expected, LINEAGE).unwrap();
     assert_eq!(fs::read(handle.generation.db()).unwrap(), expected);

@@ -241,7 +241,7 @@ impl Fill {
 
     pub(crate) fn install(&mut self, bytes: &[u8]) -> Result<(), String> {
         let pack = self.pack.as_ref().ok_or("missing salvage pack")?;
-        let image = crate::lazy::decode_segment(&pack.segment, bytes)?;
+        let image = crate::lazy::decode_segments(pack.segments(), bytes)?;
         let db = File::options()
             .read(true)
             .write(true)

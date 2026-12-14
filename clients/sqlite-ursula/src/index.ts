@@ -73,7 +73,7 @@ export interface OpenOptions extends Omit<DatabaseSyncOptions, "open" | "readOnl
 	readonly pageFetchMs?: number | undefined;
 	/** Fetch missing segments in the background (default), or only when read. */
 	readonly fill?: "background" | "lazy" | undefined;
-	/** Background download limit in bytes per second, 32 MiB/s by default. */
+	/** Background download limit in bytes per second, 128 MiB/s by default. */
 	readonly fillBytesPerSecond?: number | undefined;
 	/**
 	 * When the stream is missing and the local cache holds data: create the stream again, moving the

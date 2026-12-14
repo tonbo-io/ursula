@@ -1337,7 +1337,8 @@ impl Build {
     pub(crate) fn download(&mut self, chunk: Chunk, bytes: &[u8]) -> Result<(), OpenError> {
         if matches!(self.stage, BuildStage::Pack) {
             let pack = self.pack.take().ok_or(OpenError::Panicked)?;
-            let image = crate::lazy::decode_segment(&pack.segment, bytes).map_err(packed_error)?;
+            let image =
+                crate::lazy::decode_segments(pack.segments(), bytes).map_err(packed_error)?;
             let map = self.page_map.as_mut().ok_or(OpenError::Panicked)?;
             crate::lazy::install(map, &self.building.db, 0, &image)
                 .map_err(|e| packed_error(e.to_string()))?;
