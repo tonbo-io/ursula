@@ -164,7 +164,7 @@ jobs:
           $NO_OIDC npx vitest --run test/large.e2e.ts 2>&1 | tee "$E2E_LOG_DIR/vitest.log"
           kill "$sampler"
           wait "$sampler" || true
-grep -hE '^(TAIL|PUBLISH)|event=built' "$E2E_LOG_DIR/vitest.log" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -hE '^(TAIL|PUBLISH)|event=built' "$E2E_LOG_DIR/vitest.log" | tee -a "$GITHUB_STEP_SUMMARY"
           df -h "$RUNNER_TEMP" /tmp
 
       # Secret masking covers logs, not artifacts: the node logs can name the bucket.
