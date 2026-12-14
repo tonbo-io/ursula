@@ -407,8 +407,8 @@ to another line on its own, once the servers people use run that line. It is a
 dry run without `-f dry_run=false`:
 `gh workflow run npm-publish.yml --ref main -f latest=<version>`. A release runs
 the workflow of its own tag: cut `release/<major>.<minor>` from a commit that has
-this rule, and after a patch from `release/0.11`, which does not have it, move
-`latest` to the patch with the same command.
+this rule. `release/0.11` does not have it, so a patch of 0.11 takes `latest`:
+move `latest` back to the newest release of its line with the same command.
 
 PyPI has no tags: pip takes the highest version that is not yanked. While npm's
 `latest` is on an older line, do not approve a newer line's release in the

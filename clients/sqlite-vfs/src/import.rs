@@ -189,8 +189,9 @@ pub(crate) enum ImportError {
     )]
     NoServerIdentity,
     #[error(
-        "protocol_mismatch: the server runs release {}, this extension is {}: use the extension \
-         of the server's release",
+        "protocol_mismatch: the server runs release {}, this extension is {}: install the release \
+         of the server's line, for a 0.11 server `npm install @tonbo/sqlite-ursula@0.11` or \
+         `pip install 'sqlite-ursula==0.11.*'`",
         ReleaseLine(*.found),
         ReleaseLine(ursula_headers::PROTOCOL_LINE)
     )]

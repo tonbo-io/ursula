@@ -4074,6 +4074,89 @@ fn a_checkpoint_preserves_the_low_water_of_coalesced_size_changes() {
     assert_eq!(map.last_written[1], Position(11));
 }
 
+/// One start of release 0.11 in the folder, after a rollback: it replays the log into the db and
+/// appends a BASE, as this line does for a generation with no page map, and leaves the map as it
+/// was. The server then refuses it, so it acknowledges and trims nothing.
+fn one_start_of_0_11(generation: &crate::generation::Generation) {
+    let map = crate::lazy::map_path(&generation.db());
+    let aside = map.with_extension("aside");
+    fs::rename(&map, &aside).unwrap();
+    drop(materialize(generation).unwrap());
+    fs::rename(&aside, &map).unwrap();
+}
+
+// A commit only the log holds when the process dies, then one start of release 0.11, which knows
+// no page map. Catches a fill that puts the snapshot's older image over the commit's page, and a
+// next snapshot that takes the commit's segment from its reference, also when every page is local.
+#[test]
+fn a_start_of_release_0_11_leaves_no_commit_out_of_the_page_map() {
+    for (local, acknowledged) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut server, mut expected, offset) = source(130, 6);
+        publish(&mut server, &expected, offset, 1, None);
+        expected[..marker::LEN].copy_from_slice(&marker::mark(LINEAGE));
+        let dir = TempDir::new("start-of-0-11");
+        let (root, lazy) = build(&mut server, &dir);
+        let generation = lazy.m.generation.clone();
+        let path = crate::lazy::map_path(&generation.db());
+        let cache = handle(Arc::clone(&root), lazy, server.token(PATH).unwrap());
+        if local {
+            assert_pages(&mut server, &cache, &expected);
+            let cached = cache.fill.lock().unwrap();
+            cached.map.as_ref().unwrap().write_atomic(&path).unwrap();
+        }
+        drop(cache);
+
+        let mut m = materialize(&generation).unwrap();
+        let position = m.log.next_position();
+        let tail = Box::new([233; PAGE]);
+        expected[64 * PAGE..65 * PAGE].copy_from_slice(tail.as_slice());
+        let frame = encode_commit(
+            CommitId {
+                lineage: LINEAGE,
+                position,
+            },
+            &CommitRecord {
+                db_pages_after: 130,
+                pages: vec![(65, tail)],
+            },
+        )
+        .unwrap();
+        let end = acknowledged.then(|| server.foreign_append(PATH, &frame).unwrap());
+        m.log.append(&RecordBody::Commit { frame }).unwrap();
+        if let Some(acked_offset) = end {
+            m.log
+                .append(&RecordBody::Ack {
+                    acked: position,
+                    acked_offset,
+                    log_bytes: 0,
+                })
+                .unwrap();
+        }
+        m.log.sync().unwrap();
+        drop(m);
+        one_start_of_0_11(&generation);
+
+        let stale = crate::lazy::load_map(&generation.db(), LINEAGE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stale.is_present(65), local, "0.11 changed the page map");
+
+        let m = materialize(&generation).unwrap();
+        // The BASE that 0.11 appended, and no commit.
+        let after = m.recovered.after_base();
+        let commits = after.filter(|r| matches!(r.body, RecordBody::Commit { .. }));
+        assert_eq!(commits.count(), 0, "0.11 left the log as it was");
+        let map = crate::lazy::load_map(&generation.db(), LINEAGE)
+            .unwrap()
+            .unwrap();
+        assert!(map.is_present(65));
+        assert!(map.last_written[1] > map.reference.unwrap().position);
+        assert_eq!(map.is_present(66), local, "a hole must still be filled");
+        let cache = rebound(root, m, server.token(PATH).unwrap());
+        assert_pages(&mut server, &cache, &expected);
+    }
+}
+
 #[test]
 fn tail_pages_stay_present_after_catch_up_or_materialize_and_restart() {
     use crate::driver::disk::DiskDone;

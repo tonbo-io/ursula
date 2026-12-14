@@ -160,6 +160,10 @@ A cache's files are not SQLite files outside the extension. The db file holds a 
 
 0.8 servers and streams do not read 0.7 data, and 0.8 does not read 0.7 caches.
 
+## Releases
+
+A release works with servers of its own minor release only: `open()` against another one fails with `protocol_mismatch`, and the message names both. Install the server's minor, `npm install @tonbo/sqlite-ursula@0.11` for a 0.11 server. After a server moved to a newer minor and you with it, keep the release of the older one out of the same `dir`: the server refuses it, but only after it wrote to the local files. If it was started there once, start the newer release again with the same `dir`: it keeps every commit. That does not hold for a start while the server was out of reach, which opens the database on those files.
+
 ## Platforms
 
 The extension comes prebuilt: npm installs the build for your platform, `@tonbo/sqlite-ursula-<platform>`, as an optional dependency. It is prebuilt for:

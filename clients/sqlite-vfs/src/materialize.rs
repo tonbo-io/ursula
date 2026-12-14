@@ -8,7 +8,8 @@
 //! the COMMIT records after the latest BASE (final images per batch, cutting first, so a crash
 //! midway replays again), fsync the db, append a BASE. By L3 the db holds every commit up to the
 //! BASE and otherwise only pages from records after it, so the result is exactly the state at the
-//! end of the valid log; the WAL plays no part.
+//! end of the valid log; the WAL plays no part. A page map is first checked against the commits at
+//! or below the BASE, which release 0.11 applies without it ([`record_based`]).
 //!
 //! [`catch_up`] applies frames a takeover found on the stream after the log: each COMMIT is logged
 //! with an ACK, the log fsynced, the frames applied, the db fsynced, a BASE appended.
@@ -32,12 +33,14 @@ use crate::codec::frame::decode;
 use crate::codec::frame::encode;
 use crate::codec::marker;
 use crate::codec::marker::SQLITE_MAGIC;
+use crate::codec::page_map::PageMap;
 use crate::codec::segment::RecordBody;
 use crate::generation::Generation;
 use crate::ids::Lineage;
 use crate::ids::Position;
 use crate::replog::Log;
 use crate::replog::LogError;
+use crate::replog::LogRecord;
 use crate::replog::Recovered;
 use crate::replog::sync_dir;
 
@@ -200,7 +203,7 @@ pub(crate) fn materialize(g: &Generation) -> Result<Materialized, LocalError> {
         .open(&db_path)
         .map_err(io("open", &db_path))?;
     check_page_one(&db, &db_path, g.lineage)?;
-    let (mut log, recovered) = Log::open(&g.log_dir())?;
+    let (mut log, mut recovered) = Log::open(&g.log_dir())?;
     log.sync()?;
     let mut removed = false;
     let [stray_wal, journal] = g.strays();
@@ -214,11 +217,20 @@ pub(crate) fn materialize(g: &Generation) -> Result<Materialized, LocalError> {
     if removed {
         sync_dir(&g.dir).map_err(io("fsync", &g.dir))?;
     }
-    let commits = recovered.after_base().filter_map(|r| match &r.body {
-        RecordBody::Commit { frame } => Some((r.position, frame.as_slice())),
-        _ => None,
-    });
+    let settled = std::mem::take(&mut recovered.settled);
     let mut map = crate::lazy::load_map(&db_path, g.lineage)?;
+    let mut caught_up = false;
+    if let Some(map) = &mut map {
+        let found = map.clone();
+        let based = recovered
+            .records
+            .iter()
+            .take_while(|r| r.position <= recovered.base);
+        record_based(map, settled.iter().chain(based))?;
+        caught_up = *map != found;
+    }
+    drop(settled);
+    let commits = recovered.after_base().filter_map(commit_frame);
     let applied = apply(&db, &db_path, g.lineage, commits, &mut map)?;
     let mut m = Materialized {
         generation: g.clone(),
@@ -228,8 +240,57 @@ pub(crate) fn materialize(g: &Generation) -> Result<Materialized, LocalError> {
     };
     if applied {
         base_files(&mut m.log, &m.db, &db_path, map.as_ref())?;
+    } else if caught_up && let Some(map) = &map {
+        map.write_atomic(&crate::lazy::map_path(&db_path))?;
     }
     Ok(m)
+}
+
+fn commit_frame(r: &LogRecord) -> Option<(Position, &[u8])> {
+    match &r.body {
+        RecordBody::Commit { frame } => Some((r.position, frame.as_slice())),
+        _ => None,
+    }
+}
+
+/// Records in the page map every commit of `records`, those the log still holds at or below its
+/// BASE, whose pages the db therefore holds.
+///
+/// This line writes the map before each BASE, so a map of its own names them already and stays as
+/// it is. Release 0.11 reads the same generation but knows no map: one start of it replays the
+/// commits after the BASE into the db and appends a BASE, and the map then calls pages absent that
+/// a commit wrote, whose next fill would put the snapshot's older images over them, and segments
+/// clean that changed, which the next snapshot would take from its reference. 0.12 and later
+/// servers refuse 0.11, so it acknowledges nothing and trims nothing: the log still holds every
+/// commit the map missed.
+fn record_based<'a>(
+    map: &mut PageMap,
+    records: impl Iterator<Item = &'a LogRecord>,
+) -> Result<(), LocalError> {
+    let mut image = Box::new([0u8; PAGE]);
+    for (position, frame) in records.filter_map(commit_frame) {
+        let compressed = commit_record(position, frame)?;
+        let frame_error = |source| LocalError::Frame { position, source };
+        let mut reader = RecordReader::new(&compressed).map_err(frame_error)?;
+        let pages = reader.header().db_pages_after;
+        map.record(pages, [], position);
+        while let Some(pgno) = reader.next_page(&mut image).map_err(frame_error)? {
+            map.record(pages, [pgno], position);
+        }
+    }
+    Ok(())
+}
+
+/// The compressed record of a logged COMMIT frame.
+fn commit_record(position: Position, frame: &[u8]) -> Result<Vec<u8>, LocalError> {
+    match decode(frame, u64::try_from(frame.len()).unwrap_or(u64::MAX)) {
+        Ok(Decoded::Frame {
+            frame: Frame::Commit { compressed, .. },
+            len,
+        }) if len == frame.len() => Ok(compressed),
+        Ok(_) => Err(LocalError::NotACommit { position }),
+        Err(source) => Err(LocalError::Frame { position, source }),
+    }
 }
 
 /// Logs the foreign `frames` (COMMITs, then one ACK at the last), fsyncs the log, applies them,
@@ -336,7 +397,7 @@ fn base_files(
     log: &mut Log,
     db: &File,
     db_path: &Path,
-    map: Option<&crate::codec::page_map::PageMap>,
+    map: Option<&PageMap>,
 ) -> Result<(), LocalError> {
     db.sync_all().map_err(io("fsync", db_path))?;
     if let Some(map) = map {
@@ -354,22 +415,12 @@ fn apply<'a>(
     db_path: &Path,
     lineage: Lineage,
     commits: impl Iterator<Item = (Position, &'a [u8])>,
-    map: &mut Option<crate::codec::page_map::PageMap>,
+    map: &mut Option<PageMap>,
 ) -> Result<bool, LocalError> {
-    let compressed = commits.map(|(position, frame)| {
-        match decode(frame, u64::try_from(frame.len()).unwrap_or(u64::MAX)) {
-            Ok(Decoded::Frame {
-                frame: Frame::Commit { compressed, .. },
-                len,
-            }) if len == frame.len() => Ok((position, compressed)),
-            Ok(_) => Err(LocalError::NotACommit { position }),
-            Err(source) => Err(LocalError::Frame { position, source }),
-        }
-    });
     let mut batch = PageBatch::default();
     let mut any = false;
-    for item in compressed {
-        let (position, compressed) = item?;
+    for (position, frame) in commits {
+        let compressed = commit_record(position, frame)?;
         add(
             &mut batch,
             db,
@@ -390,7 +441,7 @@ fn apply_compressed<'a>(
     db_path: &Path,
     lineage: Lineage,
     commits: impl Iterator<Item = (Position, &'a [u8])>,
-    map: &mut Option<crate::codec::page_map::PageMap>,
+    map: &mut Option<PageMap>,
 ) -> Result<bool, LocalError> {
     let mut batch = PageBatch::default();
     let mut any = false;
@@ -416,7 +467,7 @@ fn add(
     db_path: &Path,
     lineage: Lineage,
     (position, compressed): (Position, &[u8]),
-    map: &mut Option<crate::codec::page_map::PageMap>,
+    map: &mut Option<PageMap>,
 ) -> Result<(), LocalError> {
     let frame_error = |source| LocalError::Frame { position, source };
     let mut reader = RecordReader::new(compressed).map_err(frame_error)?;
