@@ -22,7 +22,7 @@ What this changes for an application:
 
 The known issues of [0.12.3](#0123) are unchanged, except that the rest of a large database no longer arrives slowly. One remains of it:
 
-- **A query waits for data that has not arrived.** While a statement fetches pages from the server, the process waits with it.
+- **A query waits for data that has not arrived.** While a statement fetches pages from the server, the thread that runs it waits. In Node.js that blocks the event loop, unless the statement runs in a worker thread.
 
 ## 0.12.3
 

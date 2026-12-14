@@ -68,12 +68,12 @@ not survive a power loss before the next log fsync, and there is no local durabi
 - The replicator is `Replicator::on(event, now_ms) -> Vec<Action>`: no I/O, no randomness, time
   passed in. The driver's core (`driver/core.rs`) executes its actions and is itself
   deterministic, so tests drive it with a virtual clock.
-- The runtime (`driver/runtime.rs`) runs the core on one driver thread. Each stream has two
-  request queues with blocking ureq workers: up to five for reads (the reconcile's, a build's, page
-  fetches, the `synced()` probe), started when requests wait, and one for everything else, so a
-  probe never waits behind an append and no stream waits behind another. Each disk job
-  (materialize, catch-up, build, publish) runs on a thread of its own. Calls into the driver
-  return at once, and callers wait on a table of outcomes.
+- The runtime (`driver/runtime.rs`) runs the core on one driver thread. Each stream has
+  blocking ureq workers of two kinds, each worker with a queue of its own: up to five for reads (the
+  reconcile's, a build's, page fetches, the `synced()` probe), one more started when a read arrives
+  and all are busy, and one for everything else, so a probe never waits behind an append and no
+  stream waits behind another. Each disk job (materialize, catch-up, build, publish) runs on a
+  thread of its own. Calls into the driver return at once, and callers wait on a table of outcomes.
 - Every bound database has a snapshot thread with a private connection through the `ursula` VFS.
 
 ## Commit path
