@@ -186,6 +186,9 @@ pub(crate) struct Recovered {
     pub(crate) claims: Vec<(Epoch, Activation)>,
     /// Every record after `min(base, acked)`, in log order.
     pub(crate) records: Vec<LogRecord>,
+    /// Every COMMIT record at or below `min(base, acked)` the log still holds, in log order: what
+    /// its first segments keep until a trim. Materialization checks a page map against them.
+    pub(crate) settled: Vec<LogRecord>,
     /// Whether the valid log holds a COMMIT record, at or below `min(base, acked)` included.
     pub(crate) any_commit: bool,
     /// Where open cut the log, if it did.
@@ -443,11 +446,12 @@ impl<K: Keep> Keep for WithId<K> {
     }
 }
 
-/// The open's [`Fold`]: every record after `min(base, acked)` with its body whole, every CLAIM,
-/// and whether the valid log holds a COMMIT record.
+/// The open's [`Fold`]: every record after `min(base, acked)` and every earlier COMMIT record with
+/// its body whole, every CLAIM, and whether the valid log holds a COMMIT record.
 #[derive(Debug, Default)]
 struct Records {
     records: Vec<LogRecord>,
+    settled: Vec<LogRecord>,
     claims: Vec<(Epoch, Activation)>,
     any_commit: bool,
 }
@@ -480,7 +484,10 @@ impl Fold for Records {
             .iter()
             .any(|r| matches!(r.body, RecordBody::Commit { .. }));
         let min = state.base.min(state.acked);
-        self.records.retain(|r| r.position > min);
+        let needed = self.records.partition_point(|r| r.position <= min);
+        self.settled = self.records.drain(..needed).collect();
+        self.settled
+            .retain(|r| matches!(r.body, RecordBody::Commit { .. }));
     }
 }
 
@@ -1006,6 +1013,7 @@ impl Log {
         }
         let Records {
             records,
+            settled,
             claims,
             any_commit,
         } = found;
@@ -1017,6 +1025,7 @@ impl Log {
             claim: state.claim,
             claims,
             records,
+            settled,
             any_commit,
             cut,
             header,

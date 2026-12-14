@@ -262,6 +262,11 @@ pub(super) fn open(dir: &Path) -> Result<(Log, Recovered), LogError> {
     let any_commit = records
         .iter()
         .any(|r| matches!(r.body, RecordBody::Commit { .. }));
+    let settled = records
+        .iter()
+        .filter(|r| r.position <= min && matches!(r.body, RecordBody::Commit { .. }))
+        .cloned()
+        .collect();
     records.retain(|r| r.position > min);
     let recovered = Recovered {
         base: state.base,
@@ -271,6 +276,7 @@ pub(super) fn open(dir: &Path) -> Result<(Log, Recovered), LogError> {
         claim: state.claim,
         claims,
         records,
+        settled,
         any_commit,
         cut,
         header,
