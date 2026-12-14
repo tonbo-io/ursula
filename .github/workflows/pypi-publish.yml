@@ -12,16 +12,24 @@ name: PyPI Publish
 #
 # A release publishes only from its tag: without `dev`, the run must be dispatched on the tag
 # v<release> that names the commit it builds (gh workflow run pypi-publish.yml --ref v<release>
-# -f ref=v<release> -f dry_run=false). A `.devN` pre-release builds any ref and publishes from a run
-# on `main`, the one branch the `pypi` environment admits, for dogfooding. A version already on PyPI
-# fails the run before anything is built, since PyPI never takes a version twice. Running a failed
-# run's failed jobs again skips the wheels already uploaded.
+# -f ref=v<release> -f dry_run=false). A `.devN` pre-release, for dogfooding, publishes from a run on
+# `main`, the one branch the `pypi` environment admits, and builds that run's commit. A dry run builds
+# any ref. A version already on PyPI fails the run before anything is built, since PyPI never takes a
+# version twice. Running a failed run's failed jobs again skips the wheels already uploaded.
+#
+# PyPI has no tags, and pip takes the highest version. So while npm's `latest` is on an older
+# <major>.<minor> line than the release (scripts/npm-latest-line.sh), the run ends after `source`
+# with a warning and publishes nothing. Dispatch it again on the tag once `latest` has moved. If npm
+# does not answer, a release fails and a dry run goes on. publish asks npm again right before the
+# upload, since a rerun of it keeps the answer `source` got. pip takes a stable version over a `.devN`
+# unless asked for pre-releases, so those are not held.
 #
 # publish uses trusted publishing: PyPI's publisher for `sqlite-ursula` trusts this workflow
 # (pypi-publish.yml) in the `pypi` environment, and pypa/gh-action-pypi-publish trades the job's
 # GitHub OIDC token (id-token: write) for a short-lived upload token, and attaches PEP 740
 # attestations. No secret is involved. The `pypi` environment's deployment policy allows the tags
-# `v*`, for releases, and the branch `main`, for `.devN` pre-releases, with a required reviewer.
+# `v*.*.*`, for releases, and the branch `main`, for `.devN` pre-releases. Nobody has to approve a
+# run.
 # PyPI accepts no reusable workflow as a trusted publisher, so only the build is shared with
 # npm-publish.yml.
 
@@ -62,6 +70,7 @@ jobs:
       sha: ${{ steps.resolve.outputs.sha }}
       version: ${{ steps.resolve.outputs.version }}
       dry_run: ${{ steps.resolve.outputs.dry_run }}
+      held: ${{ steps.resolve.outputs.held }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -131,12 +140,33 @@ jobs:
             echo "::error::PyPI answered $status for sqlite-ursula $version, so whether it has it is unknown"
             exit 1
           fi
-          printf 'sha=%s\nversion=%s\ndry_run=%s\n' "$sha" "$version" "$dry_run" >>"$GITHUB_OUTPUT"
-          echo "sqlite-ursula $version from $sha (dry run: $dry_run)" >>"$GITHUB_STEP_SUMMARY"
+          # An install without a version must not get a newer line than npm's `latest`. A dry run
+          # only says what a real one would do.
+          held=false
+          if [ -z "$DEV" ]; then
+            if latest=$(./scripts/npm-latest.sh) &&
+              line=$(./scripts/npm-latest-line.sh "$version" "$latest"); then
+              if [ "$line" = newer ]; then
+                if [ "$dry_run" = false ]; then held=true; fi
+                on=${tag:-"v<release>"}
+                message="sqlite-ursula $version is on a newer line than npm's latest, $latest, so it does not go to PyPI yet. Once latest is on that line, dispatch: gh workflow run pypi-publish.yml --ref $on -f ref=$on -f dry_run=false"
+                echo "::warning title=Not published to PyPI::$message"
+                echo "$message" >>"$GITHUB_STEP_SUMMARY"
+              fi
+            elif [ "$dry_run" = false ]; then
+              echo "::error::npm did not say which version latest names, so whether sqlite-ursula $version may go to PyPI is unknown"
+              exit 1
+            else
+              echo "::notice::npm did not say which version latest names"
+            fi
+          fi
+          printf 'sha=%s\nversion=%s\ndry_run=%s\nheld=%s\n' "$sha" "$version" "$dry_run" "$held" >>"$GITHUB_OUTPUT"
+          echo "sqlite-ursula $version from $sha (dry run: $dry_run, held: $held)" >>"$GITHUB_STEP_SUMMARY"
 
   wheels:
     name: Wheels
     needs: source
+    if: needs.source.outputs.held == 'false'
     uses: ./.github/workflows/sqlite-ursula-python-wheels.yml
     with:
       ref: ${{ needs.source.outputs.sha }}
@@ -145,7 +175,7 @@ jobs:
   publish:
     name: Publish
     needs: [source, wheels]
-    if: needs.source.outputs.dry_run == 'false'
+    if: needs.source.outputs.dry_run == 'false' && needs.source.outputs.held == 'false'
     # GitHub-hosted, as PyPI's trusted publishing and attestations expect.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -153,8 +183,16 @@ jobs:
       name: pypi
       url: https://pypi.org/project/sqlite-ursula/${{ needs.source.outputs.version }}/
     permissions:
+      contents: read
       id-token: write
     steps:
+      - name: Checkout the scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
+
       - name: Download the wheels
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -169,6 +207,19 @@ jobs:
           path: dist
           if-no-files-found: error
           retention-days: 30
+
+      - name: npm's latest is still on this line
+        if: inputs.dev == ''
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          latest=$(./scripts/npm-latest.sh)
+          line=$(./scripts/npm-latest-line.sh "$VERSION" "$latest")
+          if [ "$line" != same ] && [ "$line" != older ]; then
+            echo "::error::sqlite-ursula $VERSION is on a newer line than npm's latest, $latest, so it does not go to PyPI yet. Once latest is on that line, rerun this job."
+            exit 1
+          fi
 
       # A wheel already on PyPI is skipped, so the failed jobs of a run can be run again.
       - name: Publish to PyPI

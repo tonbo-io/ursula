@@ -412,7 +412,8 @@ jobs:
   # The SQLite client packages publish from the release tag, which exists only
   # once finalize has run. npm and PyPI trusted publishing trust their own
   # workflow files, not this one, so each is dispatched on the tag rather than
-  # called. The `pypi` environment then waits for its reviewer.
+  # called. Nobody approves either. pypi-publish.yml itself holds back a line
+  # newer than npm's `latest`.
   packages:
     name: Dispatch npm and PyPI publishes
     needs: [validate, finalize]

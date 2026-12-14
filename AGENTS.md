@@ -396,8 +396,8 @@ same commit.
 
 Once the tag exists, the release dispatches `npm-publish.yml` and
 `pypi-publish.yml` on it, so `@tonbo/sqlite-ursula` and `sqlite-ursula` ship
-at the release's version. The PyPI run waits for the `pypi` environment's
-reviewer. Either can be dispatched again by hand on the tag
+at the release's version. Neither waits for an approval. Either can be
+dispatched again by hand on the tag
 (`gh workflow run pypi-publish.yml --ref v<version> -f ref=v<version> -f dry_run=false`).
 
 An install without a version gets npm's `latest`, so a release takes `latest`
@@ -410,9 +410,13 @@ the workflow of its own tag: cut `release/<major>.<minor>` from a commit that ha
 this rule. `release/0.11` has the older one, by which only the highest stable
 release takes `latest`, so a patch of 0.11 goes under `release-0.11`.
 
-PyPI has no tags: pip takes the highest version that is not yanked. While npm's
-`latest` is on an older line, do not approve a newer line's release in the
-`pypi` environment, or an install without a version gets it.
+PyPI has no tags: pip takes the highest version that is not yanked. So while
+npm's `latest` is on an older line, `pypi-publish.yml` ends without publishing a
+newer line's release (`scripts/npm-latest-line.sh`), and a release fails if npm
+does not answer. After you move `latest` to that line, dispatch `pypi-publish.yml`
+on the release's tag. The tags up to `v0.12.4` carry a workflow without this
+check. PyPI has 0.12.4, so an older version published from one of them does not
+change what an install without a version gets.
 
 ## Security Considerations
 

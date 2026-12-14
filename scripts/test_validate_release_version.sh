@@ -56,6 +56,7 @@ done
 
 is_highest="${repo_root}/scripts/release-is-highest.sh"
 dist_tag="${repo_root}/scripts/npm-dist-tag.sh"
+latest_line="${repo_root}/scripts/npm-latest-line.sh"
 
 # `git ls-remote --tags --refs` lines for release tags of <versions>.
 tags() {
@@ -86,11 +87,22 @@ test "$("$dist_tag" 0.11.12 0.12.2)" = release-0.11
 test "$("$dist_tag" 0.12.2-patch1 0.12.2)" = release-0.12
 test "$("$dist_tag" 0.0.0-stage 0.12.2)" = release-0.0
 
+# PyPI holds back what is `newer`.
+test "$("$latest_line" 0.12.5 0.12.4)" = same
+test "$("$latest_line" 0.12.4.post1 0.12.4)" = same
+test "$("$latest_line" 0.13.0 0.12.4)" = newer
+test "$("$latest_line" 0.13.0.post1 0.12.4)" = newer
+test "$("$latest_line" 0.10.0 0.9.9)" = newer
+test "$("$latest_line" 1.0.0 0.12.4)" = newer
+test "$("$latest_line" 0.11.12 0.12.4)" = older
+
 for args in ' 0.12.2' 'v0.12.3 0.12.2' '0.12 0.12.2' 'main 0.12.2' '0.12.3 ' '0.12.3 null' '0.12.3 0.12' '0.12.3 0.12.2-patch1'; do
-  if "$dist_tag" "${args%% *}" "${args#* }" >/dev/null 2>&1; then
-    echo "dist-tag unexpectedly chose a tag for: $args" >&2
-    exit 1
-  fi
+  for script in "$dist_tag" "$latest_line"; do
+    if "$script" "${args%% *}" "${args#* }" >/dev/null 2>&1; then
+      echo "${script##*/} unexpectedly accepted: $args" >&2
+      exit 1
+    fi
+  done
 done
 
 echo "release version contract passed"
