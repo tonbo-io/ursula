@@ -134,9 +134,12 @@ use crate::wire::Request;
 /// preparing its source.
 const REKEY_RECHECK_MS: u64 = 1_000;
 
-/// Background fills of a binding at once, after the first has brought the index: each reads at most
-/// [`crate::lazy::RUN_SEGMENTS`] and holds it twice, so with a demand read they hold at most 32 MiB.
+/// Background fills of a binding at once, after the first has brought the index.
 const BACKGROUND_FILLS: usize = 3;
+
+/// Segments beyond the first of its run that all fills of the process read at once. However many
+/// databases fill, what they hold beyond a segment each stays at this many: 16 MiB of pages.
+const SPARE_SEGMENTS: u32 = 64;
 
 /// A local operation that failed: the binding resets `local_damage`.
 #[derive(Debug, thiserror::Error)]
@@ -158,8 +161,8 @@ enum Owner {
     Donor(BindingId),
     /// The fill of the run from this segment on.
     Fill(BindingId, u32),
-    /// The same, with the run's length. Retained through cancellation until the worker returns;
-    /// retirement waits for it.
+    /// The same, with the run's length. Retained through cancellation until the worker returns.
+    /// Retirement does not wait: the job finds the retired binding under the fill lock.
     FillDisk(BindingId, u32, u32),
     Replicator(BindingId, RequestId),
     /// A rebuild's read.
@@ -1706,6 +1709,21 @@ impl Core {
         fills.chain(tombstones).collect()
     }
 
+    /// How many segments beyond its first a new run may take of [`SPARE_SEGMENTS`].
+    fn spare_segments(&self) -> u32 {
+        let fills = self.fills.values().map(|fill| fill.count);
+        let tombstones = self.ios.values().filter_map(|owner| match owner {
+            Owner::FillDisk(id, segment, count) if !self.fills.contains_key(&(*id, *segment)) => {
+                Some(*count)
+            }
+            _ => None,
+        });
+        fills
+            .chain(tombstones)
+            .map(|count| count.saturating_sub(1))
+            .fold(SPARE_SEGMENTS, u32::saturating_sub)
+    }
+
     fn disk_pending(&self, (binding, segment): (BindingId, u32)) -> bool {
         self.ios.values().any(
             |owner| matches!(owner, Owner::FillDisk(id, s, _) if (*id, *s) == (binding, segment)),
@@ -1831,6 +1849,7 @@ impl Core {
             let handle = Arc::clone(&bg.handle);
             let url = Arc::clone(&bg.url);
             let (rate, free) = (bg.rate, bg.slots.saturating_sub(active));
+            let mut spare = self.spare_segments();
             let mut cursor = bg.cursor;
             let mut starts = Vec::new();
             let count;
@@ -1858,8 +1877,10 @@ impl Core {
                         cursor = first.saturating_add(run);
                     } else if cache.lacks(segment) {
                         let most = before_runs(&runs, segment, cache.reads.background(rate))
-                            .min(stop.saturating_sub(segment));
+                            .min(stop.saturating_sub(segment))
+                            .min(spare.saturating_add(1));
                         let run = cache.run(segment, most);
+                        spare = spare.saturating_sub(run.saturating_sub(1));
                         starts.push((segment, run));
                         cursor = segment.saturating_add(run);
                     } else {
@@ -2023,10 +2044,11 @@ impl Core {
         now_ms: u64,
     ) -> Vec<Io> {
         let runs = self.fill_runs(binding);
+        let spare = self.spare_segments();
         let (first, count) = {
             let mut cache = handle.fill.lock().unwrap_or_else(PoisonError::into_inner);
             let run = run_of(&runs, segment).unwrap_or_else(|| {
-                let most = cache.reads.demanded(segment);
+                let most = cache.reads.demanded(segment).min(spare.saturating_add(1));
                 (
                     segment,
                     cache.run(segment, before_runs(&runs, segment, most)),
@@ -2054,12 +2076,14 @@ impl Core {
         if let Some(fill) = self.fills.get_mut(&key) {
             fill.waiters.push(waiter);
             fill.background = false;
+            // It waited for the demand reads, and is one now: they would keep it waiting for itself.
+            let parked = std::mem::take(&mut fill.parked);
             fill.deadline = now_ms.saturating_add(
                 fill.handle
                     .page_fetch_ms
                     .load(std::sync::atomic::Ordering::Acquire),
             );
-            if fill.parked || fill.wake_at.is_some() {
+            if parked || fill.wake_at.is_some() {
                 fill.wake_at = Some(now_ms);
             }
             return Vec::new();

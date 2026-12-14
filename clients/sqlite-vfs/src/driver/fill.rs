@@ -46,6 +46,8 @@ pub(crate) struct Fill {
     /// page, so every waiter's segment is one of them.
     pub(crate) segment: u32,
     pub(crate) count: u32,
+    /// The most of them its next range holds, half as many after each failure.
+    most: u32,
     /// When its pack read went out.
     sent_ms: u64,
     pub(crate) waiters: Vec<Sender<Result<(), FetchError>>>,
@@ -127,7 +129,7 @@ impl Fill {
         // A verified index of a snapshot that still qualifies serves the segment from its pack at
         // once, under the token it was read under. The HEAD and the index come back only after a
         // refusal or a release.
-        let cached = Self::cached(&handle, base, acknowledged, segment, count);
+        let cached = Self::cached(&handle, base, acknowledged, segment, count, count);
         let (stage, limit, token) = match cached {
             Some((pack, limit, token)) => (Stage::Pack(pack), limit, token),
             None => (
@@ -149,6 +151,7 @@ impl Fill {
             url,
             segment,
             count,
+            most: count,
             sent_ms: 0,
             waiters: Vec::new(),
             deadline,
@@ -167,14 +170,15 @@ impl Fill {
         })
     }
 
-    /// The run's next range from the binding's verified index, with the request limit and the
-    /// token it was read under.
+    /// The run's next range from the binding's verified index, of `most` segments at most, with the
+    /// request limit and the token it was read under.
     fn cached(
         handle: &BindingHandle,
         base: SnapshotRef,
         acknowledged: Offset,
         segment: u32,
         count: u32,
+        most: u32,
     ) -> Option<(PackDownload, u64, Incarnation)> {
         let cache = handle.fill.lock().unwrap_or_else(PoisonError::into_inner);
         let index = cache
@@ -187,7 +191,7 @@ impl Fill {
             index.snapshot,
             index.token,
             first,
-            count,
+            count.min(most),
             index.limit,
         )
         .ok()
@@ -400,7 +404,7 @@ impl Fill {
                                         download.snapshot,
                                         self.token,
                                         first,
-                                        count,
+                                        count.min(self.most),
                                         self.limit,
                                     )
                                     .map(|pack| (index, pack))
@@ -494,6 +498,7 @@ impl Fill {
                     self.acknowledged,
                     self.segment,
                     self.count,
+                    self.most,
                 );
                 self.stage = match cached {
                     Some((pack, limit, token)) => {
@@ -509,6 +514,7 @@ impl Fill {
             Err(_) => {
                 // Corrupt pack bytes are retried from an index, with the ordinary backoff.
                 self.stage = Stage::Head { released: false };
+                self.most = (self.most / 2).max(1);
                 self.failed(
                     &Exchange::NoAnswer(crate::wire::NoAnswer::Lost {
                         reason: "segment decode or disk fill failed".into(),
@@ -520,6 +526,11 @@ impl Fill {
     }
 
     fn failed(&mut self, exchange: &Exchange, now_ms: u64) -> Step {
+        // A path that cuts large answers off still carries small ones.
+        if let Stage::Pack(pack) = &mut self.stage {
+            self.most = (self.most / 2).max(1);
+            pack.shorten(self.most);
+        }
         match self.retry.failed(exchange, now_ms) {
             Failure::Again {
                 at_ms,
@@ -612,6 +623,10 @@ impl Fill {
     }
 }
 
+/// The most segments a job writes before it lets go of the fill lock: commits and reads of the
+/// database wait for the lock, and a write is followed by an fdatasync.
+const LOCKED_SEGMENTS: usize = 4;
+
 #[derive(Debug)]
 pub(crate) struct Job {
     handle: Arc<BindingHandle>,
@@ -625,13 +640,37 @@ pub(crate) struct Job {
 
 impl Job {
     pub(crate) fn run(self) -> Result<(), FetchError> {
-        let image = crate::lazy::decode_segments(&self.segments, &self.bytes)
-            .map_err(FetchError::Unavailable)?;
         let db = std::fs::File::options()
             .read(true)
             .write(true)
             .open(self.handle.generation.db())
             .map_err(|e| FetchError::Unavailable(e.to_string()))?;
+        let mut first = self.segment;
+        let mut rest = self.bytes.as_slice();
+        for segments in self.segments.chunks(LOCKED_SEGMENTS) {
+            let length = segments.iter().map(|s| s.length as usize).sum();
+            let (bytes, after) = rest.split_at_checked(length).ok_or_else(|| {
+                FetchError::Unavailable("pack range ends inside a segment".into())
+            })?;
+            let image =
+                crate::lazy::decode_segments(segments, bytes).map_err(FetchError::Unavailable)?;
+            self.install(&db, first, &image, length)?;
+            first = first.saturating_add(segments.len() as u32);
+            rest = after;
+        }
+        Ok(())
+    }
+
+    /// Writes the pages of `image`, whose first segment is `first` and which came as `fetched`
+    /// bytes, and only then counts them present. What held when the fill began may have ended
+    /// since the last call.
+    fn install(
+        &self,
+        db: &std::fs::File,
+        first: u32,
+        image: &[u8],
+        fetched: usize,
+    ) -> Result<(), FetchError> {
         let mut cache = self
             .handle
             .fill
@@ -660,9 +699,9 @@ impl Job {
             .map
             .as_mut()
             .ok_or_else(|| FetchError::Unavailable("missing page map".into()))?;
-        crate::lazy::install(map, &db, self.segment, &image)
+        crate::lazy::install(map, db, first, image)
             .map_err(|e| FetchError::Unavailable(e.to_string()))?;
-        cache.fetched_bytes = cache.fetched_bytes.saturating_add(self.bytes.len() as u64);
+        cache.fetched_bytes = cache.fetched_bytes.saturating_add(fetched as u64);
         cache.error = None;
         Ok(())
     }

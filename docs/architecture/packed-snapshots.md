@@ -233,7 +233,7 @@ So no re-key leaves an absent page without a qualifying source.
 
 ### Background fill
 
-Each binding's filler fetches the absent segments in page order, at most three ranged reads at a time, at most `fillBytesPerSecond` (128 MiB/s by default), and yields to on-demand reads. One read takes up to 16 neighbouring segments of a pack (4 MiB of pages): a binding starts at one, doubles while such a read answers within 250 ms, halves past a second, and starts again at one after a failure. Statements that read the file in order ask for runs the same way, and a page read by itself fetches its one segment. `fill: "background" | "lazy"` (an `open` option, `background` by default) chooses whether it runs. When the map has no absent page left, the generation depends on no snapshot. Status gains `fill: { absent_pages, fetched_bytes, errors, error }`.
+Each binding's filler fetches the absent segments in page order, at most three ranged reads at a time, at most `fillBytesPerSecond` (128 MiB/s by default), and yields to on-demand reads. One read takes up to 16 neighbouring segments of a pack (4 MiB of pages): a binding starts at one, doubles while such a read answers within 400 ms, halves past a second, and starts again at one after a failure. Statements that read the file in order ask for runs the same way, and a page read by itself fetches its one segment. `fill: "background" | "lazy"` (an `open` option, `background` by default) chooses whether it runs. When the map has no absent page left, the generation depends on no snapshot. Status gains `fill: { absent_pages, fetched_bytes, errors, error }`.
 
 ### The local cache
 

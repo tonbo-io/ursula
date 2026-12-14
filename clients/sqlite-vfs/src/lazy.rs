@@ -36,7 +36,7 @@ pub(crate) const SEGMENT_BYTES: u64 = 64 * PAGE as u64;
 
 /// The most neighbouring segments one fill reads, 4 MiB of pages: a read costs a round trip and an
 /// object read whatever its size, so one segment at a time fetches a large database at 256 KiB per
-/// round trip. A run and its decoded image are both in memory, at most 8 MiB.
+/// round trip.
 pub(crate) const RUN_SEGMENTS: u32 = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -105,8 +105,10 @@ pub(crate) struct Reads {
     length: u32,
 }
 
-/// A pack read of [`Reads::most`] segments this quick doubles it.
-const FAST_READ_MS: u64 = 250;
+/// A pack read of [`Reads::most`] segments this quick doubles it. Twice as long is still no slow
+/// read, so a link that limits the bytes settles; and a lone segment from another continent, about
+/// 300 ms with its object read, is quick.
+const FAST_READ_MS: u64 = 400;
 /// A pack read this slow leaves half of what it read as the most.
 const SLOW_READ_MS: u64 = 1_000;
 
@@ -524,6 +526,14 @@ impl PackDownload {
     /// The first segment this reads.
     pub(crate) fn first(&self) -> u32 {
         self.first
+    }
+
+    /// Reads only the first `count` of its segments, unless a part of the range is here already.
+    pub(crate) fn shorten(&mut self, count: u32) {
+        if !self.started() {
+            self.segments.truncate((count as usize).max(1));
+            self.length = self.segments.iter().map(|s| u64::from(s.length)).sum();
+        }
     }
 
     /// Whether a part of the range is here already.
