@@ -1,11 +1,11 @@
 //! The snapshot thread of a bound database (design: Snapshots): snapshots published keyed by offset
 //! and digest, and retention one snapshot behind.
 //!
-//! A snapshot is due past max(8 MiB, min(estimated dirty compressed bytes, 64 MiB)) of
-//! acknowledged frames. The private connection fixes a read view at k, waits for its durable
-//! ACK(k, W), then publishes dirty segments through [`packed`]. The UPM1 reference moves only
-//! after confirmed publication and before retention moves one snapshot behind. Fills and main-db
-//! durability belong to the generation's existing fill lock and F2 path.
+//! A snapshot is due past [`default_due_bytes`] of acknowledged frames. The private connection
+//! fixes a read view at k, waits for its durable ACK(k, W), then publishes dirty segments through
+//! [`packed`]. The UPM1 reference moves only after confirmed publication and before retention moves
+//! one snapshot behind. Fills and main-db durability belong to the generation's existing fill lock
+//! and F2 path.
 
 pub(crate) mod packed;
 
@@ -42,6 +42,8 @@ use ursula_headers::StreamHead;
 use ursula_headers::WriteOutcome;
 
 use crate::codec::PAGE;
+use crate::codec::page_map::PageMap;
+use crate::codec::page_map::Reference;
 use crate::codec::segment::RecordBody;
 use crate::codec::snapshot::SnapshotError;
 use crate::codec::snapshot::SnapshotFields;
@@ -78,14 +80,58 @@ use crate::wire::Typed;
 
 /// The minimum acknowledged tail that justifies a publish.
 const DUE_MIN_BYTES: u64 = 8 << 20;
+/// The tail that makes a publish due however much is dirty, unless most of it is uploaded again.
+const DUE_NEW_BYTES: u64 = 64 << 20;
+/// The tail that always makes a publish due: what a fresh open replays at most.
+const DUE_MAX_BYTES: u64 = 256 << 20;
+/// What a publish may upload again for each byte of the tail, while that is below
+/// [`DUE_MAX_BYTES`].
+const DUE_REWRITE_RATIO: u64 = 4;
 
-/// The acknowledged frame threshold from estimated dirty compressed bytes.
-pub(crate) fn due_bytes(new_bytes: u64) -> u64 {
-    crate::config::snapshot_due_bytes().unwrap_or_else(|| default_due_bytes(new_bytes))
+/// The estimated compressed bytes of the segments a publish uploads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Dirty {
+    /// All of them.
+    new: u64,
+    /// Those the latest snapshot holds an older version of, by its index: uploaded again. Zero
+    /// where the index is not known, or there is none to reuse.
+    again: u64,
 }
 
-fn default_due_bytes(new_bytes: u64) -> u64 {
-    new_bytes.clamp(DUE_MIN_BYTES, 64 << 20)
+impl Dirty {
+    /// The segments of `map` written since `reference`, whose lengths are those of the latest
+    /// snapshot's index. A segment it does not hold counts uncompressed.
+    fn since(map: &PageMap, reference: Reference, lengths: &[u32]) -> Self {
+        map.last_written
+            .iter()
+            .enumerate()
+            .filter(|(_, written)| **written > reference.position)
+            .fold(Self::default(), |sum, (j, _)| {
+                let held = lengths.get(j).copied().map(u64::from);
+                Self {
+                    new: sum
+                        .new
+                        .saturating_add(held.unwrap_or(64_u64.saturating_mul(PAGE as u64))),
+                    again: sum.again.saturating_add(held.unwrap_or(0)),
+                }
+            })
+    }
+}
+
+/// The acknowledged frame threshold from the estimated dirty compressed bytes.
+fn due_bytes(dirty: Dirty) -> u64 {
+    crate::config::snapshot_due_bytes().unwrap_or_else(|| default_due_bytes(dirty))
+}
+
+/// The tail grows past 64 MiB only while a publish would upload more than four times the tail
+/// again: changes spread over a large database touch most of its segments, and every publish
+/// uploads those whole. Appended data is uploaded once whenever the publish runs, so it never
+/// lengthens the tail.
+fn default_due_bytes(dirty: Dirty) -> u64 {
+    dirty
+        .new
+        .clamp(DUE_MIN_BYTES, DUE_NEW_BYTES)
+        .max((dirty.again / DUE_REWRITE_RATIO).min(DUE_MAX_BYTES))
 }
 
 /// What the snapshot thread waits on: a request, a reschedule, the stop, and the receipts of the
@@ -222,6 +268,8 @@ pub(crate) struct Snapshots {
     /// The threshold the thread last computed ([`due_bytes`]).
     due_bytes: AtomicU64,
     status: Mutex<SnapshotStatus>,
+    /// The compressed length of each segment in the latest snapshot's index. Empty until this
+    /// binding publishes one or reads it ([`learn_lengths`]).
     compressed_lengths: Mutex<Vec<u32>>,
     pack_sizes: Mutex<
         Option<(
@@ -238,7 +286,7 @@ impl Default for Snapshots {
     fn default() -> Self {
         Self {
             snapper: Snapper::default(),
-            due_bytes: AtomicU64::new(due_bytes(0)),
+            due_bytes: AtomicU64::new(due_bytes(Dirty::default())),
             status: Mutex::new(SnapshotStatus::default()),
             compressed_lengths: Mutex::new(Vec::new()),
             pack_sizes: Mutex::new(None),
@@ -321,7 +369,7 @@ impl Snapshots {
 pub(crate) fn owed(
     role: Role,
     head_snapshot: Option<SnapshotRef>,
-    reference: Option<crate::codec::page_map::Reference>,
+    reference: Option<Reference>,
 ) -> Option<SnapshotRef> {
     head_snapshot.filter(|_| role == Role::Owner && reference.is_none())
 }
@@ -426,40 +474,48 @@ fn due(b: &Binding) -> (u32, bool) {
         b.handle.snapshots.set_due_bytes(0);
         return (pages, true);
     }
-    let estimated = {
+    let dirty = {
         let cache = b.handle.fill.lock().unwrap_or_else(PoisonError::into_inner);
-        let lengths = b
-            .handle
-            .snapshots
-            .compressed_lengths
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let lengths = snapshots_lengths(b);
         cache
             .map
             .as_ref()
-            .and_then(|map| {
-                map.reference.map(|reference| {
-                    map.last_written
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, p)| **p > reference.position)
-                        .fold(0_u64, |bytes, (j, _)| {
-                            bytes.saturating_add(
-                                lengths
-                                    .get(j)
-                                    .copied()
-                                    .map(u64::from)
-                                    .unwrap_or(64_u64.saturating_mul(PAGE as u64)),
-                            )
-                        })
-                })
+            .and_then(|map| Some(Dirty::since(map, map.reference?, &lengths)))
+            .unwrap_or(Dirty {
+                new: db_bytes,
+                again: 0,
             })
-            .unwrap_or(db_bytes)
     };
-    let threshold = due_bytes(estimated);
+    let threshold = due_bytes(dirty);
     let snapshots = &b.handle.snapshots;
     snapshots.set_due_bytes(threshold);
     (pages, b.handle.replication().log_bytes > threshold)
+}
+
+/// Reads the segment lengths of the latest snapshot's index, once, for a binding that has not
+/// published yet: without them [`Dirty::again`] is unknown and the tail stays at most 64 MiB.
+/// Returns whether it read them. A failure changes nothing: the snapshot due goes on.
+fn learn_lengths(b: &Binding) -> bool {
+    if crate::config::snapshot_due_bytes().is_some()
+        || b.handle.snapshots.forced().is_some()
+        || !snapshots_lengths(b).is_empty()
+    {
+        return false;
+    }
+    let transport = driver().transport(&b.url);
+    let remote = Remote {
+        transport: transport.as_ref(),
+        snapper: &b.handle.snapshots.snapper,
+        cluster_id: &b.handle.cluster_id,
+        incarnation: b.handle.incarnation(),
+    };
+    match packed::latest_lengths(&remote, b.handle.replication().request_limit) {
+        Ok(lengths) if !lengths.is_empty() => {
+            *snapshots_lengths(b) = lengths;
+            true
+        }
+        _ => false,
+    }
 }
 
 /// The snapshot thread's loop.
@@ -486,7 +542,7 @@ fn run(b: &Binding) {
             return;
         }
         let (pages, is_due) = due(b);
-        if !is_due {
+        if !is_due || (learn_lengths(b) && !due(b).1) {
             continue;
         }
         let attempt = attempt(b);
@@ -845,7 +901,7 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
             return Err(crate::codec::page_map::PageMapError::Invalid.into());
         }
         let map = cache.map.get_or_insert_with(|| {
-            let mut map = crate::codec::page_map::PageMap {
+            let mut map = PageMap {
                 lineage: b.handle.generation.lineage,
                 base: SnapshotRef {
                     offset: Offset::ZERO,
@@ -951,7 +1007,7 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
                 .map_writer
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let reference = crate::codec::page_map::Reference {
+            let reference = Reference {
                 snapshot,
                 token: remote.incarnation,
                 position: k,
@@ -965,7 +1021,7 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
                 next.reference = Some(reference);
                 next.encode()?
             };
-            crate::codec::page_map::PageMap::write_encoded(&encoded, &dir.join("db-upm"))?;
+            PageMap::write_encoded(&encoded, &dir.join("db-upm"))?;
             if let Some(map) = b
                 .handle
                 .fill

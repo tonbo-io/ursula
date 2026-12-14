@@ -233,6 +233,19 @@ fn compact(base: &Index, sizes: &[u64], dirty: &mut [bool], live: u64, pack_byte
     }
 }
 
+/// The compressed length of each segment in the latest snapshot, or none without a `USS4` one.
+pub(super) fn latest_lengths(
+    remote: &Remote<'_>,
+    configured: u64,
+) -> Result<Vec<u32>, SnapshotFailure> {
+    let head = remote.head()?;
+    let Some(snapshot) = head.snapshot() else {
+        return Ok(Vec::new());
+    };
+    let index = read_index(remote, snapshot, Limits::new(&head, configured)?.request)?;
+    Ok(index.segments.iter().map(|s| s.length).collect())
+}
+
 /// Reads a bounded index, checking every range's token, snapshot, total and length before V3.
 fn read_index(
     remote: &Remote<'_>,

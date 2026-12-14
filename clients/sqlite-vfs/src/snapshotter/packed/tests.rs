@@ -28,6 +28,7 @@ use super::SnapshotFailure;
 use super::SnapshotFields;
 use super::check_references;
 use super::compact;
+use super::latest_lengths;
 use super::publish;
 use super::reference_holds;
 use super::refusal;
@@ -38,6 +39,7 @@ use crate::ids::CommitId;
 use crate::ids::Lineage;
 use crate::ids::Position;
 use crate::model::ModelServer;
+use crate::snapshotter::Dirty;
 use crate::snapshotter::Snapper;
 use crate::transport::Attempt;
 use crate::transport::Transport;
@@ -519,12 +521,47 @@ fn packed_refusals_keep_their_action_and_named_bound() {
     assert!(retry_batch(&RawAnswer::new(201).parse(&request)));
 }
 
-// The replay-tail policy remains independent of total database size.
+/// A publish waits past 64 MiB only for what it would upload again, at four times the tail, and
+/// never past the most a fresh open replays.
 #[test]
-fn due_threshold_is_bounded_by_dirty_bytes_and_the_replay_cap() {
-    assert_eq!(super::super::default_due_bytes(0), 8 << 20);
-    assert_eq!(super::super::default_due_bytes(16 << 20), 16 << 20);
-    assert_eq!(super::super::default_due_bytes(10_u64 << 30), 64 << 20);
+fn due_threshold_follows_what_a_publish_uploads_again() {
+    let due = |new: u64, again: u64| super::super::default_due_bytes(Dirty { new, again }) >> 20;
+    assert_eq!(due(0, 0), 8);
+    assert_eq!(due(16 << 20, 16 << 20), 16);
+    // Changes in few places, appended data, or a snapshot whose index is not known.
+    assert_eq!(due(200 << 20, 200 << 20), 64);
+    assert_eq!(due(10 << 30, 0), 64);
+    // Changes all over a database of 256 MiB, 512 MiB, 1 GiB and 10 GiB.
+    assert_eq!(due(256 << 20, 256 << 20), 64);
+    assert_eq!(due(512 << 20, 512 << 20), 128);
+    assert_eq!(due(1 << 30, 1 << 30), 256);
+    assert_eq!(due(10 << 30, 10 << 30), 256);
+}
+
+/// The estimate takes the dirty segments' lengths from the latest snapshot's index, which a
+/// binding that has not published reads, and counts a segment it lacks as new only.
+#[test]
+fn dirty_bytes_come_from_the_latest_index() {
+    let world = World::new(64 << 10);
+    let remote = world.remote(&world.transport);
+    assert!(latest_lengths(&remote, u64::MAX).unwrap().is_empty());
+    let source = vec![5; 128 * PAGE];
+    let published = world.publish(fields(1, 1), &source, None);
+    let lengths = latest_lengths(&remote, u64::MAX).unwrap();
+    let index = published.index.as_ref().unwrap();
+    assert_eq!(
+        lengths,
+        index.segments.iter().map(|s| s.length).collect::<Vec<_>>()
+    );
+    // The second segment rewritten, and a third appended.
+    let mut map = map(&world, &published);
+    map.record(192, [70, 130], Position(2));
+    let dirty = Dirty::since(&map, map.reference.unwrap(), &lengths);
+    let again = u64::from(lengths[1]);
+    assert_eq!(dirty, Dirty {
+        new: again + (64 * PAGE) as u64,
+        again,
+    });
 }
 
 /// V3: a confirmed remote commit whose local reference write failed is recovered by HEAD at
