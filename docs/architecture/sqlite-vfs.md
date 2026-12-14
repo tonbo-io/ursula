@@ -879,7 +879,9 @@ A provisional open of a cache another host took over serves its stale rows until
 - **Materialize**, at every open of a trusted generation: cut the log to its valid prefix, fsync
   it, delete the WAL and `-shm` unread (and a `db-wal` or `db-journal` left by SQLite outside the
   extension), re-apply the COMMIT records after the latest BASE in batches of final images, fsync
-  the db, append BASE.
+  the db, append BASE. First `db-upm` takes the COMMIT records the log still holds at or below the
+  BASE: release 0.11, started once in the folder, applies commits and appends a BASE without it,
+  and its server refuses it before it acknowledges or trims.
 - **Catch up in place**, when a takeover's reconcile found foreign frames and nothing is pending:
   log each frame as a COMMIT record plus an ACK, fsync the log, apply, fsync the db, append BASE,
   so a crash midway replays. A catch-up larger than the database rebuilds instead.
@@ -905,6 +907,9 @@ Tests: `materialize/tests.rs` `materialization_yields_the_state_at_the_last_vali
 `a_commit_after_a_reset_is_refused_under_the_log_lock`, `test/reopen.e2e.ts` "succeeds after a
 fenced reset: the old read keeps its snapshot, its new statements fail, the new database commits",
 and its `copy_db` and `copy_log` kills.
+One start of release 0.11 in the folder: `materialize/tests/lazy.rs`
+`a_start_of_release_0_11_leaves_no_commit_out_of_the_page_map`, `test/rolled-back.e2e.ts` with the
+published 0.11.11.
 A stale cache reopened on its host after another host wrote, with real pages: `test/stale.e2e.ts` "S1: a cache that came back with nothing pending catches up in place" and "S1: a cache that came back with nothing pending rebuilds when the catch-up is larger than the database".
 
 ### Readers

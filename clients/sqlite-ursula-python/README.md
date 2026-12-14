@@ -186,6 +186,10 @@ A reset rejects the database's pending `synced()` calls first, then runs its `on
 
 Open databases after a fork, never before: the extension's replication does not survive `fork()`. In a child forked after its parent opened a database, `open()`, `aopen()`, `import_sqlite()` and `set_token()` raise `forked`, and so do the statements, transactions, `synced()`, `asynced()`, `status()` and `on_reset()` of an inherited `UrsulaConnection`, whose `close()` does nothing. Its other `sqlite3.Connection` methods (`backup`, `blobopen`, `serialize` and the like) and a framework's own connections on `db.path` are not the package's to guard: the extension fails their I/O on a bound file in the child. Importing the package before the fork is fine. Use gunicorn's `post_fork` hook, Celery's `worker_process_init` signal, or multiprocessing's `spawn` or `forkserver` start method.
 
+## Releases
+
+A release works with servers of its own minor release only: `open()` against another one raises `protocol_mismatch`, and the message names both. Install the server's minor, `pip install 'sqlite-ursula==0.11.*'` for a 0.11 server. After a server moved to a newer minor and you with it, keep the release of the older one out of the same `dir`: the server refuses it, but only after it wrote to the local files. If it was started there once, start the newer release again with the same `dir`: it keeps every commit. That does not hold for a start while the server was out of reach, which opens the database on those files.
+
 ## The extension
 
 The package loads the extension its wheel carries, or the one `SQLITE_URSULA_VFS` names, built from [`clients/sqlite-vfs`](https://github.com/tonbo-io/ursula/tree/main/clients/sqlite-vfs). Wheels carry it for Linux x64 and arm64 with glibc 2.28 or newer, Linux x64 with musl, and macOS 11 or newer on arm64. Elsewhere the installer picks the wheel without a library, and `open()` raises `host_unsupported` unless `SQLITE_URSULA_VFS` names one. The design is [`docs/architecture/sqlite-vfs.md`](https://github.com/tonbo-io/ursula/blob/main/docs/architecture/sqlite-vfs.md).
