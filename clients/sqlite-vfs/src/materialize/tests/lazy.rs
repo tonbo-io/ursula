@@ -4142,11 +4142,10 @@ fn a_start_of_release_0_11_leaves_no_commit_out_of_the_page_map() {
         assert_eq!(stale.is_present(65), local, "0.11 changed the page map");
 
         let m = materialize(&generation).unwrap();
-        assert_eq!(
-            m.recovered.after_base().count(),
-            0,
-            "0.11 left the log as it was"
-        );
+        // The BASE that 0.11 appended, and no commit.
+        let after = m.recovered.after_base();
+        let commits = after.filter(|r| matches!(r.body, RecordBody::Commit { .. }));
+        assert_eq!(commits.count(), 0, "0.11 left the log as it was");
         let map = crate::lazy::load_map(&generation.db(), LINEAGE)
             .unwrap()
             .unwrap();
