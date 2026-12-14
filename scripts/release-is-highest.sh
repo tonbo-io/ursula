@@ -6,8 +6,8 @@
 # so the caller picks the remote. An X.Y.Z-patchN release, a patch to an older
 # line, or any version that is not a stable release is never the highest.
 #
-# The `latest` image tag and the `latest` npm dist-tag move only to the highest
-# stable release, so publishing an older line never moves them back.
+# The `latest` image tag moves only to the highest stable release, so publishing
+# an older line never moves it back.
 
 set -euo pipefail
 
