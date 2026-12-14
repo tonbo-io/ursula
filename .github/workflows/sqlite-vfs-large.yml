@@ -152,6 +152,7 @@ jobs:
           export E2E_LOG_DIR="$RUNNER_TEMP/large-logs" URSULA_BIN="$RUNNER_TEMP/bin/ursula" SQLITE_URSULA_VFS="$RUNNER_TEMP/bin/libsqlite_ursula_vfs.so"
           export LARGE_OUT="$E2E_LOG_DIR/large.jsonl"
           mkdir -p "$E2E_LOG_DIR"
+          sudo apt-get install -y -q eatmydata
           cd clients/sqlite-ursula
           # A run step's default shell has no pipefail: without it the tee below hides a failure.
           set -o pipefail
@@ -163,7 +164,7 @@ jobs:
           $NO_OIDC npx vitest --run test/large.e2e.ts 2>&1 | tee "$E2E_LOG_DIR/vitest.log"
           kill "$sampler"
           wait "$sampler" || true
-          python3 test/large-sample.py summary "$E2E_LOG_DIR/samples.jsonl" "$LARGE_OUT" "$E2E_LOG_DIR/vitest.log" | tee -a "$GITHUB_STEP_SUMMARY"
+grep -hE '^(TAIL|PUBLISH)|event=built' "$E2E_LOG_DIR/vitest.log" | tee -a "$GITHUB_STEP_SUMMARY"
           df -h "$RUNNER_TEMP" /tmp
 
       # Secret masking covers logs, not artifacts: the node logs can name the bucket.

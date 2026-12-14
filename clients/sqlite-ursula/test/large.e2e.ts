@@ -21,8 +21,8 @@ afterEach(killChildren);
 type Events = (name: string) => Record<string, unknown>;
 
 /** Runs test/large-child.mjs with `args` until it is done, and returns its events by name. */
-async function run(url: string, dir: string, args: string[]): Promise<Events> {
-	const child = new Child(url, dir, {}, "large-child.mjs", args);
+async function run(url: string, dir: string, args: string[], env: NodeJS.ProcessEnv = {}): Promise<Events> {
+	const child = new Child(url, dir, env, "large-child.mjs", args);
 	const events: Record<string, Record<string, unknown>> = {};
 	for (;;) {
 		const line = await child.line(LIMIT_MS);
@@ -87,41 +87,37 @@ describe.runIf(sizes.length > 0 && !onModel())("a large database on a real Ursul
 					const fillDir = freshDir();
 					const filled = (await run(s.url, fillDir, ["fill"]))("filled");
 					rmSync(fillDir, { recursive: true, force: true });
-					const ownerDir = freshDir();
-					const ownerEvents = await run(s.url, ownerDir, ["owner"]);
-					const owner = { opened: ownerEvents("opened"), small: ownerEvents("small"), due: ownerEvents("due"), published: ownerEvents("published"), again: ownerEvents("again"), scattered: ownerEvents("scattered") };
-					rmSync(ownerDir, { recursive: true, force: true });
-					expect(owner.opened.rows).toBe(generated.rows);
-					const second = await snapshot(s.path);
-					expect(second.offset).toBeGreaterThan(first.offset);
-					const coldDir2 = freshDir();
-					const cold2 = (await run(s.url, coldDir2, ["cold"]))("opened");
-					rmSync(coldDir2, { recursive: true, force: true });
-					expect(cold2.rows).toBe(generated.rows);
-					const result = { size_mib: size, generated, imported, first, cold1, filled, owner, second, cold2 };
+					const tails = [];
+					const never = { URSULA_VFS_SNAPSHOT_DUE_BYTES: String(2 ** 50) };
+					const work2 = freshDir();
+					for (const tail of [...new Set([16, 64, 128, 256, 512, 1024, size / 4])].filter((t) => t <= Math.max(256, size / 4)).sort((a, b) => a - b)) {
+						const tailed = (await run(s.url, work2, ["tail", String(tail * (1 << 20))], never))("tailed");
+						const opens: Record<string, unknown> = {};
+						for (const [name, env] of [["synced", {}], ["again", {}], ["nosync", { LD_PRELOAD: "libeatmydata.so" }]] as const) {
+							const dir = freshDir();
+							const opened = (await run(s.url, dir, ["first"], { ...never, ...env }))("opened");
+							expect(opened.rows).toBe(generated.rows);
+							opens[name] = { ms: opened.ms, query_ms: opened.query_ms };
+							rmSync(dir, { recursive: true, force: true });
+						}
+						const row = { size_mib: size, tail_mib: tail, log_bytes: tailed.log_bytes, commits: tailed.commits, tailed_ms: tailed.ms, opens };
+						tails.push(row);
+						console.log(`TAIL ${JSON.stringify(row)}`);
+					}
+					const published = (await run(s.url, work2, ["publish"], { URSULA_VFS_SNAPSHOT_DUE_BYTES: "1" }))("published");
+					rmSync(work2, { recursive: true, force: true });
+					console.log(`PUBLISH ${JSON.stringify({ size_mib: size, ...published })}`);
+					const result = { size_mib: size, generated, imported, first, cold1, filled, tails, published };
 					if (process.env.LARGE_OUT) appendFileSync(process.env.LARGE_OUT, `${JSON.stringify(result)}\n`);
 					report(
 						[
 							`### ${size} MiB`,
 							"",
-							"| measure | value |",
-							"| --- | --- |",
-							`| snapshot after import / after churn | ${mib(first.bytes)} / ${mib(second.bytes)} |`,
-							`| database file | ${mib(Number(generated.db_bytes))} (${generated.rows} rows) |`,
-							`| import (first snapshot published) | ${imported.ms} ms |`,
-							`| cold open in an empty root, after import | ${cold1.ms} ms |`,
-							`| then a read of every row in order, while the rest arrives | ${cold1.scan_ms} ms |`,
-							`| open in an empty root until no page is absent | ${filled.ms} ms (${filled.absent} pages absent at the open) |`,
-							`| owner open in an empty root | ${owner.opened.ms} ms |`,
-							`| small commit, local p50 / p99 | ${p(owner.small.local)} |`,
-							`| small commit + synced(), p50 / p99 | ${p(owner.small.synced)} |`,
-							`| 3.5 MiB churn commit + synced(), p50 / p99 | ${p(owner.due.synced)} |`,
-							`| snapshot due, bounds from churn start | ${bounds(owner.due)} (${owner.due.observed ? "crossing observed" : "crossing not observed"}) |`,
-							`| snapshot publish, bounds from due to offset moved | ${bounds(owner.published)} |`,
-							`| small commit + synced() after observed due, before a poll still sees the old offset, p50 / p99 | ${p(owner.published.during)} |`,
-							`| second publish of the same open | ${later(owner.again)} |`,
-							`| publish after scattered changes | ${later(owner.scattered)} |`,
-							`| cold open in an empty root, after publish | ${cold2.ms} ms |`,
+							"| log after the snapshot | open | open again | open without fsync |",
+							"| --- | --- | --- | --- |",
+							...tails.map((t) => `| ${mib(Number(t.log_bytes))} | ${(["synced", "again", "nosync"] as const).map((n) => `${(t.opens[n] as { ms: number }).ms} ms`).join(" | ")} |`),
+							"",
+							`publish after the last: ${JSON.stringify(published)}`,
 							"",
 						].join("\n"),
 					);

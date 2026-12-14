@@ -24,6 +24,10 @@
 //   shows what only the first publish of an open costs, and `scattered` after commits that rewrite
 //   SCATTERED_ROWS rows at random each, the worst case for what one snapshot uploads. Each reports
 //   the objects and bytes in MinIO before and after it (null on AWS).
+// - `tail <bytes>` (throwaway, CLD-2209): opens like `fill`, then rewrites TAIL_ROWS rows at random
+//   per commit until the log after the latest snapshot holds the given bytes: `tailed`. The runner
+//   raises the threshold with URSULA_VFS_SNAPSHOT_DUE_BYTES.
+// - `publish` (throwaway): opens with a threshold of 1 byte and reports the snapshot it publishes.
 import { execFileSync } from "node:child_process";
 import { randomBytes, randomInt } from "node:crypto";
 import { readFileSync, rmSync, statSync } from "node:fs";
@@ -39,6 +43,7 @@ const RANDOM_BYTES = 1000;
 const CHURN_BYTES = 3.5 * (1 << 20);
 const SMALL_COMMITS = 200;
 const SCATTERED_ROWS = 256;
+const TAIL_ROWS = 2048;
 const since = (t) => Math.round((performance.now() - t) * 100) / 100;
 const pct = (xs, p) => {
 	const s = [...xs].sort((a, b) => a - b);
@@ -152,6 +157,55 @@ async function owner() {
 	db.close();
 }
 
+const full = async (db) => {
+	while (db.status().fill.absent_pages > 0) await new Promise((r) => setTimeout(r, 100));
+};
+
+async function tail(target) {
+	const db = await open(url, { dir, signal: AbortSignal.timeout(LIMIT_MS) });
+	await full(db);
+	const rows = db.prepare("SELECT max(i) AS n FROM blobs").get().n;
+	const offset = db.status().snapshot.offset;
+	const t = performance.now();
+	let commits = 0;
+	while (db.status().snapshot.log_bytes < target) {
+		const ids = Array.from({ length: TAIL_ROWS }, () => randomInt(1, rows + 1));
+		await commit(db, `UPDATE blobs SET b = randomblob(${RANDOM_BYTES}) || zeroblob(${ROW_BYTES - RANDOM_BYTES}) WHERE i IN (${ids.join(",")})`);
+		commits += 1;
+	}
+	const status = db.status().snapshot;
+	if (status.offset !== offset) throw new Error(`a snapshot moved: ${JSON.stringify(status)}`);
+	say({ event: "tailed", ms: since(t), commits, log_bytes: status.log_bytes });
+	db.close();
+}
+
+/** The open and one row, without reading the database through. */
+async function first() {
+	const t = performance.now();
+	const db = await open(url, { dir, signal: AbortSignal.timeout(LIMIT_MS) });
+	const ms = since(t);
+	const rows = db.prepare("SELECT max(i) AS n FROM blobs").get().n;
+	const query_ms = since(t);
+	say({ event: "opened", ms, query_ms, rows });
+	db.close();
+}
+
+async function publish() {
+	const before = stored();
+	const db = await open(url, { dir, signal: AbortSignal.timeout(LIMIT_MS) });
+	await full(db);
+	const { offset, log_bytes } = db.status().snapshot;
+	const t = performance.now();
+	await commit(db, "INSERT INTO small(v) VALUES (?)", randomBytes(64));
+	for (let s = db.status().snapshot; s.offset === offset || s.offset === null; s = db.status().snapshot) {
+		if (s.error !== null || since(t) > LIMIT_MS) throw new Error(`no snapshot: ${JSON.stringify(s)}`);
+		await new Promise((r) => setTimeout(r, 100));
+	}
+	const ms = since(t);
+	say({ event: "published", ms, log_bytes, stored: { before, after: stored() } });
+	db.close();
+}
+
 /** Commits with `write` until a snapshot is due, then small commits until it is published. */
 async function untilPublished(db, write) {
 	const before = db.status().snapshot;
@@ -240,6 +294,12 @@ try {
 		await filled();
 	} else if (command === "owner") {
 		await owner();
+	} else if (command === "first") {
+		await first();
+	} else if (command === "tail") {
+		await tail(Number(args[0]));
+	} else if (command === "publish") {
+		await publish();
 	} else {
 		throw new Error(`unknown command ${command}`);
 	}
