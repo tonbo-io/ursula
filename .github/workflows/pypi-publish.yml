@@ -20,8 +20,9 @@ name: PyPI Publish
 # PyPI has no tags, and pip takes the highest version. So while npm's `latest` is on an older
 # <major>.<minor> line than the release (scripts/npm-latest-line.sh), the run ends after `source`
 # with a warning and publishes nothing. Dispatch it again on the tag once `latest` has moved. If npm
-# does not answer, the run fails. publish asks npm again right before the upload, since a rerun of it
-# keeps the answer `source` got. pip installs no `.devN` unless asked, so those are not held.
+# does not answer, a release fails and a dry run goes on. publish asks npm again right before the
+# upload, since a rerun of it keeps the answer `source` got. pip takes a stable version over a `.devN`
+# unless asked for pre-releases, so those are not held.
 #
 # publish uses trusted publishing: PyPI's publisher for `sqlite-ursula` trusts this workflow
 # (pypi-publish.yml) in the `pypi` environment, and pypa/gh-action-pypi-publish trades the job's

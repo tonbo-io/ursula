@@ -412,11 +412,11 @@ release takes `latest`, so a patch of 0.11 goes under `release-0.11`.
 
 PyPI has no tags: pip takes the highest version that is not yanked. So while
 npm's `latest` is on an older line, `pypi-publish.yml` ends without publishing a
-newer line's release (`scripts/npm-latest-line.sh`), and it fails if npm does not
-answer. After you move `latest` to that line, dispatch `pypi-publish.yml` on the
-release's tag. The tags up to `v0.12.4` carry a workflow without this check. They
-are all on the 0.12 line or older, so this matters only if `latest` goes back to
-0.11.
+newer line's release (`scripts/npm-latest-line.sh`), and a release fails if npm
+does not answer. After you move `latest` to that line, dispatch `pypi-publish.yml`
+on the release's tag. The tags up to `v0.12.4` carry a workflow without this
+check. PyPI has 0.12.4, so an older version published from one of them does not
+change what an install without a version gets.
 
 ## Security Considerations
 
