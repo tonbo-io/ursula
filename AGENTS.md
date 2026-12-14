@@ -405,7 +405,10 @@ only while `latest` is already on its `<major>.<minor>` line, and goes under
 `release-<major>.<minor>` otherwise (`scripts/npm-dist-tag.sh`). Move `latest`
 to another line on its own, once the servers people use run that line. It is a
 dry run without `-f dry_run=false`:
-`gh workflow run npm-publish.yml --ref main -f latest=<version>`.
+`gh workflow run npm-publish.yml --ref main -f latest=<version>`. A release runs
+the workflow of its own tag: cut `release/<major>.<minor>` from a commit that has
+this rule, and after a patch from `release/0.11`, which does not have it, move
+`latest` to the patch with the same command.
 
 ## Security Considerations
 
