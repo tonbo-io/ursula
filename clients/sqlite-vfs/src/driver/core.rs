@@ -164,6 +164,9 @@ enum Owner {
     /// The same, with the run's length. Retained through cancellation until the worker returns.
     /// Retirement does not wait: the job finds the retired binding under the fill lock.
     FillDisk(BindingId, u32, u32),
+    /// The request of a fill that is gone, with its run's length: the worker still reads the
+    /// answer, which nobody waits for.
+    FillGone(u32),
     Replicator(BindingId, RequestId),
     /// A rebuild's read.
     Rebuild(BindingId),
@@ -618,7 +621,10 @@ impl Core {
                 Some(if f.parked && !self.demand_pending_for(&f.handle) {
                     0
                 } else {
-                    f.wake_at.map_or(f.deadline, |at| at.min(f.deadline))
+                    [f.wake_at, f.split_at]
+                        .into_iter()
+                        .flatten()
+                        .fold(f.deadline, u64::min)
                 })
             }))
             .flatten()
@@ -1680,13 +1686,50 @@ impl Core {
             .collect();
         for key in keys {
             if let Some(fill) = self.fills.remove(&key) {
-                for waiter in fill.waiters {
+                self.leave_request(key, fill.count);
+                for (_, waiter) in fill.waiters {
                     let _sent = waiter.send(Err(crate::lazy::FetchError::Retired));
                 }
             }
         }
-        self.ios
-            .retain(|_, owner| !matches!(owner, Owner::Fill(id, _) if *id == binding));
+    }
+
+    /// The fill of the run `key` with `count` segments no longer waits for its request.
+    fn leave_request(&mut self, key: (BindingId, u32), count: u32) {
+        for owner in self.ios.values_mut() {
+            if *owner == Owner::Fill(key.0, key.1) {
+                *owner = Owner::FillGone(count);
+            }
+        }
+    }
+
+    /// The reads that wait for a run too long for the link read their own segments.
+    fn split(&mut self, key: (BindingId, u32), now_ms: u64, ios: &mut Vec<Io>) {
+        let Some(fill) = self.fills.remove(&key) else {
+            return;
+        };
+        self.leave_request(key, fill.count);
+        fill.handle
+            .fill
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reads
+            .failed();
+        // The background cursor may be past the run already: it comes back for the rest.
+        if let Some(bg) = self.background.get_mut(&key.0) {
+            bg.cursor = bg.cursor.min(key.1);
+            bg.exhausted = false;
+        }
+        for (segment, waiter) in fill.waiters {
+            ios.extend(self.fetch_page(
+                key.0,
+                Arc::clone(&fill.handle),
+                Arc::clone(&fill.url),
+                segment,
+                waiter,
+                now_ms,
+            ));
+        }
     }
 
     /// The runs no new fill of the binding may touch, each its first segment and its length. A
@@ -1710,12 +1753,13 @@ impl Core {
     }
 
     /// How many segments beyond its first a new run may take of [`SPARE_SEGMENTS`].
-    fn spare_segments(&self) -> u32 {
+    pub(crate) fn spare_segments(&self) -> u32 {
         let fills = self.fills.values().map(|fill| fill.count);
         let tombstones = self.ios.values().filter_map(|owner| match owner {
             Owner::FillDisk(id, segment, count) if !self.fills.contains_key(&(*id, *segment)) => {
                 Some(*count)
             }
+            Owner::FillGone(count) => Some(*count),
             _ => None,
         });
         fills
@@ -1984,8 +2028,7 @@ impl Core {
                     .collect();
                 for key in keys {
                     if let Some(old) = self.fills.remove(&key) {
-                        self.ios
-                            .retain(|_, owner| *owner != Owner::Fill(key.0, key.1));
+                        self.leave_request(key, old.count);
                         match super::fill::Fill::run(
                             Arc::clone(&old.handle),
                             Arc::clone(&old.url),
@@ -1996,6 +2039,7 @@ impl Core {
                             Ok(mut fill) => {
                                 fill.deadline = old.deadline;
                                 fill.waiters = old.waiters;
+                                fill.split_at = old.split_at;
                                 fill.background = old.background;
                                 fill.reserved = old.reserved;
                                 if self.disk_pending(key) {
@@ -2018,7 +2062,7 @@ impl Core {
                                     }
                                     self.background_failed(key.0, key.1, now_ms);
                                 }
-                                for waiter in old.waiters {
+                                for (_, waiter) in old.waiters {
                                     let _sent = waiter.send(Err(e.clone()));
                                 }
                             }
@@ -2064,7 +2108,7 @@ impl Core {
             // through the ordinary retry from an index.
             match super::fill::Fill::run(handle, url, first, count, now_ms) {
                 Ok(mut fill) => {
-                    fill.waiters.push(waiter);
+                    fill.wait(segment, waiter, now_ms);
                     self.fills.insert(key, fill);
                 }
                 Err(e) => {
@@ -2074,7 +2118,7 @@ impl Core {
             return Vec::new();
         }
         if let Some(fill) = self.fills.get_mut(&key) {
-            fill.waiters.push(waiter);
+            fill.wait(segment, waiter, now_ms);
             fill.background = false;
             // It waited for the demand reads, and is one now: they would keep it waiting for itself.
             let parked = std::mem::take(&mut fill.parked);
@@ -2095,7 +2139,7 @@ impl Core {
                 return Vec::new();
             }
         };
-        fill.waiters.push(waiter);
+        fill.wait(segment, waiter, now_ms);
         let step = fill.next();
         let mut ios = Vec::new();
         self.fill_step(key, fill, step, now_ms, &mut ios);
@@ -2155,7 +2199,7 @@ impl Core {
                 {
                     self.reset_binding(key.0, kind, fill.deadline);
                 }
-                for waiter in fill.waiters {
+                for (_, waiter) in fill.waiters {
                     let _sent = waiter.send(result.clone());
                 }
                 return;
@@ -2250,11 +2294,22 @@ impl Core {
                     || f.handle.reset().is_some()
                     || f.handle.fills_retired()
                     || (f.parked && !self.demand_pending(key.0))
-                    || f.wake_at.is_some_and(|at| now_ms >= at))
+                    || f.wake_at.is_some_and(|at| now_ms >= at)
+                    || f.split_at.is_some_and(|at| now_ms >= at))
                 .then_some(*key)
             })
             .collect();
         for key in keys {
+            if self.fills.get(&key).is_some_and(|f| {
+                now_ms < f.deadline
+                    && f.split_at.is_some_and(|at| now_ms >= at)
+                    && !self.disk_pending(key)
+                    && !f.handle.fills_retired()
+                    && f.handle.reset().is_none()
+            }) {
+                self.split(key, now_ms, ios);
+                continue;
+            }
             if let Some(mut fill) = self.fills.remove(&key) {
                 if fill.parked {
                     fill.deadline = now_ms.saturating_add(
@@ -2276,8 +2331,7 @@ impl Core {
                 };
                 // Late HTTP answers belong to this attempt, never to a later retry of the segment.
                 if matches!(step, super::fill::Step::Done(_)) {
-                    self.ios
-                        .retain(|_, owner| *owner != Owner::Fill(key.0, key.1));
+                    self.leave_request(key, fill.count);
                 }
                 self.fill_step(key, fill, step, now_ms, ios);
             }
@@ -2300,7 +2354,7 @@ impl Core {
                     self.fill_step((binding, segment), fill, step, now_ms, &mut ios);
                 }
             }
-            None | Some(Owner::Disk(_) | Owner::FillDisk(..)) => {}
+            None | Some(Owner::Disk(_) | Owner::FillDisk(..) | Owner::FillGone(_)) => {}
             Some(Owner::Open(open)) => {
                 if let Some(slot) = self.opens.remove(&open) {
                     let lineage = self.lineage();
@@ -2379,7 +2433,10 @@ impl Core {
                     bg.exhausted = false;
                 }
             }
-            None | Some(Owner::Replicator(..) | Owner::Rebuild(_) | Owner::Fill(..)) => {}
+            None
+            | Some(
+                Owner::Replicator(..) | Owner::Rebuild(_) | Owner::Fill(..) | Owner::FillGone(_),
+            ) => {}
             Some(Owner::Open(open)) => {
                 if let Some(slot) = self.opens.remove(&open) {
                     if let Some(e) = slot.failing {

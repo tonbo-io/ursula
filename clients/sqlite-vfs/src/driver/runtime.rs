@@ -551,8 +551,9 @@ impl Drop for Driver {
     }
 }
 
-/// The most read workers of a stream: the background filler's reads and one a caller waits for.
-const READERS: usize = 4;
+/// The most read workers of a stream: the background filler's reads, one a caller waits for, and
+/// one whose answer took too long for its caller.
+const READERS: usize = 5;
 
 /// A stream's workers: one for everything but reads, and for reads as many as were busy at once.
 struct Lane {
@@ -626,7 +627,7 @@ impl Threads {
     /// Queues a request on its stream's lane. A lane whose worker died is spawned again; a
     /// request no worker takes is answered as lost, so the core retries it.
     ///
-    /// Lanes are not removed: two idle threads per stream URL the process opened, and up to three
+    /// Lanes are not removed: two idle threads per stream URL the process opened, and up to four
     /// more where a database filled, a bound set by the streams an application opens.
     fn http(&mut self, io: HttpIo) {
         let mut io = io;

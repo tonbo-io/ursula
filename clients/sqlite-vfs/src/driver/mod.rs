@@ -7,7 +7,7 @@
 //! itself (the CLAIM, fsynced before its send, and lazy ACKs), and hands back the HTTP requests
 //! and the long disk jobs ([`disk`]) to carry out as [`Io`]s. Tests drive it with a virtual clock.
 //! [`runtime`] runs one `Core` on a driver thread, sends its requests from blocking HTTP workers
-//! (two queues per stream: reads, and everything else), and runs its disk jobs on threads of
+//! (for each stream up to five for reads and one for everything else), and runs its disk jobs on threads of
 //! their own.
 //!
 //! [`Replicator`]: crate::replicator::Replicator

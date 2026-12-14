@@ -90,7 +90,7 @@ The gate does not cover effects inside `work` before it returns (an outbound cal
 | `signal` | 30 s | Bounds the open |
 | `maxPendingBytes` | 64 MiB | Compressed commits that may wait for the stream before writes fail with `backlog_full` |
 | `pageFetchMs` | 30000 | How long a statement waits to fetch an absent page before it fails with `unavailable`, see [Large databases](#large-databases) |
-| `fill` | `"background"` | `"background"` fetches a large database's absent pages in the background, `"lazy"` only those a statement reads |
+| `fill` | `"background"` | `"background"` fetches a large database's absent pages in the background, `"lazy"` only those a statement reads, with some after them when it reads in order |
 | `fillBytesPerSecond` | 128 MiB/s | The background fill's download limit |
 | `recreate` | `false` | When the stream is missing and the cache holds data, move the cache aside and create the stream again, instead of `not_found` |
 | `readOnly` | `false` | Claim nothing, see [Readers](#readers) |

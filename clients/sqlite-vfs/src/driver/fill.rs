@@ -50,8 +50,12 @@ pub(crate) struct Fill {
     most: u32,
     /// When its pack read went out.
     sent_ms: u64,
-    pub(crate) waiters: Vec<Sender<Result<(), FetchError>>>,
+    /// The reads that wait for it, each with its segment.
+    pub(crate) waiters: Vec<(u32, Sender<Result<(), FetchError>>)>,
     pub(crate) deadline: u64,
+    /// When the reads waiting for a longer run give it up, each for its own segment: half of
+    /// their time is left, and a link that became slow still brings one segment in it.
+    pub(crate) split_at: Option<u64>,
     pub(crate) wake_at: Option<u64>,
     base: SnapshotRef,
     acknowledged: Offset,
@@ -155,6 +159,7 @@ impl Fill {
             sent_ms: 0,
             waiters: Vec::new(),
             deadline,
+            split_at: None,
             wake_at: None,
             base,
             acknowledged,
@@ -196,6 +201,23 @@ impl Fill {
         )
         .ok()
         .map(|pack| (pack, index.limit, index.token))
+    }
+
+    /// A read of `segment`, one of the fill's, waits for it from now on.
+    pub(crate) fn wait(
+        &mut self,
+        segment: u32,
+        waiter: Sender<Result<(), FetchError>>,
+        now_ms: u64,
+    ) {
+        self.waiters.push((segment, waiter));
+        if self.count > 1 && self.split_at.is_none() {
+            let time = self
+                .handle
+                .page_fetch_ms
+                .load(std::sync::atomic::Ordering::Acquire);
+            self.split_at = Some(now_ms.saturating_add(time / 2));
+        }
     }
 
     /// Its request went out: a pack read is timed from its first one.

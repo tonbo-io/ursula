@@ -926,6 +926,84 @@ fn a_run_whose_large_answers_are_lost_comes_in_smaller_ranges() {
     assert_eq!(fs::read(handle.generation.db()).unwrap(), expected);
 }
 
+/// A link that became slow cannot bring a long run in time: the read that waits for it asks for
+/// its own segment while there is time. The request it left counts until its answer ends, and the
+/// rest of the run still arrives.
+#[test]
+fn a_read_leaves_a_run_too_long_for_its_link_and_reads_its_own_segment() {
+    use crate::driver::BindingId;
+    use crate::driver::Io;
+    use crate::driver::core::Core;
+
+    let (mut server, image, offset) = source(33 * 64, 6);
+    publish(&mut server, &image, offset, 1, None);
+    let dir = TempDir::new("read-leaves-run");
+    let handle = fast_reader(&mut server, &dir);
+    let url: Arc<str> = Arc::from("http://model/v1/stream/db");
+    let mut core = Core::new([1; 32]);
+    let spare = core.spare_segments();
+    let mut ios = core.start_fill(
+        BindingId(1),
+        Arc::clone(&handle),
+        Arc::clone(&url),
+        1 << 30,
+        0,
+    );
+    let mut now = 0;
+    let mut left = None;
+    let mut read = None;
+    for _ in 0..10_000 {
+        let Some(io) = ios.pop() else {
+            if handle.fill.lock().unwrap().absent_pages() == 0 {
+                break;
+            }
+            now = core.next_deadline().expect("a wake-up").max(now);
+            ios.extend(core.tick(now));
+            continue;
+        };
+        ios.extend(match io {
+            Io::Http(io) if left.is_none() && matches!(io.request.target, Target::Pack { .. }) => {
+                left = Some(io);
+                let (send, recv) = std::sync::mpsc::channel();
+                read = Some((now, recv));
+                core.fetch_page(
+                    BindingId(1),
+                    Arc::clone(&handle),
+                    Arc::clone(&url),
+                    3,
+                    send,
+                    now,
+                )
+            }
+            Io::Http(io) => {
+                let answer = server.handle(PATH, &io.request).received(&io.request);
+                core.completed(io.id, answer, now)
+            }
+            Io::Disk(io) => {
+                let ios = core.disk_done(io.id, io.job.run(), now);
+                if let Some((since, recv)) = &read
+                    && let Ok(result) = recv.try_recv()
+                {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(now - since, crate::lazy::DEFAULT_PAGE_FETCH_MS / 2);
+                    read = None;
+                }
+                ios
+            }
+        });
+    }
+    assert!(read.is_none(), "the read was answered");
+    assert_eq!(handle.fill.lock().unwrap().absent_pages(), 0);
+    let left = left.unwrap();
+    assert_eq!(
+        core.spare_segments(),
+        spare - (crate::lazy::RUN_SEGMENTS - 1)
+    );
+    let answer = server.handle(PATH, &left.request).received(&left.request);
+    assert!(core.completed(left.id, answer, now).is_empty());
+    assert_eq!(core.spare_segments(), spare);
+}
+
 /// A process may open many databases at once: what their runs hold is bounded for all of them
 /// together, and each of them still fills.
 #[test]
