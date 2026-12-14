@@ -410,6 +410,10 @@ the workflow of its own tag: cut `release/<major>.<minor>` from a commit that ha
 this rule, and after a patch from `release/0.11`, which does not have it, move
 `latest` to the patch with the same command.
 
+PyPI has no tags: pip takes the highest version that is not yanked. While npm's
+`latest` is on an older line, do not approve a newer line's release in the
+`pypi` environment, or an install without a version gets it.
+
 ## Security Considerations
 
 - `unsafe_code = "deny"` at the workspace level.
