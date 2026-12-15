@@ -40,6 +40,7 @@ use crate::ids::Lineage;
 use crate::ids::Position;
 use crate::model::ModelServer;
 use crate::snapshotter::Dirty;
+use crate::snapshotter::PUBLISH;
 use crate::snapshotter::Snapper;
 use crate::transport::Attempt;
 use crate::transport::Transport;
@@ -539,24 +540,36 @@ fn due_threshold_follows_what_a_publish_uploads_again() {
 }
 
 /// The estimate takes the dirty segments' lengths from the latest snapshot's index, which a
-/// binding that has not published reads, and counts a segment it lacks as new only.
+/// binding that has not published reads, counts a segment it lacks as new only, and uses them
+/// only against a page map that refers to that very snapshot.
 #[test]
 fn dirty_bytes_come_from_the_latest_index() {
     let world = World::new(64 << 10);
     let remote = world.remote(&world.transport);
-    assert!(latest_lengths(&remote, u64::MAX).unwrap().is_empty());
+    assert!(
+        latest_lengths(&remote, u64::MAX, PUBLISH)
+            .unwrap()
+            .is_none()
+    );
     let source = vec![5; 128 * PAGE];
     let published = world.publish(fields(1, 1), &source, None);
-    let lengths = latest_lengths(&remote, u64::MAX).unwrap();
+    let learned = latest_lengths(&remote, u64::MAX, PUBLISH).unwrap().unwrap();
     let index = published.index.as_ref().unwrap();
+    assert_eq!(learned.snapshot, published.snapshot);
     assert_eq!(
-        lengths,
+        learned.segments,
         index.segments.iter().map(|s| s.length).collect::<Vec<_>>()
     );
     // The second segment rewritten, and a third appended.
     let mut map = map(&world, &published);
     map.record(192, [70, 130], Position(2));
-    let dirty = Dirty::since(&map, map.reference.unwrap(), &lengths);
+    let reference = map.reference.unwrap();
+    let lengths = learned.for_reference(reference);
+    assert_eq!(lengths, &learned.segments[..]);
+    let mut other = reference;
+    other.snapshot.offset = Offset::from_u64(reference.snapshot.offset.get() + 1);
+    assert!(learned.for_reference(other).is_empty());
+    let dirty = Dirty::since(&map, reference, lengths);
     let again = u64::from(lengths[1]);
     assert_eq!(dirty, Dirty {
         new: again + (64 * PAGE) as u64,

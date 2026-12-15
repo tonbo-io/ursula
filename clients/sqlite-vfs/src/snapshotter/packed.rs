@@ -22,8 +22,9 @@ use ursula_headers::StreamHead;
 
 use super::COMMIT_DEADLINE;
 use super::COMMIT_RESTAGES;
+use super::Lengths;
 use super::Outcome;
-use super::PUBLISH_ATTEMPTS;
+use super::PUBLISH;
 use super::Remote;
 use super::SizeBound;
 use super::SnapshotFailure;
@@ -233,17 +234,20 @@ fn compact(base: &Index, sizes: &[u64], dirty: &mut [bool], live: u64, pack_byte
     }
 }
 
-/// The compressed length of each segment in the latest snapshot, or none without a `USS4` one.
+/// The segment lengths of the latest snapshot, or none without a `USS4` one. Every request goes
+/// out under `until`.
 pub(super) fn latest_lengths(
     remote: &Remote<'_>,
     configured: u64,
-) -> Result<Vec<u32>, SnapshotFailure> {
-    let head = remote.head()?;
+    until: Until,
+) -> Result<Option<Lengths>, SnapshotFailure> {
+    let head = remote.head_until(until)?;
     let Some(snapshot) = head.snapshot() else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-    let index = read_index(remote, snapshot, Limits::new(&head, configured)?.request)?;
-    Ok(index.segments.iter().map(|s| s.length).collect())
+    let limit = Limits::new(&head, configured)?.request;
+    let index = read_index(remote, snapshot, limit, until)?;
+    Ok(Some(Lengths::of(snapshot, &index)))
 }
 
 /// Reads a bounded index, checking every range's token, snapshot, total and length before V3.
@@ -251,6 +255,7 @@ fn read_index(
     remote: &Remote<'_>,
     snapshot: SnapshotRef,
     limit: u64,
+    until: Until,
 ) -> Result<Index, SnapshotFailure> {
     let mut bytes = Vec::new();
     let mut total = None;
@@ -266,7 +271,7 @@ fn read_index(
             });
         // An initial range may end at EOF. Subsequent ranges are exact.
         request.split_part = total.is_some();
-        let answer = remote.send("snapshot index", &request)?;
+        let answer = remote.send_until("snapshot index", &request, until, transient)?;
         match &answer.typed {
             Ok(Typed::SnapshotRead { read, range })
                 if read.snapshot == snapshot && read.incarnation == remote.incarnation =>
@@ -401,12 +406,7 @@ fn stage(
                 offset: fields.offset,
             })
         };
-        let answer = remote.send_until(
-            "packed part",
-            &request,
-            Until::Attempts(PUBLISH_ATTEMPTS),
-            transient_part,
-        )?;
+        let answer = remote.send_until("packed part", &request, PUBLISH, transient_part)?;
         match answer.typed {
             Ok(Typed::PartStaged(staged)) => parts.push(staged.part),
             _ => return Err(refusal("packed part", &answer, bytes.len() as u64)),
@@ -660,7 +660,7 @@ fn publish_inner(
         }
         // A crash or failed local fsync after 204 may leave the same boundary due again. Pack
         // ids are minted, so uploading again would create a different digest at the same W.
-        let index = read_index(remote, latest, limits.request)?;
+        let index = read_index(remote, latest, limits.request, PUBLISH)?;
         if index.fields != fields || index.pages != pages {
             return Err(SnapshotFailure::Conflict {
                 offset: fields.offset,
@@ -682,7 +682,7 @@ fn publish_inner(
                 && reference.snapshot.offset <= snapshot.offset
                 && snapshot.offset <= fields.offset =>
         {
-            let index = read_index(remote, snapshot, limits.request)?;
+            let index = read_index(remote, snapshot, limits.request, PUBLISH)?;
             map.filter(|map| reference_holds(map, &index, &fields, remote))
                 .map(|_| index)
         }
@@ -983,7 +983,7 @@ fn publish_inner(
             if latest.offset == fields.offset =>
         {
             let latest = *latest;
-            let earlier = read_index(remote, latest, limits.request)?;
+            let earlier = read_index(remote, latest, limits.request, PUBLISH)?;
             if earlier.fields != fields || earlier.pages != pages {
                 return Err(SnapshotFailure::Conflict {
                     offset: fields.offset,

@@ -42,6 +42,7 @@ use ursula_headers::StreamHead;
 use ursula_headers::WriteOutcome;
 
 use crate::codec::PAGE;
+use crate::codec::packed_snapshot::Index;
 use crate::codec::page_map::PageMap;
 use crate::codec::page_map::Reference;
 use crate::codec::segment::RecordBody;
@@ -82,11 +83,37 @@ use crate::wire::Typed;
 const DUE_MIN_BYTES: u64 = 8 << 20;
 /// The tail that makes a publish due however much is dirty, unless most of it is uploaded again.
 const DUE_NEW_BYTES: u64 = 64 << 20;
-/// The tail that always makes a publish due: what a fresh open replays at most.
+/// The tail that always makes a publish due, so about what a fresh open replays.
 const DUE_MAX_BYTES: u64 = 256 << 20;
 /// What a publish may upload again for each byte of the tail, while that is below
 /// [`DUE_MAX_BYTES`].
 const DUE_REWRITE_RATIO: u64 = 4;
+
+/// The compressed length of each segment of `snapshot`'s index.
+#[derive(Debug, Clone)]
+pub(crate) struct Lengths {
+    snapshot: SnapshotRef,
+    segments: Vec<u32>,
+}
+
+impl Lengths {
+    pub(crate) fn of(snapshot: SnapshotRef, index: &Index) -> Self {
+        Self {
+            snapshot,
+            segments: index.segments.iter().map(|s| s.length).collect(),
+        }
+    }
+
+    /// Only for a page map whose reference is this snapshot (offset and digest): the segments of
+    /// any other snapshot may hold other pages, in other lengths.
+    fn for_reference(&self, reference: Reference) -> &[u32] {
+        if self.snapshot == reference.snapshot {
+            &self.segments
+        } else {
+            &[]
+        }
+    }
+}
 
 /// The estimated compressed bytes of the segments a publish uploads.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -268,9 +295,9 @@ pub(crate) struct Snapshots {
     /// The threshold the thread last computed ([`due_bytes`]).
     due_bytes: AtomicU64,
     status: Mutex<SnapshotStatus>,
-    /// The compressed length of each segment in the latest snapshot's index. Empty until this
-    /// binding publishes one or reads it ([`learn_lengths`]).
-    compressed_lengths: Mutex<Vec<u32>>,
+    /// The compressed length of each segment in a snapshot's index, and that snapshot. None
+    /// until this binding publishes one or reads the latest ([`learn_lengths`]).
+    compressed_lengths: Mutex<Option<Lengths>>,
     pack_sizes: Mutex<
         Option<(
             Incarnation,
@@ -288,7 +315,7 @@ impl Default for Snapshots {
             snapper: Snapper::default(),
             due_bytes: AtomicU64::new(due_bytes(Dirty::default())),
             status: Mutex::new(SnapshotStatus::default()),
-            compressed_lengths: Mutex::new(Vec::new()),
+            compressed_lengths: Mutex::new(None),
             pack_sizes: Mutex::new(None),
             force: Mutex::new(None),
         }
@@ -480,7 +507,13 @@ fn due(b: &Binding) -> (u32, bool) {
         cache
             .map
             .as_ref()
-            .and_then(|map| Some(Dirty::since(map, map.reference?, &lengths)))
+            .and_then(|map| {
+                let reference = map.reference?;
+                let known = lengths
+                    .as_ref()
+                    .map_or(&[][..], |l| l.for_reference(reference));
+                Some(Dirty::since(map, reference, known))
+            })
             .unwrap_or(Dirty {
                 new: db_bytes,
                 again: 0,
@@ -492,13 +525,27 @@ fn due(b: &Binding) -> (u32, bool) {
     (pages, b.handle.replication().log_bytes > threshold)
 }
 
-/// Reads the segment lengths of the latest snapshot's index, once, for a binding that has not
-/// published yet: without them [`Dirty::again`] is unknown and the tail stays at most 64 MiB.
-/// Returns whether it read them. A failure changes nothing: the snapshot due goes on.
+/// How long [`learn_lengths`] may take in all: it only refines the threshold, so it never holds
+/// back a snapshot that is due for long.
+const LEARN_LIMIT: Duration = Duration::from_secs(10);
+
+/// Reads the segment lengths of the latest snapshot's index, once, for a binding that has a
+/// reference and has not published yet: without them [`Dirty::again`] is unknown and the tail
+/// stays at most 64 MiB. Returns whether it read them. A failure changes nothing: the attempt
+/// goes on, and makes its own checks.
 fn learn_lengths(b: &Binding) -> bool {
+    let has_reference = b
+        .handle
+        .fill
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .map
+        .as_ref()
+        .is_some_and(|map| map.reference.is_some());
     if crate::config::snapshot_due_bytes().is_some()
         || b.handle.snapshots.forced().is_some()
-        || !snapshots_lengths(b).is_empty()
+        || !has_reference
+        || snapshots_lengths(b).is_some()
     {
         return false;
     }
@@ -509,9 +556,12 @@ fn learn_lengths(b: &Binding) -> bool {
         cluster_id: &b.handle.cluster_id,
         incarnation: b.handle.incarnation(),
     };
-    match packed::latest_lengths(&remote, b.handle.replication().request_limit) {
-        Ok(lengths) if !lengths.is_empty() => {
-            *snapshots_lengths(b) = lengths;
+    let until = Instant::now()
+        .checked_add(LEARN_LIMIT)
+        .map_or(Until::Attempts(1), Until::Deadline);
+    match packed::latest_lengths(&remote, b.handle.replication().request_limit, until) {
+        Ok(Some(lengths)) => {
+            *snapshots_lengths(b) = Some(lengths);
             true
         }
         _ => false,
@@ -544,6 +594,9 @@ fn run(b: &Binding) {
         let (pages, is_due) = due(b);
         if !is_due || (learn_lengths(b) && !due(b).1) {
             continue;
+        }
+        if b.handle.reset().is_some() || snapper.stopped() {
+            return;
         }
         let attempt = attempt(b);
         let now = Instant::now();
@@ -1044,14 +1097,16 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
     if !ended.get() {
         conn.exec(c"COMMIT")?;
     }
-    if let Some(index) = &published.index {
-        *snapshots_lengths(b) = index.segments.iter().map(|s| s.length).collect();
-    }
+    // A later snapshot than ours superseded it: its index is not known here.
+    *snapshots_lengths(b) = published
+        .index
+        .as_ref()
+        .map(|index| Lengths::of(published.snapshot, index));
     driver().snapshotted(b.id, receipt.log_bytes)?;
     Ok(published.outcome)
 }
 
-fn snapshots_lengths(b: &Binding) -> MutexGuard<'_, Vec<u32>> {
+fn snapshots_lengths(b: &Binding) -> MutexGuard<'_, Option<Lengths>> {
     b.handle
         .snapshots
         .compressed_lengths
@@ -1173,6 +1228,8 @@ pub(crate) struct Remote<'a> {
 /// Attempts per request before a publish fails as an outage. A parts commit is repeated for
 /// [`COMMIT_DEADLINE`] instead.
 const PUBLISH_ATTEMPTS: u32 = 6;
+/// What a publish's requests are sent under.
+pub(crate) const PUBLISH: Until = Until::Attempts(PUBLISH_ATTEMPTS);
 
 /// How long a parts commit is repeated after answers that decide nothing: copying up to 1 GiB
 /// on a node whose copy slots other commits hold can take long, and giving up means staging every
@@ -1227,7 +1284,17 @@ impl Remote<'_> {
 
     /// The stream's HEAD, when it answers as the binding's cluster under the binding's token.
     pub(crate) fn head(&self) -> Result<StreamHead, SnapshotFailure> {
-        let head = self.send("HEAD", &Request::new(Method::Head, Target::Stream))?;
+        self.head_until(PUBLISH)
+    }
+
+    /// [`Self::head`], sent under `until`.
+    pub(crate) fn head_until(&self, until: Until) -> Result<StreamHead, SnapshotFailure> {
+        let head = self.send_until(
+            "HEAD",
+            &Request::new(Method::Head, Target::Stream),
+            until,
+            transient,
+        )?;
         if let Ok(Typed::Head { identity, .. }) = &head.typed
             && matches!(head.status, 200 | 404)
         {
@@ -1251,7 +1318,7 @@ impl Remote<'_> {
     /// Sends `request` until a definite answer: no answer and [`transient`] answers are sent
     /// again after backoff, at most [`PUBLISH_ATTEMPTS`] times.
     fn send(&self, what: &'static str, request: &Request) -> Result<Answer, SnapshotFailure> {
-        self.send_until(what, request, Until::Attempts(PUBLISH_ATTEMPTS), transient)
+        self.send_until(what, request, PUBLISH, transient)
     }
 
     /// Sends `request` until an answer that `retry` does not send again, or until `until` gives

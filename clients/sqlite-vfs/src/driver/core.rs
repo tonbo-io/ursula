@@ -1189,6 +1189,9 @@ impl Core {
                     if let Some(handle) = b.handle() {
                         handle.set_acked(acked);
                         let log_bytes = b.replicator.ctx().map_or(0, |ctx| ctx.log_bytes);
+                        // Before the wake: a snapshot thread that runs at once decides by the
+                        // view, and a wake it consumes on an older count is not sent again.
+                        handle.set_log_bytes(log_bytes);
                         handle.snapshots.acknowledged(log_bytes);
                         self.events.push(DriverEvent::Acked { binding, acked });
                     }
