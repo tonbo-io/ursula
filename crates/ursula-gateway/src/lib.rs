@@ -526,11 +526,9 @@ impl Gateway {
                         principal: ctx.principal.clone(),
                         class: ctx.class,
                     },
-                    request_bytes: if matches!(ctx.class, UsageClass::Append) {
-                        body_bytes.len() as u64
-                    } else {
-                        0
-                    },
+                    // Every class's ingress, so a snapshot's parts and
+                    // publishes (`admin`) say what they stored.
+                    request_bytes: body_bytes.len() as u64,
                     // Only appends carry a unit count. A read costs bytes out,
                     // which `response_bytes` already carries, and charging it a
                     // write unit would double-count the same request.

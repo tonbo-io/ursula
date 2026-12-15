@@ -64,6 +64,8 @@ pub struct PrincipalRef {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct UsageCounters {
     pub requests: u64,
+    /// Request body bytes the gateway received, of every class: an append's
+    /// records, a snapshot part's or publish's body (`admin`).
     pub request_bytes: u64,
     pub response_bytes: u64,
     /// Append request bytes counted in fixed-size units, `ceil(bytes / unit)`
