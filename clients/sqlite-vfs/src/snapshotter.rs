@@ -1339,8 +1339,7 @@ impl Remote<'_> {
         let Budget::By(deadline) = budget else {
             return self.send(what, request);
         };
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if Instant::now() >= deadline {
             return Err(SnapshotFailure::Outage {
                 what,
                 cause: OutageCause::NoAnswer(NoAnswer::NotSent {
@@ -1350,7 +1349,7 @@ impl Remote<'_> {
             });
         }
         let request = Request {
-            within: Some(left),
+            by: Some(deadline),
             ..request.clone()
         };
         self.send_until(what, &request, Until::Attempts(1), transient)
