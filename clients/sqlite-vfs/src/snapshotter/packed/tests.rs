@@ -39,8 +39,8 @@ use crate::ids::CommitId;
 use crate::ids::Lineage;
 use crate::ids::Position;
 use crate::model::ModelServer;
+use crate::snapshotter::Budget;
 use crate::snapshotter::Dirty;
-use crate::snapshotter::PUBLISH;
 use crate::snapshotter::Snapper;
 use crate::transport::Attempt;
 use crate::transport::Transport;
@@ -547,13 +547,15 @@ fn dirty_bytes_come_from_the_latest_index() {
     let world = World::new(64 << 10);
     let remote = world.remote(&world.transport);
     assert!(
-        latest_lengths(&remote, u64::MAX, PUBLISH)
+        latest_lengths(&remote, u64::MAX, Budget::Publish)
             .unwrap()
             .is_none()
     );
     let source = vec![5; 128 * PAGE];
     let published = world.publish(fields(1, 1), &source, None);
-    let learned = latest_lengths(&remote, u64::MAX, PUBLISH).unwrap().unwrap();
+    let learned = latest_lengths(&remote, u64::MAX, Budget::Publish)
+        .unwrap()
+        .unwrap();
     let index = published.index.as_ref().unwrap();
     assert_eq!(learned.snapshot, published.snapshot);
     assert_eq!(

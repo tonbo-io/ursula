@@ -20,6 +20,7 @@ use ursula_headers::PartsManifest;
 use ursula_headers::SnapshotRef;
 use ursula_headers::StreamHead;
 
+use super::Budget;
 use super::COMMIT_DEADLINE;
 use super::COMMIT_RESTAGES;
 use super::Lengths;
@@ -234,19 +235,18 @@ fn compact(base: &Index, sizes: &[u64], dirty: &mut [bool], live: u64, pack_byte
     }
 }
 
-/// The segment lengths of the latest snapshot, or none without a `USS4` one. Each request goes
-/// out under `until`.
+/// The segment lengths of the latest snapshot, or none without a `USS4` one, within `budget`.
 pub(super) fn latest_lengths(
     remote: &Remote<'_>,
     configured: u64,
-    until: Until,
+    budget: Budget,
 ) -> Result<Option<Lengths>, SnapshotFailure> {
-    let head = remote.head_until(until)?;
+    let head = remote.head_in(budget)?;
     let Some(snapshot) = head.snapshot() else {
         return Ok(None);
     };
     let limit = Limits::new(&head, configured)?.request;
-    let index = read_index(remote, snapshot, limit, until)?;
+    let index = read_index(remote, snapshot, limit, budget)?;
     Ok(Some(Lengths::of(snapshot, &index)))
 }
 
@@ -255,7 +255,7 @@ fn read_index(
     remote: &Remote<'_>,
     snapshot: SnapshotRef,
     limit: u64,
-    until: Until,
+    budget: Budget,
 ) -> Result<Index, SnapshotFailure> {
     let mut bytes = Vec::new();
     let mut total = None;
@@ -271,7 +271,7 @@ fn read_index(
             });
         // An initial range may end at EOF. Subsequent ranges are exact.
         request.split_part = total.is_some();
-        let answer = remote.send_until("snapshot index", &request, until, transient)?;
+        let answer = remote.send_in("snapshot index", &request, budget)?;
         match &answer.typed {
             Ok(Typed::SnapshotRead { read, range })
                 if read.snapshot == snapshot && read.incarnation == remote.incarnation =>
@@ -660,7 +660,7 @@ fn publish_inner(
         }
         // A crash or failed local fsync after 204 may leave the same boundary due again. Pack
         // ids are minted, so uploading again would create a different digest at the same W.
-        let index = read_index(remote, latest, limits.request, PUBLISH)?;
+        let index = read_index(remote, latest, limits.request, Budget::Publish)?;
         if index.fields != fields || index.pages != pages {
             return Err(SnapshotFailure::Conflict {
                 offset: fields.offset,
@@ -682,7 +682,7 @@ fn publish_inner(
                 && reference.snapshot.offset <= snapshot.offset
                 && snapshot.offset <= fields.offset =>
         {
-            let index = read_index(remote, snapshot, limits.request, PUBLISH)?;
+            let index = read_index(remote, snapshot, limits.request, Budget::Publish)?;
             map.filter(|map| reference_holds(map, &index, &fields, remote))
                 .map(|_| index)
         }
@@ -983,7 +983,7 @@ fn publish_inner(
             if latest.offset == fields.offset =>
         {
             let latest = *latest;
-            let earlier = read_index(remote, latest, limits.request, PUBLISH)?;
+            let earlier = read_index(remote, latest, limits.request, Budget::Publish)?;
             if earlier.fields != fields || earlier.pages != pages {
                 return Err(SnapshotFailure::Conflict {
                     offset: fields.offset,

@@ -86,7 +86,8 @@ impl Transport for HttpTransport {
             request.answer_bytes,
             min_upload_kbps(),
         )
-        .waiting(request.answer_wait());
+        .waiting(request.answer_wait())
+        .within(request.within);
         // A body always goes out from a slice, so ureq sets `Content-Length`, an empty body's
         // included, and never chunks it.
         let sent = match request.method {
@@ -201,6 +202,8 @@ struct Timeouts {
     send_body: Duration,
     recv_response: Duration,
     recv_body: Duration,
+    /// The whole attempt's limit, over the others ([`Request::within`]).
+    global: Option<Duration>,
 }
 
 impl Timeouts {
@@ -213,7 +216,14 @@ impl Timeouts {
             send_body: scaled(Duration::from_secs(5), body, upload_kbps),
             recv_response: Duration::from_secs(15),
             recv_body: scaled(Duration::from_secs(10), answer, MIN_DOWNLOAD_KBPS),
+            global: None,
         }
+    }
+
+    /// These limits, and the whole attempt within `total`.
+    fn within(mut self, total: Option<Duration>) -> Self {
+        self.global = total;
+        self
     }
 
     /// The limits of a request whose server works for `wait` before it answers (a parts commit's
@@ -226,7 +236,7 @@ impl Timeouts {
     /// `req` under these limits in place of the agent's overall timeout.
     fn apply<B>(self, req: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
         req.config()
-            .timeout_global(None)
+            .timeout_global(self.global)
             .timeout_connect(Some(self.connect))
             .timeout_send_request(Some(self.send_request))
             .timeout_send_body(Some(self.send_body))

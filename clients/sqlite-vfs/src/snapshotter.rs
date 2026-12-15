@@ -529,11 +529,14 @@ fn due(b: &Binding) -> (u32, bool) {
     (pages, b.handle.replication().log_bytes > threshold)
 }
 
+/// How long [`learn_lengths`] may take in all.
+const LEARN_LIMIT: Duration = Duration::from_secs(10);
+
 /// Reads the segment lengths of the latest snapshot's index for a binding that has a reference
 /// and has not published yet: without them [`Dirty::again`] is unknown and the tail stays at most
-/// 64 MiB. Returns whether it read them. It only refines the threshold, so it never holds back a
-/// snapshot that is due: one try between publishes, and one attempt per request, each within the
-/// transport's limits. A failure changes nothing: the attempt goes on, and makes its own checks.
+/// 64 MiB. Returns whether it read them. It only refines the threshold, so it holds back a
+/// snapshot that is due by [`LEARN_LIMIT`] at most, once between publishes. A failure changes
+/// nothing: the attempt goes on, and makes its own checks.
 fn learn_lengths(b: &Binding) -> bool {
     let has_reference = b
         .handle
@@ -561,8 +564,11 @@ fn learn_lengths(b: &Binding) -> bool {
         cluster_id: &b.handle.cluster_id,
         incarnation: b.handle.incarnation(),
     };
-    let once = Until::Attempts(1);
-    match packed::latest_lengths(&remote, b.handle.replication().request_limit, once) {
+    let Some(deadline) = Instant::now().checked_add(LEARN_LIMIT) else {
+        return false;
+    };
+    let budget = Budget::By(deadline);
+    match packed::latest_lengths(&remote, b.handle.replication().request_limit, budget) {
         Ok(Some(lengths)) => {
             *snapshots_lengths(b) = Some(lengths);
             true
@@ -1291,17 +1297,12 @@ impl Remote<'_> {
 
     /// The stream's HEAD, when it answers as the binding's cluster under the binding's token.
     pub(crate) fn head(&self) -> Result<StreamHead, SnapshotFailure> {
-        self.head_until(PUBLISH)
+        self.head_in(Budget::Publish)
     }
 
-    /// [`Self::head`], sent under `until`.
-    pub(crate) fn head_until(&self, until: Until) -> Result<StreamHead, SnapshotFailure> {
-        let head = self.send_until(
-            "HEAD",
-            &Request::new(Method::Head, Target::Stream),
-            until,
-            transient,
-        )?;
+    /// [`Self::head`], sent under `budget`.
+    pub(crate) fn head_in(&self, budget: Budget) -> Result<StreamHead, SnapshotFailure> {
+        let head = self.send_in("HEAD", &Request::new(Method::Head, Target::Stream), budget)?;
         if let Ok(Typed::Head { identity, .. }) = &head.typed
             && matches!(head.status, 200 | 404)
         {
@@ -1326,6 +1327,33 @@ impl Remote<'_> {
     /// again after backoff, at most [`PUBLISH_ATTEMPTS`] times.
     fn send(&self, what: &'static str, request: &Request) -> Result<Answer, SnapshotFailure> {
         self.send_until(what, request, PUBLISH, transient)
+    }
+
+    /// Sends `request` under `budget`. Past its deadline nothing more goes out.
+    pub(crate) fn send_in(
+        &self,
+        what: &'static str,
+        request: &Request,
+        budget: Budget,
+    ) -> Result<Answer, SnapshotFailure> {
+        let Budget::By(deadline) = budget else {
+            return self.send(what, request);
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(SnapshotFailure::Outage {
+                what,
+                cause: OutageCause::NoAnswer(NoAnswer::NotSent {
+                    reason: "past the caller's deadline".to_owned(),
+                }),
+                retry_after: None,
+            });
+        }
+        let request = Request {
+            within: Some(left),
+            ..request.clone()
+        };
+        self.send_until(what, &request, Until::Attempts(1), transient)
     }
 
     /// Sends `request` until an answer that `retry` does not send again, or until `until` gives
@@ -1380,6 +1408,15 @@ impl Remote<'_> {
             }
         }
     }
+}
+
+/// How much time a sequence of requests may take.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Budget {
+    /// A publish's: each request retried as [`PUBLISH`] allows.
+    Publish,
+    /// Until then in all: each request goes out once, within the time left, and none after.
+    By(Instant),
 }
 
 /// When a request that gets no definite answer gives up.
