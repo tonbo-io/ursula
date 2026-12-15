@@ -234,7 +234,7 @@ fn compact(base: &Index, sizes: &[u64], dirty: &mut [bool], live: u64, pack_byte
     }
 }
 
-/// The segment lengths of the latest snapshot, or none without a `USS4` one. Every request goes
+/// The segment lengths of the latest snapshot, or none without a `USS4` one. Each request goes
 /// out under `until`.
 pub(super) fn latest_lengths(
     remote: &Remote<'_>,

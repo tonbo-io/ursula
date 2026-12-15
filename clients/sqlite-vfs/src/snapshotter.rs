@@ -20,6 +20,7 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::OnceLock;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
@@ -83,7 +84,7 @@ use crate::wire::Typed;
 const DUE_MIN_BYTES: u64 = 8 << 20;
 /// The tail that makes a publish due however much is dirty, unless most of it is uploaded again.
 const DUE_NEW_BYTES: u64 = 64 << 20;
-/// The tail that always makes a publish due, so about what a fresh open replays.
+/// The tail that always makes a publish due, and so the larger part of what a fresh open replays.
 const DUE_MAX_BYTES: u64 = 256 << 20;
 /// What a publish may upload again for each byte of the tail, while that is below
 /// [`DUE_MAX_BYTES`].
@@ -298,6 +299,8 @@ pub(crate) struct Snapshots {
     /// The compressed length of each segment in a snapshot's index, and that snapshot. None
     /// until this binding publishes one or reads the latest ([`learn_lengths`]).
     compressed_lengths: Mutex<Option<Lengths>>,
+    /// Whether [`learn_lengths`] has tried since the last publish.
+    lengths_tried: AtomicBool,
     pack_sizes: Mutex<
         Option<(
             Incarnation,
@@ -316,6 +319,7 @@ impl Default for Snapshots {
             due_bytes: AtomicU64::new(due_bytes(Dirty::default())),
             status: Mutex::new(SnapshotStatus::default()),
             compressed_lengths: Mutex::new(None),
+            lengths_tried: AtomicBool::new(false),
             pack_sizes: Mutex::new(None),
             force: Mutex::new(None),
         }
@@ -525,14 +529,11 @@ fn due(b: &Binding) -> (u32, bool) {
     (pages, b.handle.replication().log_bytes > threshold)
 }
 
-/// How long [`learn_lengths`] may take in all: it only refines the threshold, so it never holds
-/// back a snapshot that is due for long.
-const LEARN_LIMIT: Duration = Duration::from_secs(10);
-
-/// Reads the segment lengths of the latest snapshot's index, once, for a binding that has a
-/// reference and has not published yet: without them [`Dirty::again`] is unknown and the tail
-/// stays at most 64 MiB. Returns whether it read them. A failure changes nothing: the attempt
-/// goes on, and makes its own checks.
+/// Reads the segment lengths of the latest snapshot's index for a binding that has a reference
+/// and has not published yet: without them [`Dirty::again`] is unknown and the tail stays at most
+/// 64 MiB. Returns whether it read them. It only refines the threshold, so it never holds back a
+/// snapshot that is due: one try between publishes, and one attempt per request, each within the
+/// transport's limits. A failure changes nothing: the attempt goes on, and makes its own checks.
 fn learn_lengths(b: &Binding) -> bool {
     let has_reference = b
         .handle
@@ -546,6 +547,10 @@ fn learn_lengths(b: &Binding) -> bool {
         || b.handle.snapshots.forced().is_some()
         || !has_reference
         || snapshots_lengths(b).is_some()
+        || b.handle
+            .snapshots
+            .lengths_tried
+            .swap(true, Ordering::AcqRel)
     {
         return false;
     }
@@ -556,10 +561,8 @@ fn learn_lengths(b: &Binding) -> bool {
         cluster_id: &b.handle.cluster_id,
         incarnation: b.handle.incarnation(),
     };
-    let until = Instant::now()
-        .checked_add(LEARN_LIMIT)
-        .map_or(Until::Attempts(1), Until::Deadline);
-    match packed::latest_lengths(&remote, b.handle.replication().request_limit, until) {
+    let once = Until::Attempts(1);
+    match packed::latest_lengths(&remote, b.handle.replication().request_limit, once) {
         Ok(Some(lengths)) => {
             *snapshots_lengths(b) = Some(lengths);
             true
@@ -1102,6 +1105,10 @@ fn attempt(b: &Binding) -> Result<Outcome, SnapshotFailure> {
         .index
         .as_ref()
         .map(|index| Lengths::of(published.snapshot, index));
+    b.handle
+        .snapshots
+        .lengths_tried
+        .store(false, Ordering::Release);
     driver().snapshotted(b.id, receipt.log_bytes)?;
     Ok(published.outcome)
 }
