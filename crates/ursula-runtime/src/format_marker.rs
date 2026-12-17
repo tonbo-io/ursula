@@ -7,7 +7,7 @@
 //! namespace that a live cluster of another epoch still uses.
 //!
 //! - Directory: `{raft.wal.path}/raft-log/FORMAT_EPOCH`. Absent, or empty but
-//!   for a leftover `FORMAT_EPOCH.tmp`, the directory is fresh. Non-empty
+//!   for leftover marker temp files, the directory is fresh. Non-empty
 //!   without a marker is E1; another epoch is E2.
 //! - Object storage: `URSULA_FORMAT_EPOCH` at the cold root when the cold
 //!   backend is S3, otherwise at the S3 snapshot namespace when snapshots
@@ -19,7 +19,6 @@ use std::fs::File;
 use std::io;
 use std::io::Write;
 use std::path::Path;
-use std::path::PathBuf;
 
 use futures_util::TryStreamExt;
 use opendal::ErrorKind;
@@ -36,6 +35,8 @@ use crate::ColdConfig;
 /// Marker file name inside the Raft WAL directory.
 pub const DATA_DIR_MARKER: &str = "FORMAT_EPOCH";
 const DATA_DIR_MARKER_TMP: &str = "FORMAT_EPOCH.tmp";
+const TEMP_PREFIX: &str = "FORMAT_EPOCH.tmp.";
+const TEMP_SUFFIX_LEN: usize = 12;
 /// Marker key at the root of the object-storage namespace. Bucket ids match
 /// `^[a-z0-9_-]{4,64}$`, so no tenant prefix can collide with it.
 pub const OBJECT_MARKER: &str = "URSULA_FORMAT_EPOCH";
@@ -92,18 +93,8 @@ fn epoch_mismatch(location: String, marker: &FormatEpochMarker) -> io::Error {
 
 /// Classify the Raft WAL directory without writing anything (E1, E2).
 pub fn classify_data_dir(dir: &Path) -> io::Result<MarkerState> {
-    let marker_path = dir.join(DATA_DIR_MARKER);
-    match fs::read(&marker_path) {
-        Ok(bytes) => {
-            let marker = FormatEpochMarker::decode(&bytes, &marker_path.display().to_string())?;
-            if marker.format_epoch != FORMAT_EPOCH {
-                return Err(epoch_mismatch(
-                    format!("raft WAL directory '{}'", dir.display()),
-                    &marker,
-                ));
-            }
-            return Ok(MarkerState::Current);
-        }
+    match check_data_dir_marker(dir) {
+        Ok(()) => return Ok(MarkerState::Current),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
@@ -114,8 +105,24 @@ pub fn classify_data_dir(dir: &Path) -> io::Result<MarkerState> {
     };
     for entry in entries {
         let entry = entry?;
-        if entry.file_name() == DATA_DIR_MARKER_TMP {
+        let name = entry.file_name();
+        if entry.file_type()?.is_file()
+            && (name == DATA_DIR_MARKER_TMP
+                || name
+                    .to_str()
+                    .and_then(|s| s.strip_prefix(TEMP_PREFIX))
+                    .is_some_and(|suffix| {
+                        suffix.len() == TEMP_SUFFIX_LEN
+                            && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+                    }))
+        {
             continue;
+        }
+        // A concurrent starter may have published the marker and begun writing.
+        match check_data_dir_marker(dir) {
+            Ok(()) => return Ok(MarkerState::Current),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -132,19 +139,36 @@ pub fn classify_data_dir(dir: &Path) -> io::Result<MarkerState> {
     Ok(MarkerState::Fresh)
 }
 
-/// Write the directory marker: temp file, fsync, rename, fsync the
-/// directory. A crash before the rename leaves only the temp file, which the
-/// next start ignores and replaces.
+fn check_data_dir_marker(dir: &Path) -> io::Result<()> {
+    let path = dir.join(DATA_DIR_MARKER);
+    let marker = FormatEpochMarker::decode(&fs::read(&path)?, &path.display().to_string())?;
+    if marker.format_epoch != FORMAT_EPOCH {
+        return Err(epoch_mismatch(
+            format!("raft WAL directory '{}'", dir.display()),
+            &marker,
+        ));
+    }
+    Ok(())
+}
+
+/// Publish a complete marker without replacing a concurrent starter's file.
+/// Each writer owns its staging inode. Even a losing writer syncs the directory
+/// before relying on the winner, which may have stopped just after publication.
 pub fn write_data_dir_marker(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let tmp: PathBuf = dir.join(DATA_DIR_MARKER_TMP);
+    let mut tmp = tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
+        .rand_bytes(TEMP_SUFFIX_LEN)
+        .tempfile_in(dir)?;
+    tmp.write_all(&FormatEpochMarker::current().encode())?;
+    tmp.as_file().sync_all()?;
+    if let Err(err) = tmp.persist_noclobber(dir.join(DATA_DIR_MARKER))
+        && err.error.kind() != io::ErrorKind::AlreadyExists
     {
-        let mut file = File::create(&tmp)?;
-        file.write_all(&FormatEpochMarker::current().encode())?;
-        file.sync_all()?;
+        return Err(err.error);
     }
-    fs::rename(&tmp, dir.join(DATA_DIR_MARKER))?;
-    File::open(dir)?.sync_all()
+    File::open(dir)?.sync_all()?;
+    check_data_dir_marker(dir)
 }
 
 /// The object-storage namespace a node's marker lives in.
@@ -366,6 +390,26 @@ mod tests {
     }
 
     #[test]
+    fn a_late_writer_never_replaces_the_winning_epoch() {
+        for epoch in [FORMAT_EPOCH, FORMAT_EPOCH + 1] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            assert_eq!(classify_data_dir(dir).unwrap(), MarkerState::Fresh);
+            // Another binary published its marker after our read-only checks.
+            write_marker_file(dir, epoch);
+            let path = dir.join(DATA_DIR_MARKER);
+            let winner = fs::read(&path).unwrap();
+            let result = write_data_dir_marker(dir);
+            assert_eq!(fs::read(path).unwrap(), winner);
+            if epoch == FORMAT_EPOCH {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
+        }
+    }
+
+    #[test]
     fn data_dir_marker_fresh_ok_unmarked_wrong_epoch_and_leftover_tmp() {
         let root = tempfile::tempdir().unwrap();
         // Fresh: the directory does not exist yet, then exists empty.
@@ -374,12 +418,14 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         assert_eq!(classify_data_dir(&dir).unwrap(), MarkerState::Fresh);
 
-        // A leftover temp file from a crash before the rename is ignored and
-        // replaced.
+        // Neither another writer's staging file nor a legacy one is ours to alter.
+        let staged = dir.join(format!("{TEMP_PREFIX}0123456789ab"));
+        fs::write(&staged, b"staging").unwrap();
         fs::write(dir.join(DATA_DIR_MARKER_TMP), b"partial").unwrap();
         assert_eq!(classify_data_dir(&dir).unwrap(), MarkerState::Fresh);
         write_data_dir_marker(&dir).unwrap();
-        assert!(!dir.join(DATA_DIR_MARKER_TMP).exists());
+        assert_eq!(fs::read(dir.join(DATA_DIR_MARKER_TMP)).unwrap(), b"partial");
+        assert_eq!(fs::read(staged).unwrap(), b"staging");
         assert_eq!(classify_data_dir(&dir).unwrap(), MarkerState::Current);
         fs::write(dir.join("core-0.wal"), b"wal").unwrap();
         assert_eq!(classify_data_dir(&dir).unwrap(), MarkerState::Current);
