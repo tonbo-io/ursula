@@ -2,13 +2,17 @@
 // release that opens it next keeps every commit. The copy dies while the rest of a large database
 // still arrives. Its last checkpoint recorded the pages that had arrived by then, several segments
 // of them, and the next release reads those from the folder; commits after it may be in the log only.
-// The earlier patch is the last one whose background fill reads one segment per request, from npm.
+// On the first release of a line there is no earlier patch. Exercise crash recovery with the
+// current build then. Later patches exchange the folder with the line's first release from npm.
+import { readFileSync } from "node:fs";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { Child, ext, fromStream, freshDir, killChildren, released, stream } from "./kit.ts";
 
 afterEach(killChildren);
 
-const EARLIER = "0.12.3";
+const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+const baseline = version.replace(/\.\d+$/, ".0");
+const firstRelease = version === baseline;
 const SLOW = JSON.stringify({ fill_bytes_per_second: 2 << 20 });
 const ROWS = "SELECT i, length(b) AS n, hex(substr(b, 1, 32)) AS head, hex(substr(b, -32)) AS tail FROM t ORDER BY i";
 const CHECK = "PRAGMA integrity_check";
@@ -17,14 +21,17 @@ const ARRIVED = 6 * 64;
 
 const absent = async (c: Child): Promise<number> => ((await c.send({ status: true })).status as { fill: { absent_pages: number } }).fill.absent_pages;
 
-describe(`a folder of ${EARLIER} and of this release`, () => {
+describe("recovery of a partially filled folder", () => {
 	let earlier = "";
 	beforeAll(() => {
-		earlier = released(EARLIER);
+		earlier = firstRelease ? ext() : released(baseline);
 	});
 
-	for (const back of [false, true]) {
-		it(back ? `opens with ${EARLIER} after this release` : `opens with this release after ${EARLIER}`, async () => {
+	const cases = firstRelease
+		? [[false, "reopens with this build after a crash"]] as const
+		: [[false, `opens with this release after ${baseline}`], [true, `opens with ${baseline} after this release`]] as const;
+	for (const [back, title] of cases) {
+		it(title, async () => {
 			const [before, after] = back ? [ext(), earlier] : [earlier, ext()];
 			const s = stream(`patch-${back ? "back" : "forward"}`);
 			const seed = new Child(s.url, freshDir(), { URSULA_VFS_SNAPSHOT_DUE_BYTES: "1" });

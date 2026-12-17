@@ -467,11 +467,12 @@ impl<SM: RaftStateMachine<C, SnapshotData = SnapshotData>> OwnerRaftHandle<SM> {
     /// Proposes the membership change `members` only while every one of
     /// `preconditions` holds (OpenRaft's `change_membership_if`), once this
     /// leader's first quorum acknowledgement arrived, as every other
-    /// proposal waits for it. A voter change is a joint and a uniform entry
-    /// from one future: the preconditions guard the first, and OpenRaft
-    /// guards the second with the joint entry's log id and the caller's
-    /// committed leader id. Dropping the returned future drops only the
-    /// wait for the answer: the change is queued and runs under its guard.
+    /// proposal waits for it. OpenRaft writes the target directly when
+    /// every old quorum intersects every new quorum. When it needs a
+    /// joint entry first, it guards the second entry with the joint
+    /// entry's log id and the caller's committed leader id. Dropping the
+    /// returned future drops only the wait for the answer. The queued
+    /// change runs under its guard.
     pub async fn change_membership_if(
         &self,
         members: ChangeMembers<u64, EmptyNode>,
@@ -549,7 +550,7 @@ pub(crate) fn transfer_step_down(
         UrsulaVote::new(vote.leader_id().term().saturating_add(1), target),
         last_log_id,
     );
-    request.leadership_transfer = true;
+    request.leadership_transfer_from = Some(vote);
     request
 }
 

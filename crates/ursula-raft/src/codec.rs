@@ -92,6 +92,15 @@ mod tests {
     use crate::RaftCommand;
     use crate::UrsulaRaftTypeConfig;
 
+    #[test]
+    fn a_missing_transfer_vote_is_not_an_ordinary_election() {
+        let truncated = encode_wire(&(vote(), Some(log())));
+        assert!(matches!(
+            decode_wire::<crate::types::WireVoteRequest>(&truncated, "vote"),
+            Err(super::WireDecodeError { .. })
+        ));
+    }
+
     /// A forwarded write's refusal keeps its context, so a `Stream-Seq`
     /// conflict answered on the leader names the last seq after a forward
     /// as it does on the leader.
@@ -135,8 +144,7 @@ mod tests {
     }
 
     /// What the persisted-envelopes fixture says produced it.
-    const ENVELOPES_PRODUCER: &str =
-        "ursula_stream::msgpack, format epoch 8, openraft 0.10.0-alpha.37";
+    const ENVELOPES_PRODUCER: &str = "ursula_stream::msgpack, format epoch 9, openraft 0.10.2";
 
     fn log_id(term: u64, node_id: u64, index: u64) -> LogIdOf<UrsulaRaftTypeConfig> {
         openraft::LogId {
@@ -467,27 +475,27 @@ mod tests {
                 leader_commit: Some(log_id(7, 2, 17)),
             },
         );
-        let responses = every!(crate::types::UrsulaAppendEntriesResponse {
-            openraft::raft::AppendEntriesResponse::Success => "append_entries_success":
-                openraft::raft::AppendEntriesResponse::Success,
-            openraft::raft::AppendEntriesResponse::PartialSuccess(_) =>
-                "append_entries_partial_success":
-                openraft::raft::AppendEntriesResponse::PartialSuccess(Some(log())),
-            openraft::raft::AppendEntriesResponse::Conflict => "append_entries_conflict":
-                openraft::raft::AppendEntriesResponse::Conflict,
-            openraft::raft::AppendEntriesResponse::HigherVote(_) => "append_entries_higher_vote":
-                openraft::raft::AppendEntriesResponse::HigherVote(openraft::Vote::new_committed(
-                    9, 4,
-                )),
+        use openraft::raft::StreamAppendError;
+        let responses = every!(crate::types::WireAppendResult {
+            Ok(None) => "append_entries_empty": Ok(None),
+            Ok(Some(_)) => "append_entries_matched": Ok(Some(log())),
+            Err(StreamAppendError::Conflict(_)) => "append_entries_conflict":
+                Err(StreamAppendError::Conflict(log())),
+            Err(StreamAppendError::HigherVote(_)) => "append_entries_higher_vote":
+                Err(StreamAppendError::HigherVote(openraft::Vote::new_committed(9, 4))),
         });
         for (name, response) in &responses {
             add(samples, name, response);
         }
-        add(samples, "vote_request", &crate::types::UrsulaVoteRequest {
-            vote: openraft::Vote::new(8, 3),
-            last_log_id: Some(log()),
-            leadership_transfer: true,
-        });
+        add(
+            samples,
+            "vote_request",
+            &crate::types::WireVoteRequest(crate::types::UrsulaVoteRequest {
+                vote: openraft::Vote::new(8, 3),
+                last_log_id: Some(log()),
+                leadership_transfer_from: Some(openraft::Vote::new_committed(7, 2)),
+            }),
+        );
         add(
             samples,
             "vote_response",
@@ -755,7 +763,7 @@ mod tests {
     /// name or place changes the fixture. A change to the fixture is a
     /// change to the format.
     #[test]
-    fn epoch8_persisted_envelopes_are_stable() {
+    fn epoch9_persisted_envelopes_are_stable() {
         let mut actual: std::collections::BTreeMap<String, serde_json::Value> =
             persisted_envelopes()
                 .into_iter()
@@ -763,7 +771,7 @@ mod tests {
                 .collect();
         actual.insert("producer".to_owned(), ENVELOPES_PRODUCER.into());
         let fixture: std::collections::BTreeMap<String, serde_json::Value> =
-            serde_json::from_str(include_str!("fixtures/persisted-envelopes-epoch8.json"))
+            serde_json::from_str(include_str!("fixtures/persisted-envelopes-epoch9.json"))
                 .expect("the fixture parses");
         assert!(
             fixture == actual,
@@ -936,10 +944,10 @@ mod tests {
     /// distinct values, so a change of a field's name or place changes the
     /// fixture. A change to the fixture is a change to the format.
     #[test]
-    fn commands_and_responses_epoch8_wire_form_is_stable() {
+    fn commands_and_responses_epoch9_wire_form_is_stable() {
         let actual = commands_and_responses();
         let fixture: std::collections::BTreeMap<String, Vec<u8>> =
-            serde_json::from_str(include_str!("fixtures/commands-and-responses-epoch8.json"))
+            serde_json::from_str(include_str!("fixtures/commands-and-responses-epoch9.json"))
                 .expect("the fixture parses");
         assert!(
             fixture == actual,
@@ -957,7 +965,7 @@ mod tests {
     /// decoding and re-encoding them reproduces each byte for byte. A change
     /// to the fixture is a change to the protocol.
     #[test]
-    fn group_engine_errors_epoch8_wire_form_is_stable() {
+    fn group_engine_errors_epoch9_wire_form_is_stable() {
         let actual: std::collections::BTreeMap<String, Vec<u8>> =
             ursula_runtime::group_engine_error_samples()
                 .iter()
@@ -970,7 +978,7 @@ mod tests {
             assert_eq!(&format!("{decoded:?}"), name);
         }
         let fixture: std::collections::BTreeMap<String, Vec<u8>> =
-            serde_json::from_str(include_str!("fixtures/group-engine-errors-epoch8.json"))
+            serde_json::from_str(include_str!("fixtures/group-engine-errors-epoch9.json"))
                 .expect("the fixture parses");
         assert!(
             fixture == actual,

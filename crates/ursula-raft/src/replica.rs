@@ -23,7 +23,7 @@ use openraft::RaftMetrics;
 use openraft::alias::LogIdOf;
 use openraft::alias::StoredMembershipOf;
 use openraft::raft::AppendEntriesRequest;
-use openraft::raft::AppendEntriesResponse;
+use openraft::raft::AppendResult;
 use openraft::raft::TransferLeaderRequest;
 use openraft::raft::VoteRequest;
 use openraft::raft::VoteResponse;
@@ -229,7 +229,7 @@ impl<SM: RaftStateMachine<C, SnapshotData = SnapshotData>> ReplicaCore<SM> {
         &self,
         group: RaftTarget,
         request: AppendEntriesRequest<C>,
-    ) -> Result<AppendEntriesResponse<C>, GroupEngineError> {
+    ) -> Result<AppendResult<C>, GroupEngineError> {
         // Contact counts before any screen: a leader whose appends this
         // replica refuses still holds its readiness back.
         let append = self
@@ -237,7 +237,7 @@ impl<SM: RaftStateMachine<C, SnapshotData = SnapshotData>> ReplicaCore<SM> {
             .as_ref()
             .and_then(|rejoin| rejoin.observe_leader_contact(&request));
         if let Some(floor) = self.check_recovery_vote(group, request.vote)? {
-            return Ok(AppendEntriesResponse::HigherVote(floor));
+            return Ok(Err(openraft::raft::AppendError::HigherVote(floor)));
         }
         let raft = self.owner().clone();
         let contact = raft.contact().clone();
@@ -291,11 +291,14 @@ impl<SM: RaftStateMachine<C, SnapshotData = SnapshotData>> ReplicaCore<SM> {
         group: RaftTarget,
         round: VoteRound,
         request: VoteRequest<C>,
-    ) -> Result<VoteResponse<C>, GroupEngineError> {
+    ) -> Result<(VoteResponse<C>, Option<crate::RecoveryGateStatus>), GroupEngineError> {
         let raft = self.owner().clone();
         let rejoin = self.recovery.clone();
         let fence = raft.fence().clone();
         raft.call(move |raft| async move {
+            // The owner can accept a plan while a vote is queued. Observe
+            // the gate here, alongside the screen, for the simulator.
+            let gate = rejoin.as_ref().map(|gate| gate.voting_status());
             let probe = request == crate::rejoin::bootstrap_probe_vote();
             if crate::predecessor_wait::fence_holds(&fence, group) && !probe {
                 let metrics = WatchReceiver::borrow_watched(&raft.metrics()).clone();
@@ -307,15 +310,16 @@ impl<SM: RaftStateMachine<C, SnapshotData = SnapshotData>> ReplicaCore<SM> {
                     "refusing a vote while the node fence holds this replica out: a predecessor that \
                      may still run is waited out, or this unbound root awaits its binding"
                 );
-                return Ok(VoteResponse::new(metrics.vote, last_log, false));
+                return Ok((VoteResponse::new(metrics.vote, last_log, false), gate));
             }
             if let Some(refusal) = rejoin.and_then(|rejoin| rejoin.screen_vote(&request)) {
-                return Ok(refusal);
+                return Ok((refusal, gate));
             }
-            match round {
+            let response = match round {
                 VoteRound::Vote => raft.vote(request).await,
                 VoteRound::PreVote => raft.pre_vote(request).await,
-            }
+            }?;
+            Ok((response, gate))
         })
         .await
         .map_err(crate::owner::owner_stopped)?
@@ -455,7 +459,7 @@ impl<SM: RaftStateMachine<C, SnapshotData = SnapshotData>> ReplicaCore<SM> {
             .membership()
             .get_joint_config()
             .clone(),
-            learner_ids: membership.learner_ids().collect(),
+            learner_ids: membership.non_write_voter_ids().collect(),
             maintenance: crate::types::RaftGroupMaintenanceState {
                 running,
                 recovery_ready: apply_running && recovery.is_none_or(GroupRejoin::vote_gate_open),

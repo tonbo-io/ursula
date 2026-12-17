@@ -24,6 +24,7 @@ use crate::types::UrsulaVoteResponse;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenesisProbe {
     pub claim: GenesisClaim,
+    #[serde(with = "crate::types::VoteFields")]
     pub vote: UrsulaVoteRequest,
 }
 

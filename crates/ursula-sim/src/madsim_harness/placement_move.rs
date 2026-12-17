@@ -1846,7 +1846,7 @@ async fn deposed_report(seed: u64, controls: Controls) -> ThreeNodeRaftSimOutcom
                 openraft::rt::WatchReceiver::borrow_watched(&raft.metrics())
                     .committed_membership_config
                     .membership()
-                    .learner_ids()
+                    .non_write_voter_ids()
                     .any(|learner| learner == y)
             })
         })

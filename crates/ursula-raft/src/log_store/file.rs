@@ -412,8 +412,8 @@ impl RaftGroupFileLogStore {
 
     /// A crash may lose an enqueued tail that followers already persisted,
     /// even under `always` and even if this replica lost no acknowledged I/O.
-    /// A negative control turns it off (`Defence::CrashedLeaderDemotion`),
-    /// and OpenRaft then restores such a replica as the leader of its term.
+    /// The identity-fence simulation also exercises OpenRaft's independent
+    /// in-memory demotion with this durable write disabled.
     pub(crate) async fn prevent_crashed_leader_resume(
         &self,
         node_id: u64,
@@ -429,13 +429,9 @@ impl RaftGroupFileLogStore {
         self.start_as_follower(node_id).await
     }
 
-    /// A recovering replica that led its group may have lost entries it
-    /// appended as leader while its followers kept them. OpenRaft restores a
-    /// replica whose vote is a committed vote for itself as the leader of
-    /// that term, which would append new entries under the log ids of those
-    /// lost ones and silently fork the group's log. The replica's vote for
-    /// itself is therefore replaced by the same vote uncommitted, so it
-    /// starts as a follower that already voted in that term.
+    /// OpenRaft demotes a saved self vote in memory and may immediately
+    /// campaign in a higher term. Demote it durably before recovery so
+    /// even a subsequent clean restart sees a follower's vote.
     ///
     /// The demotion is recorded in the metadata file like any vote, and the
     /// replica runs with it only once it is durable. Call it before the

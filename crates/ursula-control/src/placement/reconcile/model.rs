@@ -1,5 +1,5 @@
 //! An abstract Raft group for the reconciler's tests, following OpenRaft
-//! 0.10.0-alpha.37 as section 5.10 of the design lists it.
+//! 0.10.2 for the transitions the planner requests.
 //!
 //! - Every node keeps its own log, whose entries are membership configs or
 //!   leaders' no-ops. A leader's append reaches at once every live member of
@@ -23,7 +23,8 @@
 //!   Ursula keeps): in the environment's next fair round it transfers to the
 //!   voter with the greatest match, and reverts to a learner when the
 //!   transfer takes no effect (`core/step_down_watcher.rs:171-199`).
-//! - A voter change from a uniform config appends the joint entry, and its
+//! - A change with intersecting majorities writes the target directly.
+//!   Otherwise a change from a uniform config appends a joint entry. Its
 //!   kept future appends the uniform one once the joint entry committed in
 //!   the same leadership, unless the test drops that second step or delays
 //!   it to the environment's next round. Design 5.5 passes the planning
@@ -1201,6 +1202,17 @@ impl Group {
         let old = match config {
             MembershipConfig::Uniform { voters, .. } => {
                 if voters == target {
+                    return;
+                }
+                // Two majorities cannot be disjoint if their minimum
+                // sizes together exceed the number of distinct voters.
+                let union = voters.to_set().union(&target.to_set()).count();
+                if (voters.len() / 2)
+                    .saturating_add(target.len() / 2)
+                    .saturating_add(2)
+                    > union
+                {
+                    self.propose(uniform, None);
                     return;
                 }
                 voters.clone()

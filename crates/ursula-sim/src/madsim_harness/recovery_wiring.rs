@@ -287,7 +287,7 @@ pub(super) struct VoteAnswer {
     pub(super) source: Option<u64>,
     pub(super) target: u64,
     pub(super) granted: bool,
-    /// The target's recovery gate when the request reached it.
+    /// The target's vote gate when the owner screens the request.
     pub(super) target_gate: Option<RecoveryGateStatus>,
 }
 
@@ -362,7 +362,7 @@ pub(super) struct ReversionAnswer {
     pub(super) target: u64,
     pub(super) conflict_index: u64,
     pub(super) matched_index: u64,
-    /// The target's recovery gate when the request reached it.
+    /// The target's vote gate when the owner screens the request.
     pub(super) target_gate: Option<RecoveryGateStatus>,
 }
 

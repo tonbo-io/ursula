@@ -47,9 +47,8 @@ use openraft::error::Unreachable;
 use openraft::network::Backoff;
 use openraft::network::RPCOption;
 use openraft::raft::AppendEntriesRequest;
-use openraft::raft::AppendEntriesResponse;
+use openraft::raft::AppendResult;
 use openraft::raft::SnapshotResponse;
-use openraft::raft::StreamAppendResult;
 use openraft::raft::TransferLeaderError;
 use openraft::raft::TransferLeaderRequest;
 use openraft::raft::TransferLeaderResponse;
@@ -774,7 +773,7 @@ where N: RaftNetworkV2<UrsulaRaftTypeConfig>
         &mut self,
         rpc: AppendEntriesRequest<UrsulaRaftTypeConfig>,
         option: RPCOption,
-    ) -> Result<AppendEntriesResponse<UrsulaRaftTypeConfig>, RPCError<UrsulaRaftTypeConfig>> {
+    ) -> Result<AppendResult<UrsulaRaftTypeConfig>, RPCError<UrsulaRaftTypeConfig>> {
         let Self { network, work, .. } = self;
         work.until_stopping(RaftNetworkV2::append_entries(network, rpc, option))
             .await
@@ -790,7 +789,7 @@ where N: RaftNetworkV2<UrsulaRaftTypeConfig>
         Result<
             BoxStream<
                 's,
-                Result<StreamAppendResult<UrsulaRaftTypeConfig>, RPCError<UrsulaRaftTypeConfig>>,
+                Result<AppendResult<UrsulaRaftTypeConfig>, RPCError<UrsulaRaftTypeConfig>>,
             >,
             RPCError<UrsulaRaftTypeConfig>,
         >,

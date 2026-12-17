@@ -529,6 +529,11 @@ pub(crate) fn config_for_recovery(config: Arc<Config>) -> Arc<Config> {
         !ursula_stream::sim_controls::off(ursula_stream::sim_controls::Defence::FollowerRewind);
     Arc::new(Config {
         allow_log_reversion: Some(rewind),
+        // The startup campaign is independent of enable_elect in OpenRaft.
+        // A replica held out by election policy must skip that campaign too.
+        enable_leader_restore: Some(
+            config.enable_elect && config.enable_leader_restore.unwrap_or(true),
+        ),
         ..(*config).clone()
     })
 }

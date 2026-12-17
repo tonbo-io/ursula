@@ -452,8 +452,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 ///    term with V's vote, and N commits E.
 /// 2. V loses its disk and restarts empty; it reaches L but not N.
 /// 3. L restarts with its log intact, after a clean shutdown or a process
-///    crash, and appends X. Only the clean half reproduces #405: a crashed L
-///    restarts demoted, which alone keeps X from committing.
+///    crash, and attempts X. Neither restart can regain a quorum with V.
 /// 4. Everything heals.
 ///
 /// No index is ever committed with two different entries, and every
@@ -570,38 +569,22 @@ fn a_wiped_voter_never_lets_a_stale_leader_commit() {
                 assert!(!cluster.rejoins[&(group, wiped)].vote_gate_open());
                 drop(admin);
 
-                // A clean restart retains its committed self vote, so only
-                // the vote floor keeps X from committing. A crashed old L
-                // restarts demoted, which alone keeps X from committing.
+                // Even a clean former leader must win a new election.
+                // Its only reachable peer has no vote floor.
                 restart(&mut cluster, stale_leader, restart_kind).await;
                 madsim::time::sleep(Duration::from_millis(500)).await;
                 let stale = metrics(&cluster, group, stale_leader);
-                match restart_kind {
-                    Restart::Clean => {
-                        assert_eq!(
-                            stale.state,
-                            ServerState::Leader,
-                            "{context}: clean old L must still lead before X"
-                        );
-                        assert_eq!(
-                            stale.vote, old_vote,
-                            "{context}: old L must retain the original stale vote"
-                        );
-                    }
-                    Restart::ProcessCrash => {
-                        assert_ne!(
-                            stale.state,
-                            ServerState::Leader,
-                            "{context}: crashed old L must not lead before X"
-                        );
-                        assert!(
-                            !stale.vote.is_committed(),
-                            "{context}: crashed old L must hold an uncommitted vote before X, not \
-                             {}",
-                            stale.vote
-                        );
-                    }
-                }
+                assert_ne!(
+                    stale.state,
+                    ServerState::Leader,
+                    "{context}: stale L leads before X"
+                );
+                assert!(
+                    !stale.vote.is_committed(),
+                    "{context}: stale L holds {}",
+                    stale.vote
+                );
+                assert!(!cluster.rejoins[&(group, wiped)].vote_gate_open());
                 let x_acknowledged = attempt_append(&mut cluster, group, stale_leader, b"XXXX;")
                     .await
                     == Attempt::Acknowledged;

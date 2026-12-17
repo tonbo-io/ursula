@@ -34,7 +34,7 @@ message RaftRpcEnvelopeV1 {
 }
 
 message RaftRpcAckV1 {
-  // MessagePack-encoded openraft `AppendEntriesResponse` (Append RPC) or
+  // MessagePack-encoded `WireAppendResult` (Append RPC) or
   // `VoteResponse` (Vote and PreVote RPCs).
   bytes payload = 1;
 }

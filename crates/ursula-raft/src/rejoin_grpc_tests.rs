@@ -635,7 +635,8 @@ async fn recovery_publication_keeps_one_gate_bound_to_one_engine() {
             leader_commit: None,
         })
         .await
-        .unwrap();
+        .unwrap()
+        .expect("the follower accepts the heartbeat");
     other.raft.runtime_config().elect(true);
     assert!(matches!(
         gate.bind(&other.raft_handle()),
@@ -1716,10 +1717,11 @@ async fn a_lost_vote_refuses_heartbeat_ack_until_the_proven_floor_is_durable() {
     registry
         .append_entries(placement().raft_group_id, heartbeat(proven))
         .await
-        .unwrap();
+        .unwrap()
+        .expect("the follower accepts the heartbeat");
     assert!(matches!(
         registry.append_entries(placement().raft_group_id, heartbeat(UrsulaVote::new_committed(3, 2))).await.unwrap(),
-        openraft::raft::AppendEntriesResponse::HigherVote(vote) if vote == proven
+        Err(openraft::raft::AppendError::HigherVote(vote)) if vote == proven
     ));
     let stale_snapshot = tokio::time::timeout(
         Duration::from_secs(1),

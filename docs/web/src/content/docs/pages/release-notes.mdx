@@ -3,6 +3,14 @@ title: Release notes
 description: Changes that affect clients and operators, newest first.
 ---
 
+## 0.13.0
+
+**0.13.0 requires a fresh cluster.** OpenRaft 0.10.2 changes the Raft protocol. Ursula 0.13 uses format epoch 9, backup format 8 and protocol line `13`. A rolling upgrade from 0.12 is unsupported. Move data by backup and restore, and switch SQLite clients and gateways with the cluster.
+
+Append replies carry the matched log ID or a rejection. A vote request for a leadership transfer identifies the vote of the leader authorizing it. Rust callers of `UrsulaAppendEntriesResponse` must handle the inner `AppendResult` even when the RPC succeeds. The in-process network reports the vote gate at the time the replica screens the request. Rust implementers of `InProcessEndpoint::vote` now return that status alongside the vote response.
+
+A former leader must win a new election after a restart. OpenRaft can commit a voter addition or removal in a single entry when every old quorum intersects every new quorum. See [Upgrading to 0.13](/docs/operations#upgrading-to-013).
+
 ## 0.12.4
 
 0.12.4 is a patch of 0.12 and interoperates with 0.12.0 through 0.12.3: format epoch 8, backup format 8, protocol line `12` and every storage, wire and protocol format are unchanged. Nodes, gateways and extensions of 0.12.0 through 0.12.4 run in one cluster and open, read and import the same streams. Only the SQLite client changes: the server, the gateway and `ursulactl` are those of 0.12.2 under a new version. Upgrade the client by installing `@tonbo/sqlite-ursula` or `sqlite-ursula` 0.12.4; a cluster upgrades in place with an ordinary rolling restart (`helm upgrade`), at any time. Rolling back to 0.12.3 is safe.

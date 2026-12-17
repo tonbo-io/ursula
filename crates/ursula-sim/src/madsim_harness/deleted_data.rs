@@ -56,8 +56,7 @@
 //!   keeps `max_in_snapshot_log_to_keep` entries below it, the marker's
 //!   among them.
 //! - [`Controls::HOLD_OFF`]: the operator's build ends under the deferred
-//!   purge and schedules a lower one, which OpenRaft's debug assertion
-//!   reports.
+//!   purge, which violates the ordering checked by [`HOLD_INVARIANT`].
 //! - [`Controls::RESTORE_OFF`]: a replica that restarts between the
 //!   snapshot that dropped the stream and the purge through it does not
 //!   purge through the snapshot it restores, so its log keeps the records.
@@ -1576,9 +1575,8 @@ pub(super) async fn run_deleted_data_inner(
 /// take [`SLOW_FOLLOWER`], so its replication of the removal is in flight
 /// when the driver purges the log through the snapshot that covers it. A
 /// few writes later an operator snapshots the leader. Its build must start
-/// only once that purge landed: a build that ends while the purge is
-/// deferred schedules OpenRaft's own purge below it, which OpenRaft asserts
-/// never happens.
+/// only once that purge landed, even when OpenRaft would ignore a
+/// lower purge target from the second build.
 pub(super) async fn run_operator_snapshot_under_purge_inner(
     config: ThreeNodeRaftSimConfig,
     controls: Controls,
@@ -2029,13 +2027,10 @@ mod tests {
         }
     }
 
-    /// Without the hold, the operator's build ends while the leader still
-    /// defers the purge through the covering snapshot, and schedules
-    /// OpenRaft's own purge below it: OpenRaft's debug assertion that the
-    /// purge target never goes back reports it in this build. A release
-    /// build would lower the target.
+    /// Without the hold the operator can finish a build before the
+    /// outstanding purge lands. Check Ursula's own ordering invariant.
     #[test]
-    fn negative_control_an_operator_snapshot_under_a_deferred_purge_trips_openraft() {
+    fn negative_control_an_operator_snapshot_overtakes_a_deferred_purge() {
         let _guard = sim_test_guard();
         let previous_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
@@ -2046,16 +2041,8 @@ mod tests {
             )
         });
         std::panic::set_hook(previous_hook);
-        let payload = result.expect_err("the run panicked");
-        let message = payload
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| {
-                payload
-                    .downcast_ref::<&str>()
-                    .map(|text| (*text).to_owned())
-            })
-            .unwrap_or_default();
-        assert!(message.contains("purge_upto"), "{message}");
+        assert!(result.is_err(), "the operator overtook no deferred purge");
+        let trace = SimTrace::last_recorded();
+        assert!(invariant_failed(&trace, super::HOLD_INVARIANT), "{trace:?}");
     }
 }

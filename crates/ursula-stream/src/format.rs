@@ -181,6 +181,12 @@
 //! - every version number below reads 8, so 0.12 refuses the data and peers
 //!   of 0.11 as it refuses those of any other epoch.
 //!
+//! Epoch 9 is the format of Ursula 0.13. OpenRaft 0.10.2 changes two RPCs.
+//! An append answers with the matched log id, a conflicting log id without
+//! a hint, or a higher vote. A transfer vote request names the authorizing
+//! leader's vote. Membership initialization can refuse an invalid membership.
+//! Backups retain format 8.
+//!
 //! A binary reads exactly one epoch: it refuses data and peers from any
 //! other epoch loudly, before it writes anything, and it does not convert
 //! them.
@@ -198,7 +204,7 @@
 //! pages and the cold key layout), in encoding and in meaning. It is the
 //! format epoch that last changed one of them, so it never exceeds
 //! [`FORMAT_EPOCH`]. Backup format 4 is written by 0.8, backup format 5 by
-//! 0.9, 0.10 and 0.11, backup format 8 by 0.12, whose snapshots carry packs. From backup format 5 on, a group object's first field
+//! 0.9, 0.10 and 0.11, backup format 8 by 0.12 and 0.13, whose snapshots carry packs. From backup format 5 on, a group object's first field
 //! is its backup format.
 //!
 //! Policy:
@@ -223,14 +229,14 @@
 //!   restore.
 //! - Epoch 2 was frozen when 0.6.0 was tagged, epoch 3 when 0.7.0 was tagged,
 //!   epoch 4 when 0.8.0 was tagged, epoch 5 when 0.9.0 was tagged, epoch 6
-//!   when 0.10.0 was tagged, epoch 7 when 0.11.0 was tagged. Epoch 8 is
-//!   frozen when 0.12.0 is tagged.
+//!   when 0.10.0 was tagged, epoch 7 when 0.11.0 was tagged, epoch 8 when
+//!   0.12.0 was tagged. Epoch 9 freezes when 0.13.0 is tagged.
 //!   Main builds before that tag are not supported on each other's data;
 //!   every deployment of such a build starts from fresh prefixes and empty
 //!   data directories.
 
 /// The format epoch this binary reads and writes.
-pub const FORMAT_EPOCH: u32 = 8;
+pub const FORMAT_EPOCH: u32 = 9;
 
 /// The backup format this binary reads and writes: the format epoch that last
 /// changed what a backup holds.

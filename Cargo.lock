@@ -488,32 +488,8 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
- "serde",
  "wasm-bindgen",
  "windows-link",
-]
-
-[[package]]
-name = "chrono-tz"
-version = "0.8.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d59ae0466b83e838b81a54256c39d5d7c20b9d7daa10510a242d9b75abd5936e"
-dependencies = [
- "chrono",
- "chrono-tz-build",
- "phf",
- "serde",
-]
-
-[[package]]
-name = "chrono-tz-build"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "433e39f13c9a060046954e0592a8d0a4bcb1040125cbf91cb8ee58964cfb350f"
-dependencies = [
- "parse-zoneinfo",
- "phf",
- "phf_codegen",
 ]
 
 [[package]]
@@ -1010,13 +986,9 @@ dependencies = [
 
 [[package]]
 name = "display-more"
-version = "0.2.6"
+version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf8aaad655bf39f0691f6f4025a8b58f1ff46fb12cb70f6d69e4f0dd2eb717a8"
-dependencies = [
- "chrono",
- "chrono-tz",
-]
+checksum = "00f2a9f14c274f4514d5f1590da31c8a74659f557df982361d036cb3432f89a1"
 
 [[package]]
 name = "displaydoc"
@@ -2133,14 +2105,13 @@ dependencies = [
 
 [[package]]
 name = "openraft"
-version = "0.10.0-alpha.37"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "225e445aeba04deb36474dfc77d7b8f54364cfbee968851e31d50f4db4b7c53a"
+checksum = "868351338c7502549b10057f9c356ef994142d9b7b991a2cbd1340db31f4614a"
 dependencies = [
  "anyerror",
  "backoff-series",
  "base2histogram",
- "chrono",
  "derive_more 2.1.1",
  "display-more",
  "futures-util",
@@ -2161,11 +2132,10 @@ dependencies = [
 
 [[package]]
 name = "openraft-macros"
-version = "0.10.0-alpha.37"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0aa8e23a59e3b485cae920364ee1290f4deb5e5468cbce25be12397856273dab"
+checksum = "bb3c655ffe10e3d2fc763e2909ed831f2fbe7288a899643a35f50449ca69b9c1"
 dependencies = [
- "chrono",
  "proc-macro2",
  "quote",
  "semver",
@@ -2174,9 +2144,9 @@ dependencies = [
 
 [[package]]
 name = "openraft-rt"
-version = "0.10.0-alpha.37"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abdbb3b5cbb27c4f6520b60b385a1dd4f170dd9a971cc057da3641c4baa7e649"
+checksum = "d4d7ebb71e0978be54d0fa3b9ad3e3ac95541db656c5c0bd81651b927272492a"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -2187,9 +2157,9 @@ dependencies = [
 
 [[package]]
 name = "openraft-rt-tokio"
-version = "0.10.0-alpha.37"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc4f79eaaf4c90b816235b72376b48b96f72167d15f0aaadaee50f965e8ba909"
+checksum = "b9b59ac80d81a5cb8c48872e152a12be3e8468884e036f3f3709c91c81925eef"
 dependencies = [
  "futures-util",
  "openraft-rt",
@@ -2320,15 +2290,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "parse-zoneinfo"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f2a05b18d44e2957b88f96ba460715e295bc1d7510468a2f3d3b44535d26c24"
-dependencies = [
- "regex",
-]
-
-[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2364,44 +2325,6 @@ checksum = "3672b37090dbd86368a4145bc067582552b29c27377cad4e0a306c97f9bd7772"
 dependencies = [
  "fixedbitset",
  "indexmap 2.14.0",
-]
-
-[[package]]
-name = "phf"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd6780a80ae0c52cc120a26a1a42c1ae51b247a253e4e06113d23d2c2edd078"
-dependencies = [
- "phf_shared",
-]
-
-[[package]]
-name = "phf_codegen"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aef8048c789fa5e851558d709946d6d79a8ff88c0440c587967f8e94bfb1216a"
-dependencies = [
- "phf_generator",
- "phf_shared",
-]
-
-[[package]]
-name = "phf_generator"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c80231409c20246a13fddb31776fb942c38553c51e871f8cbd687a4cfb5843d"
-dependencies = [
- "phf_shared",
- "rand 0.8.6",
-]
-
-[[package]]
-name = "phf_shared"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67eabc2ef2a60eb7faa00097bd1ffdb5bd28e62bf39990626a582201b7a754e5"
-dependencies = [
- "siphasher",
 ]
 
 [[package]]
@@ -2757,9 +2680,9 @@ dependencies = [
 
 [[package]]
 name = "quorum-set"
-version = "0.2.2"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65fbaef7c5116d9b9c8764bf8e33bad95ec88cee358d414f99eabc667d5a8daf"
+checksum = "cb2d258d9ae363883cddb09272af10aa6e1a5404fc64551fea20f3dc02091132"
 dependencies = [
  "sha2",
  "validit",
@@ -3348,12 +3271,6 @@ dependencies = [
  "thiserror 2.0.18",
  "time",
 ]
-
-[[package]]
-name = "siphasher"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ee5873ec9cce0195efcb7a4e9507a04cd49aec9c83d0389df45b1ef7ba2e649"
 
 [[package]]
 name = "slab"
@@ -4073,7 +3990,7 @@ dependencies = [
 
 [[package]]
 name = "ursula"
-version = "0.12.4"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -4125,7 +4042,7 @@ dependencies = [
 
 [[package]]
 name = "ursula-bench"
-version = "0.12.4"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4144,7 +4061,7 @@ dependencies = [
 
 [[package]]
 name = "ursula-config"
-version = "0.12.4"
+version = "0.13.0"
 dependencies = [
  "dirs",
  "serde",
@@ -4158,7 +4075,7 @@ dependencies = [
 
 [[package]]
 name = "ursula-control"
-version = "0.12.4"
+version = "0.13.0"
 dependencies = [
  "proptest",
  "serde",
@@ -4171,7 +4088,7 @@ dependencies = [
 
 [[package]]
 name = "ursula-ctl"
-version = "0.12.4"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -4199,7 +4116,7 @@ dependencies = [
 
 [[package]]
 name = "ursula-gateway"
-version = "0.12.4"
+version = "0.13.0"
 dependencies = [
  "axum 0.8.9",
  "bytes",
@@ -4228,7 +4145,7 @@ dependencies = [
 
 [[package]]
 name = "ursula-headers"
-version = "0.12.4"
+version = "0.13.0"
 dependencies = [
  "proptest",
  "serde",
@@ -4236,7 +4153,7 @@ dependencies = [
 
 [[package]]
 name = "ursula-observability"
-version = "0.12.4"
+version = "0.13.0"
 dependencies = [
  "axum 0.8.9",
  "criterion",
@@ -4251,7 +4168,7 @@ dependencies = [
 
 [[package]]
 name = "ursula-proto"
-version = "0.12.4"
+version = "0.13.0"
 dependencies = [
  "bytes",
  "prost 0.13.5",
@@ -4265,7 +4182,7 @@ dependencies = [
 
 [[package]]
 name = "ursula-raft"
-version = "0.12.4"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4317,7 +4234,7 @@ dependencies = [
 
 [[package]]
 name = "ursula-runtime"
-version = "0.12.4"
+version = "0.13.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -4349,7 +4266,7 @@ dependencies = [
 
 [[package]]
 name = "ursula-shard"
-version = "0.12.4"
+version = "0.13.0"
 dependencies = [
  "serde",
  "thiserror 1.0.69",
@@ -4358,7 +4275,7 @@ dependencies = [
 
 [[package]]
 name = "ursula-sim"
-version = "0.12.4"
+version = "0.13.0"
 dependencies = [
  "axum 0.8.9",
  "blake3",
@@ -4386,7 +4303,7 @@ dependencies = [
 
 [[package]]
 name = "ursula-state-probe"
-version = "0.12.4"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4411,7 +4328,7 @@ dependencies = [
 
 [[package]]
 name = "ursula-stream"
-version = "0.12.4"
+version = "0.13.0"
 dependencies = [
  "blake3",
  "bytes",

@@ -22,8 +22,8 @@
 //! - **completed promotion**: the promotion commits while node 4 is cut off.
 //!   Another voter, cut off alone, campaigns at once ([`campaign_alone`]),
 //!   with no writes, so its vote term rises above every log term. Node 4
-//!   catches up both steps in one append and loses power at once, so its
-//!   commit marker stays below them (M1 of the first #613 review). The old
+//!   receives the promotion in one append and loses power at once, so its
+//!   commit marker stays below it (M1 of the first #613 review). The old
 //!   leader goes for good, and the plan cuts: node 4 reports the promotion,
 //!   but the cut keeps it a learner.
 //! - **learner ahead**: node 4, a learner, knows a later committed entry
@@ -908,7 +908,7 @@ fn membership_of(
     let membership = replica.membership_config.membership();
     (
         membership.get_joint_config().clone(),
-        membership.learner_ids().collect(),
+        membership.non_write_voter_ids().collect(),
     )
 }
 
@@ -1063,7 +1063,7 @@ async fn assert_writes_after_recovery(
 
 /// The plan's leader, once it leads and applied the plan's event, snapshots
 /// and purges its log, so the replicas behind it catch up from a snapshot.
-async fn compact_planned_leader(cluster: &JournalCluster, group: u32, leader: u64) {
+async fn compact_planned_leader(cluster: &mut JournalCluster, group: u32, leader: u64) {
     let deadline = madsim::time::Instant::now() + Duration::from_secs(3);
     while madsim::time::Instant::now() < deadline {
         if cluster.engines.contains_key(&(group, leader))
@@ -1073,6 +1073,20 @@ async fn compact_planned_leader(cluster: &JournalCluster, group: u32, leader: u6
                 .applied()
                 .is_some()
         {
+            // A snapshot already covered by the learner is acknowledged
+            // without an install. Advance the new history past its marker.
+            let marker = metrics(cluster, group, LEARNER).local_committed;
+            while metrics(cluster, group, leader)
+                .last_applied
+                .map(|id| id.index)
+                <= marker.map(|id| id.index)
+            {
+                assert!(
+                    madsim::time::Instant::now() < deadline,
+                    "leader did not pass the learner's marker"
+                );
+                assert!(try_append(cluster, group, leader, b"new-history;").await);
+            }
             cluster.snapshot_and_purge_node(group, leader, 0).await;
             return;
         }
@@ -1463,13 +1477,32 @@ async fn roll_back_a_minority_change(
             cluster.wals[node].power_loss_losing_unsynced().await;
         }
     }
+    // Adding or removing one voter preserves quorum intersection. OpenRaft
+    // writes the target directly. Prove that both minority replicas hold
+    // that exact entry and neither knows it committed before the loss.
+    let mut target = BTreeSet::from(VOTERS);
+    match plan.change {
+        Change::Promote => assert!(target.insert(LEARNER)),
+        Change::Remove(node) => assert!(target.remove(&node)),
+        _ => unreachable!("only minority changes reach this path"),
+    }
     for group in JOURNAL_GROUPS {
+        let proposed = metrics(cluster, group, a).membership_config;
+        assert_eq!(
+            proposed.membership().get_joint_config(),
+            std::slice::from_ref(&target),
+            "{context}: group {group}"
+        );
         for node_id in [a, LEARNER] {
-            let (configs, _) = membership_of(cluster, group, node_id);
+            let replica = metrics(cluster, group, node_id);
             assert_eq!(
-                configs.len(),
-                2,
-                "{context}: group {group}: node {node_id} holds the joint change"
+                replica.membership_config, proposed,
+                "{context}: group {group}: node {node_id} holds the change"
+            );
+            assert_ne!(
+                replica.committed_membership_config.log_id(),
+                proposed.log_id(),
+                "{context}: group {group}: node {node_id} has not committed the change"
             );
         }
     }
@@ -1524,9 +1557,9 @@ async fn roll_back_a_minority_change(
 
 /// The learner's promotion commits while it is cut off. Another voter, cut
 /// off alone, campaigns at once ([`campaign_alone`]), so its vote term rises
-/// above every log term, durably. The learner then catches up both steps in
-/// one append, which syncs them, and loses power within milliseconds, before
-/// any later write syncs the commit marker after them. The leader goes for
+/// above every log term, durably. The learner then receives the promotion in
+/// one append, which syncs it, and loses power within milliseconds, before
+/// any later write syncs the commit marker after it. The leader goes for
 /// good, and the other voters lose power too. Returns whether the learner
 /// came back with its marker below its promotion.
 async fn promote_completed(

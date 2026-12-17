@@ -4519,7 +4519,7 @@ async fn a_transfer_step_down_is_not_refused_by_the_leaders_own_lease() {
     let target = first;
 
     let mut plain = crate::owner::transfer_step_down(vote, target, last_log_id);
-    plain.leadership_transfer = false;
+    plain.leadership_transfer_from = None;
     let refused = raft.vote(plain).await.unwrap();
     assert!(
         !refused.vote_granted,
@@ -4854,7 +4854,8 @@ async fn recovery_proof_rejects_a_vote_change_after_read_index() {
                     leader_commit: None,
                 })
                 .await
-                .unwrap();
+                .unwrap()
+                .expect("the follower accepts the heartbeat");
                 raft.wait(Some(Duration::from_secs(2)))
                     .metrics(|m| m.current_term == 99, "new vote published")
                     .await

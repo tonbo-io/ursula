@@ -6,7 +6,7 @@ Ursula is a self-hosted, distributed Durable Streams server for replayable, appe
 
 The server uses a thread-per-core, multi-Raft architecture: each stream hashes to one Raft group, that group has one replica on each voter node, and the same group ID is owned by a deterministic core on every node. Groups replicate independently with no cross-group transaction path.
 
-- **Version**: 0.12.4 (pre-1.0)
+- **Version**: 0.13.0 (pre-1.0)
 - **License**: Apache-2.0
 - **Repository**: <https://github.com/tonbo-io/ursula>
 - **Homepage**: <https://ursula.tonbo.io>
@@ -34,7 +34,7 @@ First-principles thinking and the elegance of the implementation come before com
 - **Language**: Rust 2024 Edition, nightly toolchain
 - **Async Runtime**: Tokio (multi-thread + single-thread worker pools)
 - **HTTP Server**: axum (stateless front door)
-- **Raft Consensus**: OpenRaft `=0.10.0-alpha.37` from crates.io. The only `[patch.crates-io]` entry is the vendored `futures-macro` (`third_party/futures-macro`) for madsim determinism
+- **Raft Consensus**: OpenRaft `=0.10.2` from crates.io. The only `[patch.crates-io]` entry is the vendored `futures-macro` (`third_party/futures-macro`) for madsim determinism
 - **gRPC**: tonic (inter-node Raft RPCs)
 - **Serialization**: serde, prost (protobuf)
 - **Cold Storage**: OpenDAL (S3, memory backends)

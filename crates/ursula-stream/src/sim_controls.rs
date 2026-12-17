@@ -94,8 +94,8 @@ pub enum Defence {
     ScrubPurge,
     /// A purge through a covering snapshot starts only while the group's
     /// snapshot work is idle, and holds the group's builds until it lands
-    /// (#669). Off, a build that ends while a leader defers that purge
-    /// schedules a lower one, which OpenRaft's debug assertion reports.
+    /// (#669). Off, an operator's build can finish before the leader's
+    /// deferred purge lands.
     ScrubPurgeHold,
     /// A replica that restores its snapshot at startup purges its log
     /// through it (#669). Off, a restart between the snapshot that dropped a
@@ -238,8 +238,8 @@ pub enum Defence {
     /// A replica whose last run did not end cleanly replaces a committed
     /// vote for itself with the same vote uncommitted before its group
     /// starts, so it starts as a follower (N16 of the identity fence, T3).
-    /// Off, OpenRaft restores it as the leader of that term, so two
-    /// processes of one node lead one term.
+    /// Off, the simulation checks that OpenRaft independently prevents
+    /// a second process from leading in that term.
     CrashedLeaderDemotion,
     /// A process whose fence does not admit sends no Raft request and
     /// counts no answer that reaches it (the sender and arrival lease

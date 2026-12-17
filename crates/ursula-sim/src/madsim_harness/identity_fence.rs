@@ -324,8 +324,7 @@ pub(super) enum Controls {
     /// Two moved volumes, with the disk lease on (`true`) or never ending
     /// (N21).
     TwoMoved { defended: bool },
-    /// The resumed leader, with a crashed leader demoted (`true`) or
-    /// restored as the leader of its term (N16).
+    /// The restarted leader with or without durable vote demotion (N16).
     CrashedLeaderDemotion { defended: bool },
     /// The zombie leads, with its sender and arrival lease checks
     /// (`send_lease`) and its leader predicate's fence
@@ -2869,7 +2868,6 @@ mod tests {
 
     use super::Controls;
     use super::I1;
-    use super::I2;
     use super::I16;
     use super::I17;
     use super::I18;
@@ -3133,19 +3131,16 @@ mod tests {
         assert!(message.contains("missed the write"), "{message}");
     }
 
-    /// The new process of a leader whose device hung resumes the
-    /// leadership of its term when a crashed leader is not demoted, so two
-    /// processes of its node lead one term (N16).
+    /// OpenRaft 0.10.2 demotes a saved leader in memory too. Even
+    /// without Ursula's durable demotion the new process must pass I2.
     #[test]
-    fn negative_control_crashed_leader_demotion() {
+    fn a_crashed_leader_never_resumes_its_term_even_without_durable_demotion() {
         let _guard = sim_test_guard();
-        let message = assert_caught(
-            Controls::CrashedLeaderDemotion { defended: true },
-            Controls::CrashedLeaderDemotion { defended: false },
-            I2,
-            "resumed_leader",
-        );
-        assert!(message.contains("which its process"), "{message}");
+        for defended in [true, false] {
+            let report = run(SCRIPTED, Controls::CrashedLeaderDemotion { defended });
+            let (_, _, fired) = held(&report).expect("the leadership and log invariants held");
+            assert_eq!(fired > 0, !defended, "durable demotion bypassed");
+        }
     }
 
     /// A zombie leader that neither its sender and arrival lease checks

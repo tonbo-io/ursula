@@ -482,9 +482,10 @@ pass, so a new group's first election works. It accepts appends from any leader
 whose vote is not lower than its persisted vote. An older leader gets
 `HigherVote`.
 
-**Vote demotion.** OpenRaft restores a committed vote for itself as leadership
-without an election, and a replica that lost entries as leader would reuse their
-log ids and fork the group. After any run that did not end `clean`, and whenever
+**Vote demotion.** OpenRaft 0.10.2 demotes a saved leader vote in memory.
+A former leader may campaign immediately in a higher term. Ursula disables
+that startup campaign when election policy holds the replica out.
+After any run that did not end `clean`, and whenever
 its gate starts closed, the replica rewrites its own committed vote as the same
 vote uncommitted, synced to `journal.meta` before its Raft core starts. It starts
 as a follower. A failed write stops the group. Votes for other replicas are

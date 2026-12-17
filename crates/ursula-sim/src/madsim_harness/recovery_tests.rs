@@ -22,7 +22,6 @@ use ursula_raft::JournalTuning;
 use ursula_raft::RecoveryGateStatus;
 use ursula_raft::RecoveryState;
 use ursula_raft::UrsulaAppendEntriesRequest;
-use ursula_raft::UrsulaAppendEntriesResponse;
 use ursula_raft::wal::diagnostics::GroupLogState;
 use ursula_raft::wal::diagnostics::JournalDisk;
 use ursula_raft::wal::diagnostics::JournalReplayMode;
@@ -1306,7 +1305,7 @@ fn a_replica_that_lost_its_log_rejects_a_stale_term_leader() {
                 .await
                 .expect("append entries");
             assert!(
-                matches!(response, UrsulaAppendEntriesResponse::HigherVote(vote) if vote >= newer_vote),
+                matches!(response, Err(openraft::raft::AppendError::HigherVote(vote)) if vote >= newer_vote),
                 "{context}: node {voter} answered an older-term leader with {response:?}"
             );
 

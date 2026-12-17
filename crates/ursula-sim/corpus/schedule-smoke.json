@@ -3845,7 +3845,7 @@
       "seed": 546,
       "leader_id": 3,
       "target_node_id": null,
-      "appended_log_index": 34,
+      "appended_log_index": 35,
       "trace": {
         "events": [
           {
@@ -3881,10 +3881,6 @@
             "node_id": 3
           },
           {
-            "event": "fault_applied",
-            "phase": "power_lost"
-          },
-          {
             "event": "node_restarted",
             "node_id": 3
           },
@@ -3893,17 +3889,21 @@
             "node_id": 2
           },
           {
+            "event": "fault_applied",
+            "phase": "power_lost"
+          },
+          {
             "event": "node_restarted",
             "node_id": 2
           },
           {
             "event": "snapshot_objects_owned",
-            "puts": 44,
-            "install_reads": 4,
-            "restore_reads": 6,
-            "deletes": 40,
+            "puts": 45,
+            "install_reads": 3,
+            "restore_reads": 5,
+            "deletes": 39,
             "late_puts_landed": 2,
-            "store_log_digest": "bb6dcf038d5d7b54cc0ec2e8fea0e619b1595fa069d4b0afaf1f8acc7e2358bb"
+            "store_log_digest": "da4c098893c930380399bb067804ec8a44885be83522d4ef157ead9777a035a7"
           }
         ]
       }

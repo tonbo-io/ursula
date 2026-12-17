@@ -3,7 +3,7 @@ use std::time::Duration;
 use openraft::alias::SnapshotOf;
 use openraft::alias::VoteOf;
 use openraft::raft::AppendEntriesRequest;
-use openraft::raft::AppendEntriesResponse;
+use openraft::raft::AppendResult;
 use openraft::raft::VoteRequest;
 use openraft::raft::VoteResponse;
 use serde::Deserialize;
@@ -150,10 +150,30 @@ pub(crate) fn entry_log_bytes(entry: &openraft::alias::EntryOf<UrsulaRaftTypeCon
 }
 
 pub type UrsulaAppendEntriesRequest = AppendEntriesRequest<UrsulaRaftTypeConfig>;
-pub type UrsulaAppendEntriesResponse = AppendEntriesResponse<UrsulaRaftTypeConfig>;
+pub type UrsulaAppendEntriesResponse = AppendResult<UrsulaRaftTypeConfig>;
+/// Epoch 9 carries the matched log ID or the rejection without optional
+/// conflict hints. The hint only optimizes the leader's next probe.
+pub(crate) type WireAppendResult = Result<
+    Option<openraft::alias::LogIdOf<UrsulaRaftTypeConfig>>,
+    openraft::raft::StreamAppendError<UrsulaRaftTypeConfig>,
+>;
 pub type UrsulaVote = VoteOf<UrsulaRaftTypeConfig>;
 pub type UrsulaVoteRequest = VoteRequest<UrsulaRaftTypeConfig>;
 pub type UrsulaVoteResponse = VoteResponse<UrsulaRaftTypeConfig>;
+
+/// OpenRaft defaults a missing transfer vote. Epoch 9 requires the field
+/// even for an ordinary election, which encodes an explicit None.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "UrsulaVoteRequest")]
+pub(crate) struct VoteFields {
+    vote: UrsulaVote,
+    last_log_id: Option<openraft::alias::LogIdOf<UrsulaRaftTypeConfig>>,
+    leadership_transfer_from: Option<UrsulaVote>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct WireVoteRequest(#[serde(with = "VoteFields")] pub(crate) UrsulaVoteRequest);
 
 /// The round of an election an inbound vote request belongs to. Both carry
 /// a [`UrsulaVoteRequest`], travel the same transport and pass the same
