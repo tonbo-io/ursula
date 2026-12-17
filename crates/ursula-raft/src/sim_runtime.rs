@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::ops::Add;
 use std::ops::AddAssign;
+use std::ops::RangeInclusive;
 use std::ops::Sub;
 use std::ops::SubAssign;
 use std::task::Context;
@@ -298,6 +299,10 @@ impl Mpsc for MadsimMpsc {
     fn channel<T: OptionalSend>(buffer: usize) -> (Self::Sender<T>, Self::Receiver<T>) {
         let (tx, rx) = mpsc::channel(buffer);
         (MadsimMpscSender(tx), MadsimMpscReceiver(rx))
+    }
+
+    fn buffer_size_range() -> RangeInclusive<usize> {
+        1..=sim_tokio::sync::Semaphore::MAX_PERMITS
     }
 }
 
