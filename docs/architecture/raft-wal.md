@@ -224,10 +224,12 @@ log state), the meta group opens recovering, so its replica rejoins the meta
 group as a wiped voter does instead of forming a second one. A meta snapshot
 record left without its journal opens the group recovering too.
 
-The journal and state-file version is the format epoch, 8. There is no
+The journal and state-file version is the format epoch, 9. There is no
 migration: other epochs and files without the Ursula magic are refused, and the
 `FORMAT_EPOCH` marker refuses a directory of another epoch before any journal
-opens. The decoder bounds a frame payload at 512 MiB and a state file at 64 MiB
+opens. Each starter syncs a private temporary file and publishes it only if the
+marker is absent. It syncs the directory and verifies the winning marker before
+opening the WAL. The decoder bounds a frame payload at 512 MiB and a state file at 64 MiB
 before allocating. No write approaches the frame bound, because records are
 written as OpenRaft hands them over and rewrites copy small chunks.
 
@@ -483,8 +485,9 @@ whose vote is not lower than its persisted vote. An older leader gets
 `HigherVote`.
 
 **Vote demotion.** OpenRaft 0.10.2 demotes a saved leader vote in memory.
-A former leader may campaign immediately in a higher term. Ursula disables
-that startup campaign when election policy holds the replica out.
+Ursula disables OpenRaft's immediate startup election for every replica.
+Even after a clean shutdown a former leader waits for a heartbeat or an
+election timeout. A timeout starts a pre-vote before the term can advance.
 After any run that did not end `clean`, and whenever
 its gate starts closed, the replica rewrites its own committed vote as the same
 vote uncommitted, synced to `journal.meta` before its Raft core starts. It starts
