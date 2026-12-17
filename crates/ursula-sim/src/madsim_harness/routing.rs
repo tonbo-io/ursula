@@ -54,7 +54,6 @@ use axum::http::Version;
 use axum::http::header::LOCATION;
 use axum::http::header::RETRY_AFTER;
 use futures_util::future::BoxFuture;
-use openraft::ServerState;
 use ursula_headers::Delivery;
 use ursula_headers::ErrorBody;
 use ursula_headers::ErrorCode;
@@ -63,6 +62,7 @@ use ursula_headers::RoutingAnswer;
 use ursula_headers::WriteKind;
 use ursula_headers::WriteOutcome;
 use ursula_headers::classify;
+use ursula_raft::LeaderRole;
 use ursula_stream::sim_controls::Defence;
 use ursula_stream::sim_controls::fired;
 
@@ -324,14 +324,14 @@ fn once_deposed(cluster: &Cluster, old_leader: u64) -> BoxFuture<'static, ()> {
         .factory
         .raft_handle(old_leader)
         .expect("the cut-off leader's replica");
+    let front = cluster.factory.front_door();
+    let group = cluster.placement.raft_group_id;
     Box::pin(async move {
         raft.wait(None)
             .metrics(
-                |metrics| {
-                    metrics.state != ServerState::Leader
-                        && metrics
-                            .current_leader
-                            .is_some_and(|leader| leader != old_leader)
+                |_| {
+                    matches!(front.leadership(group).map(|view| view.role),
+                    Some(LeaderRole::Follows { leader_id }) if leader_id != old_leader)
                 },
                 "the deposed leader names its successor",
             )
@@ -652,15 +652,18 @@ pub(super) async fn run_routing_before_body_inner(
         // The partition heals: the old leader steps down, and its view, the
         // one the front door routes by, follows the new leader.
         cluster.heal();
+        let front = cluster.factory.front_door();
         cluster
             .factory
             .raft_handle(old_leader)
             .expect("the old leader's replica")
             .wait(Some(STEP_DOWN_WAIT))
             .metrics(
-                |metrics| {
-                    metrics.state != openraft::ServerState::Leader
-                        && metrics.current_leader == Some(new_leader)
+                // A vote can name the successor before the front
+                // door observes an append from it.
+                |_| {
+                    matches!(front.leadership(group).map(|view| view.role),
+                    Some(LeaderRole::Follows { leader_id }) if leader_id == new_leader)
                 },
                 "the deposed leader follows its successor",
             )
@@ -845,7 +848,7 @@ mod tests {
     #[test]
     fn routing_before_the_body_under_leader_churn_replays() {
         let _guard = sim_test_guard();
-        for seed in [500, 501] {
+        for seed in [500, 501, 952] {
             let first = ThreeNodeRaftSim::run_routing_with_controls_report(
                 config(seed),
                 Controls::default(),

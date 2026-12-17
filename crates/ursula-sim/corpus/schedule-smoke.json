@@ -3768,7 +3768,7 @@
               "stream_id": "ursula-sim-schedule-500-routing-before-body-under-leader-churn"
             },
             "keys": 22,
-            "redirects": 3,
+            "redirects": 5,
             "refused_after_body": 8,
             "leader_changes": 2
           }
