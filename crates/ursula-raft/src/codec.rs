@@ -101,6 +101,29 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn named_vote_fields_require_explicit_nil_for_absent_values() {
+        use crate::types::WireVoteRequest;
+
+        let mut fields = std::collections::BTreeMap::from([
+            ("vote", serde_json::to_value(vote()).unwrap()),
+            ("last_log_id", serde_json::Value::Null),
+            ("leadership_transfer_from", serde_json::Value::Null),
+        ]);
+        decode_wire::<WireVoteRequest>(&encode_wire(&fields), "vote").unwrap();
+        for key in ["leadership_transfer_from", "last_log_id"] {
+            let value = fields.remove(key).unwrap();
+            assert!(
+                matches!(
+                    decode_wire::<WireVoteRequest>(&encode_wire(&fields), "vote"),
+                    Err(super::WireDecodeError { .. })
+                ),
+                "accepted a vote without {key}"
+            );
+            fields.insert(key, value);
+        }
+    }
+
     /// A forwarded write's refusal keeps its context, so a `Stream-Seq`
     /// conflict answered on the leader names the last seq after a forward
     /// as it does on the leader.
