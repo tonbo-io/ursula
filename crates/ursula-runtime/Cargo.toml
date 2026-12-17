@@ -21,6 +21,7 @@ reqwest = { workspace = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "macros", "rt-multi-thread", "sync", "time"] }
 tracing = { workspace = true }
@@ -42,7 +43,6 @@ dhat = { workspace = true }
 criterion = { workspace = true, features = ["async_tokio"] }
 # The padded atomics of the `atomic_padding` benchmark.
 crossbeam-utils = { workspace = true }
-tempfile = { workspace = true }
 # The paused clock of the snapshot store harness tests.
 tokio = { workspace = true, features = ["test-util"] }
 

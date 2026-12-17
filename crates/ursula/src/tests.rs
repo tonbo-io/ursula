@@ -6624,7 +6624,7 @@ async fn a_recovery_plan_opens_the_gate_for_the_observed_log_only() {
             1,
             Arc::new(
                 openraft::Config {
-                    enable_tick: false,
+                    enable_elect: false,
                     ..Default::default()
                 }
                 .validate()
@@ -6797,6 +6797,12 @@ async fn a_recovery_plan_opens_the_gate_for_the_observed_log_only() {
         assert_eq!(gate.status(), before);
         assert_eq!(engine.history().plan(), None);
 
+        // Only this voter runs. Keep automatic elections disabled when the
+        // plan refreshes election policy, so a retry exercises the same
+        // plan without racing a candidate restart. OpenRaft 0.10.2 runs
+        // election timeouts independently of the heartbeat tick.
+        registry.mark_leadership_shed(ursula_raft::LeadershipShedReason::MaintenanceDrain);
+
         // m1 (#581 review): a request whose client goes away mid-plan does
         // not cancel it. The job runs to its end in a task of its own: here
         // it takes the plan, durably and in memory alike.
@@ -6924,8 +6930,8 @@ async fn a_recovery_plan_opens_the_gate_for_the_observed_log_only() {
             assert!(!gate.plan_job_running());
         }
 
-        // The plan elects this replica: its gate campaigns but votes for no
-        // one else, and it answers its plan term: the highest vote term the
+        // The plan names this replica: its gate allows a campaign but
+        // votes for no one else, and it answers its plan term: the highest vote term the
         // tool read, or its own when higher (M1, #581 review). Nothing votes
         // for it (M2), so a repeat of the plan is taken at the same term.
         let mut terms = Vec::new();
@@ -6951,8 +6957,7 @@ async fn a_recovery_plan_opens_the_gate_for_the_observed_log_only() {
             terms.push(report.leader_term);
         }
         assert_eq!(terms, [seen.current_term; 2]);
-        // It campaigns; with no election here (ticks are off) it soon
-        // reports the plan stalled, as a wedged plan does.
+        // With campaigns held by the drain the plan can stall.
         assert!(matches!(
             gate.status(),
             ursula_raft::RecoveryGateStatus::LeadsPlan | ursula_raft::RecoveryGateStatus::Stalled

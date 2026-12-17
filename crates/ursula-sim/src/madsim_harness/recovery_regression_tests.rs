@@ -150,6 +150,37 @@ async fn clean_restart(cluster: &mut JournalCluster, node_id: u64, context: &str
     wait_healed(cluster, context, Duration::from_secs(5)).await;
 }
 
+/// A former leader restarts cleanly before it can hear the new leader.
+/// Even after election timeouts it cannot raise its term without a quorum.
+#[test]
+fn a_cleanly_stopped_leader_restarts_without_a_real_vote_before_quorum() {
+    let _guard = sim_test_guard();
+    run_with_madsim(42, async {
+        let context = "clean leader restart";
+        let mut cluster = JournalCluster::start_with_fsync(context, WalFsync::Always).await;
+        let group = 0;
+        cluster.append(group, 1).await;
+        let old = wait_leader(&cluster, group, context).await;
+        let term = metrics(&cluster, group, old).current_term;
+        let wal = cluster.wals[&old].clone();
+        wal.clean_shutdown(cluster.stop_node(old)).await;
+        let new = wait_leader(&cluster, group, context).await;
+        let elected = metrics(&cluster, group, new).vote;
+        for peer in NODES.into_iter().filter(|id| *id != old) {
+            cluster.policy.partition_bidirectional(old, peer);
+        }
+        cluster.start_node(old).await;
+        madsim::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(metrics(&cluster, group, old).current_term, term);
+        cluster.policy.clear();
+        wait_healed(&cluster, context, Duration::from_secs(10)).await;
+        assert_eq!(leader_by_state(&cluster, group), Some(new));
+        assert_eq!(metrics(&cluster, group, new).vote, elected);
+        cluster.append(group, 1).await;
+        cluster.verify_group_reads(group).await;
+    });
+}
+
 /// An operator's recovery plan covers the replica that led both groups, and
 /// it restarts before it records a newer vote, once after a process crash
 /// and once after a clean shutdown. It restarts as a follower each time: its
@@ -579,15 +610,20 @@ fn a_wiped_voter_never_lets_a_stale_leader_commit() {
                     ServerState::Leader,
                     "{context}: stale L leads before X"
                 );
-                assert!(
-                    !stale.vote.is_committed(),
-                    "{context}: stale L holds {}",
-                    stale.vote
-                );
+                // Metrics report the last flushed vote. On a clean restart
+                // OpenRaft demotes in memory only. After a crash Ursula
+                // also persists the demotion before starting the replica.
+                let mut expected = old_vote;
+                if matches!(restart_kind, Restart::ProcessCrash) {
+                    expected.committed = false;
+                }
+                assert_eq!(stale.vote, expected, "{context}");
                 assert!(!cluster.rejoins[&(group, wiped)].vote_gate_open());
-                let x_acknowledged = attempt_append(&mut cluster, group, stale_leader, b"XXXX;")
-                    .await
-                    == Attempt::Acknowledged;
+                assert_ne!(
+                    attempt_append(&mut cluster, group, stale_leader, b"XXXX;").await,
+                    Attempt::Acknowledged,
+                    "{context}: stale L acknowledged X without a quorum"
+                );
                 madsim::time::sleep(Duration::from_millis(200)).await;
                 committed.observe(&cluster, group).await;
                 committed.assert_consistent(&context);
@@ -614,8 +650,8 @@ fn a_wiped_voter_never_lets_a_stale_leader_commit() {
                     "{context}: the acknowledged write E was lost"
                 );
                 assert!(
-                    !x_acknowledged || contains(&stream, b"XXXX;"),
-                    "{context}: the acknowledged write X was lost"
+                    !contains(&stream, b"XXXX;"),
+                    "{context}: the healed group applied stale X"
                 );
             });
         }

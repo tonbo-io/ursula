@@ -167,7 +167,9 @@ pub type UrsulaVoteResponse = VoteResponse<UrsulaRaftTypeConfig>;
 #[serde(remote = "UrsulaVoteRequest")]
 pub(crate) struct VoteFields {
     vote: UrsulaVote,
+    #[serde(deserialize_with = "Option::deserialize")]
     last_log_id: Option<openraft::alias::LogIdOf<UrsulaRaftTypeConfig>>,
+    #[serde(deserialize_with = "Option::deserialize")]
     leadership_transfer_from: Option<UrsulaVote>,
 }
 
