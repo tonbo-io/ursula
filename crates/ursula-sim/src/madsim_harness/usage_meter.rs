@@ -197,6 +197,8 @@ pub(super) struct MeteredGroup {
     folded: BTreeMap<VersionKey, (Counters, madsim::time::Instant)>,
     /// The retired usage accounted per bucket (rule 5).
     retired_view: BTreeMap<String, CommittedUsageReport>,
+    /// Absent rows carried solely for a possible import in another history.
+    carried: BTreeSet<String>,
     /// What was accounted to each version.
     pub(super) accounted: BTreeMap<VersionKey, Counters>,
     /// What was accounted to each bucket rather than to a version: the
@@ -364,11 +366,19 @@ impl MeteredGroup {
             .retain(|_, (_, seen)| now.saturating_duration_since(*seen) < retention);
     }
 
-    /// Rule 6: each entry accounts what it committed above its billed
-    /// level.
+    /// A row first seen within this history starts from zero. Only a
+    /// history change can bring back an imported row.
+    fn start_row(&mut self, bucket: &str) {
+        if self.carried.remove(bucket) {
+            self.retired_view.remove(bucket);
+        }
+    }
+
+    /// Rule 6: each entry accounts what it committed above its billed level.
     fn continue_listing(&mut self, page: &GroupUsagePage) {
         for entry in &page.entries {
             let key = VersionKey::of(entry);
+            self.start_row(&key.bucket_id);
             if self.ended.contains_key(&key)
                 && matches!(entry.lifecycle, VersionLifecycle::Live { .. })
             {
@@ -446,6 +456,9 @@ impl MeteredGroup {
             }
             // The same history (`requested` or `retired`).
             Some(previous) if previous == history => {
+                for bucket in rows.keys() {
+                    self.start_row(bucket);
+                }
                 for entry in listed.values() {
                     let level = self
                         .billed
@@ -529,6 +542,12 @@ impl MeteredGroup {
                     self.retired_view.insert(bucket_id.clone(), row.retired);
                 }
                 self.keep_unlisted_rows(&rows, closed);
+                self.carried = self
+                    .retired_view
+                    .keys()
+                    .filter(|bucket| !rows.contains_key(*bucket))
+                    .cloned()
+                    .collect();
             }
         }
         self.history = Some(history);

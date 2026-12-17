@@ -2064,7 +2064,8 @@ impl HostingChecks {
     /// I4 and I8 over every membership entry of `group` the run's replicas
     /// showed.
     fn entries(&mut self, placed: &Placed, group: u32, trace: &mut SimTrace, after_event: &str) {
-        for ((index, term), entry) in placed.memberships.of(group) {
+        let entries = placed.memberships.of(group);
+        for (&(index, term), entry) in &entries {
             // The initial membership has no leader.
             if term == 0 {
                 continue;
@@ -2094,8 +2095,25 @@ impl HostingChecks {
                     ),
                 );
             }
-            let [old, new] = entry.configs.as_slice() else {
-                continue;
+            // OpenRaft can move directly between intersecting quorums.
+            // Compare a uniform entry with the last committed target below
+            // its index. A superseded uncommitted entry is never a baseline.
+            let (old, new) = match entry.configs.as_slice() {
+                [old, new] => (old, new),
+                [new] => {
+                    let Some(old) = entries
+                        .range(..(index, 0))
+                        .rev()
+                        .find(|((_, previous_term), previous)| {
+                            previous.committed && *previous_term <= term
+                        })
+                        .and_then(|(_, previous)| previous.configs.last())
+                    else {
+                        continue;
+                    };
+                    (old, new)
+                }
+                _ => continue,
             };
             if old != new {
                 self.judged

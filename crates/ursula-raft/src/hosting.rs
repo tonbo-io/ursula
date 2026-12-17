@@ -573,10 +573,12 @@ impl<H: GroupHost> HostingDriver<H> {
                 let placed = view
                     .cluster()
                     .map(|cluster| standing.placed_role(cluster, *group, self.me, root));
+                // A removed leader can still name itself in current_leader
+                // after becoming a learner. Only the role proves it leads.
                 let may_have_left = matches!(
                     placed,
                     Some(None | Some(ReplicaRole::Outgoing | ReplicaRole::Abandoned))
-                ) && metrics.current_leader != Some(self.me.get());
+                ) && metrics.state != openraft::ServerState::Leader;
                 if !may_have_left {
                     continue;
                 }

@@ -841,7 +841,7 @@ where
         if state.pending.is_some() {
             return;
         }
-        let leading = metrics.current_leader == Some(metrics.id);
+        let leading = metrics.state == openraft::ServerState::Leader;
         if let Some(transfer) = state.transfer {
             let settled = metrics.vote != transfer.vote
                 || !leading
@@ -1201,7 +1201,7 @@ where
         let (vote, leading) = {
             let metrics = self.core.owner().metrics();
             let metrics = metrics.borrow_watched();
-            (metrics.vote, metrics.current_leader == Some(metrics.id))
+            (metrics.vote, metrics.state == openraft::ServerState::Leader)
         };
         if outcome.rereads() {
             state.reread = true;
