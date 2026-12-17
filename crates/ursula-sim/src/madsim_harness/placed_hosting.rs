@@ -1164,7 +1164,7 @@ impl MetaCluster {
                 Some((
                     index,
                     stored.membership().get_joint_config().clone(),
-                    stored.membership().learner_ids().collect(),
+                    stored.membership().non_write_voter_ids().collect(),
                 ))
             })
             .max_by_key(|(index, _, _)| *index)
@@ -1561,7 +1561,7 @@ impl MetaCluster {
         let metrics = openraft::rt::WatchReceiver::borrow_watched(&raft.metrics()).clone();
         let membership = metrics.committed_membership_config.membership();
         let configs = membership.get_joint_config();
-        let learners: BTreeSet<u64> = membership.learner_ids().collect();
+        let learners: BTreeSet<u64> = membership.non_write_voter_ids().collect();
         let uncommitted =
             metrics.committed_membership_config.log_id() != metrics.membership_config.log_id();
         if uncommitted
@@ -2041,7 +2041,7 @@ impl HostingChecks {
                     .iter()
                     .flatten()
                     .copied()
-                    .chain(membership.learner_ids())
+                    .chain(membership.non_write_voter_ids())
                     .collect();
                 let roles = self.placed.get(&group).cloned().unwrap_or_default();
                 let strangers: Vec<u64> = named.difference(&roles).copied().collect();

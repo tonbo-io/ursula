@@ -27,7 +27,7 @@ use openraft::error::StreamingError;
 use openraft::error::Unreachable;
 use openraft::network::RPCOption;
 use openraft::raft::AppendEntriesRequest;
-use openraft::raft::AppendEntriesResponse;
+use openraft::raft::AppendResult;
 use openraft::raft::SnapshotResponse;
 use openraft::raft::TransferLeaderRequest;
 use openraft::raft::VoteRequest;
@@ -61,10 +61,7 @@ pub trait InProcessEndpoint:
         endpoint: &Self::Endpoint,
         rpc: AppendEntriesRequest<UrsulaRaftTypeConfig>,
     ) -> impl Future<
-        Output = Result<
-            AppendEntriesResponse<UrsulaRaftTypeConfig>,
-            ursula_runtime::GroupEngineError,
-        >,
+        Output = Result<AppendResult<UrsulaRaftTypeConfig>, ursula_runtime::GroupEngineError>,
     > + Send;
 
     fn vote(
@@ -72,7 +69,13 @@ pub trait InProcessEndpoint:
         round: VoteRound,
         rpc: VoteRequest<UrsulaRaftTypeConfig>,
     ) -> impl Future<
-        Output = Result<VoteResponse<UrsulaRaftTypeConfig>, ursula_runtime::GroupEngineError>,
+        Output = Result<
+            (
+                VoteResponse<UrsulaRaftTypeConfig>,
+                Option<RecoveryGateStatus>,
+            ),
+            ursula_runtime::GroupEngineError,
+        >,
     > + Send;
 
     fn install_full_snapshot(
@@ -106,10 +109,7 @@ impl InProcessEndpoint for RaftGroupStateMachine {
         (group, registry): &Self::Endpoint,
         rpc: AppendEntriesRequest<UrsulaRaftTypeConfig>,
     ) -> impl Future<
-        Output = Result<
-            AppendEntriesResponse<UrsulaRaftTypeConfig>,
-            ursula_runtime::GroupEngineError,
-        >,
+        Output = Result<AppendResult<UrsulaRaftTypeConfig>, ursula_runtime::GroupEngineError>,
     > + Send {
         registry.append_entries(*group, rpc)
     }
@@ -119,9 +119,15 @@ impl InProcessEndpoint for RaftGroupStateMachine {
         round: VoteRound,
         rpc: VoteRequest<UrsulaRaftTypeConfig>,
     ) -> impl Future<
-        Output = Result<VoteResponse<UrsulaRaftTypeConfig>, ursula_runtime::GroupEngineError>,
+        Output = Result<
+            (
+                VoteResponse<UrsulaRaftTypeConfig>,
+                Option<RecoveryGateStatus>,
+            ),
+            ursula_runtime::GroupEngineError,
+        >,
     > + Send {
-        registry.vote(*group, round, rpc)
+        registry.observed_vote(*group, round, rpc)
     }
 
     fn install_full_snapshot(
@@ -795,10 +801,7 @@ impl InProcessEndpoint for crate::meta::MetaStateMachine {
         registry: &Self::Endpoint,
         rpc: AppendEntriesRequest<UrsulaRaftTypeConfig>,
     ) -> impl Future<
-        Output = Result<
-            AppendEntriesResponse<UrsulaRaftTypeConfig>,
-            ursula_runtime::GroupEngineError,
-        >,
+        Output = Result<AppendResult<UrsulaRaftTypeConfig>, ursula_runtime::GroupEngineError>,
     > + Send {
         let meta = registry.meta();
         async move {
@@ -814,12 +817,18 @@ impl InProcessEndpoint for crate::meta::MetaStateMachine {
         round: VoteRound,
         rpc: VoteRequest<UrsulaRaftTypeConfig>,
     ) -> impl Future<
-        Output = Result<VoteResponse<UrsulaRaftTypeConfig>, ursula_runtime::GroupEngineError>,
+        Output = Result<
+            (
+                VoteResponse<UrsulaRaftTypeConfig>,
+                Option<RecoveryGateStatus>,
+            ),
+            ursula_runtime::GroupEngineError,
+        >,
     > + Send {
         let meta = registry.meta();
         async move {
             match meta {
-                Some(meta) => meta.vote(round, rpc).await,
+                Some(meta) => meta.observed_vote(round, rpc).await,
                 None => Err(no_meta_replica()),
             }
         }
@@ -1277,7 +1286,7 @@ pub enum InProcessRaftNetworkEvent {
     },
     /// The target answered a vote request; `granted` when it accepted and
     /// saved the candidate's vote. `target_gate` is the target's recovery
-    /// gate when the request reached it, if it has one.
+    /// vote gate when the owner screens the request, if it has one.
     VoteAnswered {
         source: Option<u64>,
         target: u64,
@@ -1885,8 +1894,7 @@ impl<SM: InProcessEndpoint> InProcessNetwork<SM> {
             kind,
         });
         self.deliver(Some(&target)).map_err(RPCError::Unreachable)?;
-        let target_gate = SM::gate(&target);
-        let response = SM::vote(&target, round, rpc).await.map_err(|err| {
+        let (response, target_gate) = SM::vote(&target, round, rpc).await.map_err(|err| {
             RPCError::Network(NetworkError::from_string(format!(
                 "remote {}: {err}",
                 round.rpc()
@@ -1914,7 +1922,7 @@ impl<SM: InProcessEndpoint> RaftNetworkV2<UrsulaRaftTypeConfig> for InProcessNet
         &mut self,
         rpc: AppendEntriesRequest<UrsulaRaftTypeConfig>,
         _option: RPCOption,
-    ) -> Result<AppendEntriesResponse<UrsulaRaftTypeConfig>, RPCError<UrsulaRaftTypeConfig>> {
+    ) -> Result<AppendResult<UrsulaRaftTypeConfig>, RPCError<UrsulaRaftTypeConfig>> {
         self.before_rpc(InProcessRaftRpcKind::AppendEntries)
             .await
             .map_err(RPCError::Unreachable)?;
@@ -1954,7 +1962,7 @@ impl<SM: InProcessEndpoint> RaftNetworkV2<UrsulaRaftTypeConfig> for InProcessNet
         })?;
         self.answer(Some(&target), false)
             .map_err(RPCError::Unreachable)?;
-        if matches!(response, AppendEntriesResponse::Conflict) {
+        if matches!(response, Err(openraft::raft::AppendError::Conflict { .. })) {
             if let (Some(conflict_index), Some(matched_index)) = (conflict_index, matched)
                 && conflict_index <= matched_index
             {

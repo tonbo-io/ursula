@@ -1125,9 +1125,8 @@ impl JournalCluster {
         let raft = self.engines[&(group, node_id)].raft_handle();
         let snapshot = self.operator_snapshot(group, node_id, wait).await?;
         let purge_upto = snapshot.saturating_sub(keep);
-        // Under the hold rule every purge of the drivers' nodes keeps
-        // (#669): while a build of the group runs or OpenRaft has not
-        // published one, a purge could stop the group's Raft core.
+        // Respect the same ordering as the snapshot drivers (#669).
+        // Wait for the build and publication before purging.
         let mut held = None;
         if self.drivers.is_some() {
             let coordinator = self.coordinator(node_id);
@@ -1383,7 +1382,7 @@ pub(super) async fn member_view(cluster: &JournalCluster, group: u32, node_id: u
         learner_ids: replica
             .membership_config
             .membership()
-            .learner_ids()
+            .non_write_voter_ids()
             .collect(),
     }
 }

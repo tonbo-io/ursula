@@ -304,8 +304,8 @@ pub enum MembershipStep {
         expected: MembershipLogId,
         nodes: BTreeSet<NodeId>,
     },
-    /// Replaces every voter: one joint and one uniform entry from a uniform
-    /// config, or one entry from a joint config onto one of its sides.
+    /// Sets the target voter set. OpenRaft writes an intermediate joint
+    /// entry only when it cannot prove quorum intersection.
     ChangeVoters {
         expected: MembershipLogId,
         voters: VoterSet,

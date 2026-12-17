@@ -255,6 +255,14 @@ impl SubAssign<Duration> for MadsimInstant {
 }
 
 impl Instant for MadsimInstant {
+    fn checked_add(&self, duration: Duration) -> Option<Self> {
+        self.0.checked_add(duration).map(Self)
+    }
+
+    fn checked_sub(&self, duration: Duration) -> Option<Self> {
+        self.0.checked_sub(duration).map(Self)
+    }
+
     fn now() -> Self {
         Self(sim_tokio::time::Instant::now())
     }

@@ -1051,7 +1051,7 @@ pub(crate) async fn write_commands_on_raft<SM: crate::replica::ReplicaStateMachi
     // The submission fails only when RaftCore is gone and hands the batch
     // back unsent: nothing of it was proposed, as for a single write.
     let stream = raft
-        .client_write_many(commands)
+        .client_write_many(commands, Default::default())
         .await
         .map_err(crate::openraft_error::write_not_submitted)?;
     let lease = crate::leadership::leader_lease(raft.config());

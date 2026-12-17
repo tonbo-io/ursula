@@ -3,7 +3,7 @@
 //! MessagePack (`ursula_stream::msgpack`: field order and variant names are
 //! its wire form) in the answer of a forwarded `GroupRead` and `GroupWrite`,
 //! so within a minor its wire form, and that of every type it carries, is
-//! frozen (`crates/ursula-raft/src/fixtures/group-engine-errors-epoch8.json`
+//! frozen (`crates/ursula-raft/src/fixtures/group-engine-errors-epoch9.json`
 //! shows any change). It carries no free text a caller acts on: every
 //! distinction a caller acts on is a variant, and [`GroupEngineError::status`],
 //! [`GroupEngineError::write_effect`], [`GroupEngineError::not_leader`] and
@@ -442,6 +442,8 @@ pub enum MembershipInitRefusal {
     NotAllowed,
     /// This node is not a member of the membership it proposed.
     NotInMembers,
+    /// The initial membership is invalid.
+    InvalidMembership,
 }
 
 /// Infra error variants carry structured fields and render their human

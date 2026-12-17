@@ -67,6 +67,9 @@ pub(crate) fn initialize_error(
 ) -> GroupEngineError {
     let refusal = match &error {
         RaftError::Fatal(fatal) => return owner_stopped(fatal),
+        RaftError::APIError(InitializeError::InvalidMembership(_)) => {
+            MembershipInitRefusal::InvalidMembership
+        }
         RaftError::APIError(InitializeError::NotAllowed(_)) => MembershipInitRefusal::NotAllowed,
         RaftError::APIError(InitializeError::NotInMembers(_)) => {
             MembershipInitRefusal::NotInMembers

@@ -28,7 +28,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use openraft::raft::AppendEntriesResponse;
+use openraft::raft::AppendResult;
 use ursula_proto::admin::LeaderAcknowledgement;
 
 use crate::rt::time::Instant;
@@ -50,11 +50,9 @@ pub(crate) struct Acknowledgements {
     acknowledged: AtomicBool,
 }
 
-/// What an inbound append proves once OpenRaft accepts it: the index the
-/// follower then matches the leader up to, and the leader's commit index.
+/// The commit index the leader needs this replica to match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LeaderAppend {
-    matched: Option<u64>,
     commit: Option<u64>,
 }
 
@@ -63,24 +61,14 @@ impl LeaderAppend {
     /// committed vote, which no leader sends.
     fn of(request: &UrsulaAppendEntriesRequest) -> Option<Self> {
         request.vote.is_committed().then(|| Self {
-            matched: request
-                .entries
-                .last()
-                .map(|entry| entry.log_id.index)
-                .or_else(|| request.prev_log_id.map(|id| id.index)),
             commit: request.leader_commit.map(|id| id.index),
         })
     }
 
     /// Whether `response` acknowledges the leader: the follower accepted
     /// the append, and its log matches the leader's up to its commit index.
-    fn acknowledged_by(self, response: &AppendEntriesResponse<UrsulaRaftTypeConfig>) -> bool {
-        let matched = match response {
-            AppendEntriesResponse::Success => self.matched,
-            AppendEntriesResponse::PartialSuccess(matched) => matched.map(|id| id.index),
-            AppendEntriesResponse::Conflict | AppendEntriesResponse::HigherVote(_) => return false,
-        };
-        matched >= self.commit
+    fn acknowledged_by(self, response: &AppendResult<UrsulaRaftTypeConfig>) -> bool {
+        matches!(response, Ok(matched) if matched.map(|id| id.index) >= self.commit)
     }
 }
 
@@ -115,7 +103,7 @@ impl Acknowledgements {
     pub(crate) fn answered(
         &self,
         append: LeaderAppend,
-        response: &AppendEntriesResponse<UrsulaRaftTypeConfig>,
+        response: &AppendResult<UrsulaRaftTypeConfig>,
     ) {
         if append.acknowledged_by(response) {
             self.acknowledged.store(true, Ordering::Release);
@@ -166,29 +154,23 @@ mod tests {
         openraft::LogId::new(LeaderId::new(term, 1), index)
     }
 
-    fn append(prev: Option<u64>, last: Option<u64>, commit: Option<u64>) -> LeaderAppend {
-        LeaderAppend {
-            matched: last.or(prev),
-            commit,
-        }
-    }
-
     #[test]
     fn an_accepted_append_acknowledges_only_once_the_log_reaches_the_commit_index() {
-        let success = AppendEntriesResponse::Success;
-        assert!(append(Some(4), Some(9), Some(9)).acknowledged_by(&success));
-        assert!(append(Some(9), None, Some(7)).acknowledged_by(&success));
-        assert!(!append(Some(2), Some(5), Some(9)).acknowledged_by(&success));
-        assert!(append(None, None, None).acknowledged_by(&success));
-        let partial = AppendEntriesResponse::PartialSuccess(Some(log_id(1, 6)));
-        assert!(!append(Some(2), Some(12), Some(9)).acknowledged_by(&partial));
-        let partial = AppendEntriesResponse::PartialSuccess(Some(log_id(1, 9)));
-        assert!(append(Some(2), Some(12), Some(9)).acknowledged_by(&partial));
+        let append = LeaderAppend { commit: Some(9) };
+        assert!(append.acknowledged_by(&Ok(Some(log_id(1, 9)))));
+        assert!(append.acknowledged_by(&Ok(Some(log_id(1, 12)))));
+        assert!(!append.acknowledged_by(&Ok(Some(log_id(1, 6)))));
+        assert!(!append.acknowledged_by(&Ok(None)));
+        let empty = LeaderAppend { commit: None };
+        assert!(empty.acknowledged_by(&Ok(None)));
         for refused in [
-            AppendEntriesResponse::Conflict,
-            AppendEntriesResponse::HigherVote(UrsulaVote::new_committed(3, 2)),
+            openraft::raft::AppendError::Conflict {
+                log_id: log_id(1, 9),
+                hint: None,
+            },
+            openraft::raft::AppendError::HigherVote(UrsulaVote::new_committed(3, 2)),
         ] {
-            assert!(!append(Some(9), Some(9), Some(9)).acknowledged_by(&refused));
+            assert!(!empty.acknowledged_by(&Err(refused)));
         }
     }
 

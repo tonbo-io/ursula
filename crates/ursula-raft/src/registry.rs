@@ -19,7 +19,7 @@ use openraft::error::ReplicationClosed;
 use openraft::error::StreamingError;
 use openraft::network::RPCOption;
 use openraft::raft::AppendEntriesRequest;
-use openraft::raft::AppendEntriesResponse;
+use openraft::raft::AppendResult;
 use openraft::raft::SnapshotResponse;
 use openraft::raft::TransferLeaderRequest;
 use openraft::raft::VoteRequest;
@@ -95,7 +95,7 @@ impl RaftNetworkV2<UrsulaRaftTypeConfig> for SingleNodeRaftNetwork {
         &mut self,
         _rpc: AppendEntriesRequest<UrsulaRaftTypeConfig>,
         _option: RPCOption,
-    ) -> Result<AppendEntriesResponse<UrsulaRaftTypeConfig>, RPCError<UrsulaRaftTypeConfig>> {
+    ) -> Result<AppendResult<UrsulaRaftTypeConfig>, RPCError<UrsulaRaftTypeConfig>> {
         unreachable!("single-node raft group must not send AppendEntries")
     }
 
@@ -1684,7 +1684,7 @@ impl RaftGroupHandleRegistry {
         &self,
         raft_group_id: RaftGroupId,
         request: AppendEntriesRequest<UrsulaRaftTypeConfig>,
-    ) -> Result<AppendEntriesResponse<UrsulaRaftTypeConfig>, GroupEngineError> {
+    ) -> Result<AppendResult<UrsulaRaftTypeConfig>, GroupEngineError> {
         let entry = self.entry(raft_group_id)?;
         entry
             .core
@@ -1700,6 +1700,23 @@ impl RaftGroupHandleRegistry {
         round: VoteRound,
         request: VoteRequest<UrsulaRaftTypeConfig>,
     ) -> Result<VoteResponse<UrsulaRaftTypeConfig>, GroupEngineError> {
+        self.observed_vote(raft_group_id, round, request)
+            .await
+            .map(|(response, _gate)| response)
+    }
+
+    pub(crate) async fn observed_vote(
+        &self,
+        raft_group_id: RaftGroupId,
+        round: VoteRound,
+        request: VoteRequest<UrsulaRaftTypeConfig>,
+    ) -> Result<
+        (
+            VoteResponse<UrsulaRaftTypeConfig>,
+            Option<crate::RecoveryGateStatus>,
+        ),
+        GroupEngineError,
+    > {
         let entry = self.entry(raft_group_id)?;
         entry
             .core

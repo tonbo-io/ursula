@@ -189,7 +189,7 @@ impl RollingRestartValidator {
             let last_log = raft.data_metrics().borrow_watched().last_log;
             let membership = metrics.membership_config.membership();
             let voter_ids: Vec<u64> = membership.voter_ids().collect();
-            let learner_ids: Vec<u64> = membership.learner_ids().collect();
+            let learner_ids: Vec<u64> = membership.non_write_voter_ids().collect();
             let view = NodeMetricsView {
                 node: synthetic_node_info(node_id),
                 metrics: ursula_proto::admin::NodeMetrics {

@@ -1426,6 +1426,17 @@ impl GroupRejoin {
         self.gate().status()
     }
 
+    /// The vote rule seen by the in-process network. A stalled plan
+    /// still admits its designated leader. The admin status alone loses
+    /// that distinction when it reports the lack of progress.
+    pub(crate) fn voting_status(&self) -> RecoveryGateStatus {
+        match &*self.gate() {
+            VoteGate::Planned { .. } => RecoveryGateStatus::Planned,
+            VoteGate::LeadsPlan { .. } => RecoveryGateStatus::LeadsPlan,
+            gate => gate.status(),
+        }
+    }
+
     /// Whether this replica ever held the group's log, as far as it knows:
     /// a replica that did never runs `Initialize` again.
     pub fn holds_group_history(&self) -> bool {
@@ -2599,7 +2610,7 @@ impl GroupRejoin {
     pub(crate) fn observe_append_answer(
         &self,
         append: acknowledge::LeaderAppend,
-        response: &openraft::raft::AppendEntriesResponse<UrsulaRaftTypeConfig>,
+        response: &openraft::raft::AppendResult<UrsulaRaftTypeConfig>,
     ) {
         self.acknowledgements.answered(append, response);
     }

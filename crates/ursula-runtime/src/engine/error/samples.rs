@@ -576,7 +576,8 @@ fn infra_errors() -> Vec<GroupInfraError> {
     errors.extend(
         every_unit!(MembershipInitRefusal {
             NotAllowed,
-            NotInMembers
+            NotInMembers,
+            InvalidMembership
         })
         .into_iter()
         .map(|refusal| GroupInfraError::MembershipInit {

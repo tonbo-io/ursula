@@ -146,12 +146,10 @@ pub type RaftMetricsWatch =
 /// snapshot driver's builds and purges, an operator's snapshot and a build
 /// OpenRaft starts on its own ([`SnapshotBuildCoordinator::work`]).
 ///
-/// OpenRaft asserts that the log index it schedules a purge to never goes
-/// back. A build schedules a purge to `max_in_snapshot_log_to_keep` entries
-/// below its snapshot, judged against the last purged entry only, so a build
-/// that ends while an explicit purge to a higher index is still pending (a
-/// leader defers one while replication reads the range) would schedule a
-/// lower one and stop the group's Raft core. So a purge starts only from
+/// A leader can defer a purge while replication reads the range.
+/// OpenRaft 0.10.2 ignores a lower automatic purge target during that
+/// wait. Ursula still serializes builds with the scrub purge so an
+/// operator cannot overtake it. A purge starts only from
 /// [`GroupSnapshotWork::Idle`], and no build starts while one is
 /// [`GroupSnapshotWork::Purging`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -697,8 +695,8 @@ impl SnapshotBuildCoordinator {
     /// Each round first waits until no hand-off to the group is pending, no
     /// build of it runs and no purge through a snapshot holds it
     /// ([`GroupSnapshotWork`]), since OpenRaft drops a trigger while the
-    /// group builds, a permit handed to it would sit idle, and a build that
-    /// ends under a pending purge stops the group (#669). The round then ends
+    /// group builds, a permit handed to it would sit idle, and the purge
+    /// must finish before the next build (#669). The round then ends
     /// the start when the request is covered (a build that began after the
     /// request covers it), or takes a permit. The wait for the permit can be
     /// the long one, so the round asks again whether the request is covered,

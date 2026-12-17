@@ -1129,7 +1129,7 @@ async fn handle_append_envelope(
     .map_err(group_rpc_status)?;
     answer_fence(&registry)?;
     Ok(raft_internal_proto::RaftRpcAckV1 {
-        payload: encode_wire(&response),
+        payload: encode_wire(&response.map_err(openraft::raft::StreamAppendError::from)),
     })
 }
 
@@ -1223,7 +1223,8 @@ async fn answer_vote(
         &envelope,
         admitted.as_ref(),
     )?;
-    let request: UrsulaVoteRequest = decode_rpc_payload(&envelope.payload, "raft vote request")?;
+    let crate::types::WireVoteRequest(request) =
+        decode_rpc_payload(&envelope.payload, "raft vote request")?;
     let response = match replica {
         LocalReplica::Data(group) => registry.vote(group, round, request).await,
         LocalReplica::Meta(meta) => meta.vote(round, request).await,
@@ -2376,7 +2377,7 @@ impl GrpcRaftNetwork {
     ) -> raft_internal_proto::RaftRpcEnvelopeV1 {
         self.stamped(raft_internal_proto::RaftRpcEnvelopeV1 {
             protocol_version: RAFT_GRPC_PROTOCOL_VERSION,
-            payload: encode_wire(&request),
+            payload: encode_wire(&crate::types::WireVoteRequest(request)),
             ..Default::default()
         })
     }
@@ -3237,7 +3238,8 @@ impl RaftNetworkV2<UrsulaRaftTypeConfig> for GrpcRaftNetwork {
         let ack = self.append_rpc(envelope, RAFT_GRPC_APPEND_TIMEOUT).await?;
         GRPC_APPEND_RESPONSE_BYTES.fetch_add(ack.encoded_len() as u64, Ordering::Relaxed);
         self.check_fence()?;
-        self.decode_rpc_ack("Append", &ack.payload)
+        self.decode_rpc_ack::<crate::types::WireAppendResult>("Append", &ack.payload)
+            .map(|answer| answer.map_err(Into::into))
     }
 
     async fn vote(

@@ -301,7 +301,10 @@ membership under a seeded target, only loses the learners the target does
 not keep and then reports. Under a settled target a membership of other
 voters waits (`target_settled`): a settled group changes no voter. Under a
 moving target the leader adds the missing target voters as learners,
-confirms its view, and then changes one voter per step. When the
+confirms its view, and then changes one voter per step. OpenRaft writes
+the target directly if it can prove quorum intersection, including a
+single addition or removal. Otherwise it commits a joint entry first.
+When the
 committed uniform membership has the target's voters under a seeded or
 moving target, the leader proves it still leads with a fresh quorum barrier,
 reads its vote and committed membership again, and submits

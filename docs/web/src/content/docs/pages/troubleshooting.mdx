@@ -218,11 +218,11 @@ The node keeps serving, but maintenance readiness fails, so `ursulactl drain` an
 
 ### `raft WAL directory … holds data without a format marker`
 
-The data directory was written by Ursula 0.5.x or earlier (format epoch 1). This release reads format epoch 8 only and has no in-place upgrade. Start on an empty `raft.wal.path` and a new object-storage prefix, or run the release that wrote it.
+The data directory was written by Ursula 0.5.x or earlier (format epoch 1). This release reads format epoch 9 only and has no in-place upgrade. Start on an empty `raft.wal.path` and a new object-storage prefix, or run the release that wrote it.
 
 ### `raft WAL directory … is format epoch N`
 
-The directory's `FORMAT_EPOCH` marker names another epoch. This release reads format epoch 8 only. Format epoch 7 is Ursula 0.11, format epoch 6 is Ursula 0.10 and format epoch 5 is Ursula 0.9, whose data moves to this release by backup and restore ([Upgrading to 0.12](/docs/operations#upgrading-to-012)). Format epoch 4 is Ursula 0.8. Run the release that wrote it, or start on an empty directory.
+The directory's `FORMAT_EPOCH` marker names another epoch. This release reads format epoch 9 only. Format epoch 8 is Ursula 0.12 ([Upgrading to 0.13](/docs/operations#upgrading-to-013)). Format epoch 7 is Ursula 0.11, format epoch 6 is Ursula 0.10 and format epoch 5 is Ursula 0.9, whose data moves to this release by backup and restore ([Upgrading to 0.12](/docs/operations#upgrading-to-012)). Format epoch 4 is Ursula 0.8. Run the release that wrote it, or start on an empty directory.
 
 ### `object storage s3://… is not empty and has no URSULA_FORMAT_EPOCH marker`
 
@@ -234,7 +234,7 @@ The prefix's `URSULA_FORMAT_EPOCH` marker names another epoch. Use a new prefix 
 
 ### `journal … uses Ursula WAL version N`
 
-A Raft WAL journal of another format epoch: version 1 is Ursula 0.5.x, version 2 is 0.6, version 3 is 0.7, version 4 is 0.8, version 5 is 0.9, version 6 is 0.10, version 7 is 0.11. This release reads format epoch 8 only. The directory marker normally refuses the directory first, and the journal check is the backstop. Start on an empty `raft.wal.path`.
+A Raft WAL journal of another format epoch: version 1 is Ursula 0.5.x, version 2 is 0.6, version 3 is 0.7, version 4 is 0.8, version 5 is 0.9, version 6 is 0.10, version 7 is 0.11, version 8 is 0.12. This release reads format epoch 9 only. The directory marker normally refuses the directory first, and the journal check is the backstop. Start on an empty `raft.wal.path`.
 
 ### `peer N (…) refused Raft protocol 8`
 

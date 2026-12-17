@@ -401,7 +401,7 @@ impl MetaStatusReader {
                 let me = self.node.get();
                 let role = if membership.voter_ids().any(|id| id == me) {
                     MetaRole::Voter
-                } else if membership.learner_ids().any(|id| id == me) {
+                } else if membership.non_write_voter_ids().any(|id| id == me) {
                     MetaRole::Learner
                 } else {
                     MetaRole::NotMember

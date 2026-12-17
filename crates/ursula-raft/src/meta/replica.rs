@@ -33,9 +33,9 @@ use std::time::Duration;
 
 use openraft::Raft;
 use openraft::RaftNetworkFactory;
-use openraft::error::Fatal;
+use openraft::error::RaftError;
 use openraft::raft::AppendEntriesRequest;
-use openraft::raft::AppendEntriesResponse;
+use openraft::raft::AppendResult;
 use openraft::raft::SnapshotResponse;
 use openraft::raft::TransferLeaderRequest;
 use openraft::raft::TransferLeaderResponse;
@@ -179,7 +179,7 @@ pub enum MetaReplicaError {
     Config(#[source] GroupEngineError),
     /// The meta Raft did not start.
     #[error("start the meta Raft")]
-    Raft(#[source] Fatal<C>),
+    Raft(#[source] RaftError<C, openraft::ConfigError>),
     /// The recovery gate did not bind to the meta Raft.
     #[error("bind the meta group's recovery gate")]
     Bind(#[source] GroupEngineError),
@@ -246,7 +246,7 @@ impl ActiveMeta {
     pub async fn append_entries(
         &self,
         request: AppendEntriesRequest<C>,
-    ) -> Result<AppendEntriesResponse<C>, GroupEngineError> {
+    ) -> Result<AppendResult<C>, GroupEngineError> {
         self.core.apply_health.check(RaftTarget::Meta)?;
         let vote = request.vote;
         let answer = self.core.append_entries(RaftTarget::Meta, request).await;
@@ -299,6 +299,16 @@ impl ActiveMeta {
         round: VoteRound,
         request: VoteRequest<C>,
     ) -> Result<VoteResponse<C>, GroupEngineError> {
+        self.observed_vote(round, request)
+            .await
+            .map(|(response, _gate)| response)
+    }
+
+    pub(crate) async fn observed_vote(
+        &self,
+        round: VoteRound,
+        request: VoteRequest<C>,
+    ) -> Result<(VoteResponse<C>, Option<crate::RecoveryGateStatus>), GroupEngineError> {
         self.core.apply_health.check(RaftTarget::Meta)?;
         self.core.vote(RaftTarget::Meta, round, request).await
     }
