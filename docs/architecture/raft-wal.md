@@ -71,7 +71,7 @@ as `raft.walFsync`, `raft.walSegmentBytes`, `raft.walCacheBytes`,
 
 | Path under `{raft.wal.path}/raft-log` | Content |
 | --- | --- |
-| `FORMAT_EPOCH` | Format-epoch marker of the data directory. |
+| `FORMAT_EPOCH/marker.json` | Format-epoch marker of the data directory. |
 | `wal.lock` | Advisory lock held by the node for the whole run. |
 | `run-state.bin` | Boot id, root device and status of the last run, and the `fsync` policy and recovery epoch of each journal class. |
 | `topology.bin` | Core count, group count, cluster id, node id and root id the root was created with. |
@@ -227,9 +227,15 @@ record left without its journal opens the group recovering too.
 The journal and state-file version is the format epoch, 9. There is no
 migration: other epochs and files without the Ursula magic are refused, and the
 `FORMAT_EPOCH` marker refuses a directory of another epoch before any journal
-opens. Each starter syncs a private temporary file and publishes it only if the
-marker is absent. It syncs the directory and verifies the winning marker before
-opening the WAL. The decoder bounds a frame payload at 512 MiB and a state file at 64 MiB
+opens. On first start, Ursula writes and syncs `marker.json` in a private
+directory beside `raft-log`, then renames the whole directory to
+`raft-log/FORMAT_EPOCH`. A 0.12 file cannot replace a directory, and a
+directory cannot replace a file or a nonempty directory. The starter syncs
+both parent directories and verifies the winning epoch. A crash before the
+rename leaves staging outside the directory 0.12 checks for unmarked data.
+Mount the volume at `raft.wal.path` so both sides share a filesystem.
+
+The decoder bounds a frame payload at 512 MiB and a state file at 64 MiB
 before allocating. No write approaches the frame bound, because records are
 written as OpenRaft hands them over and rewrites copy small chunks.
 

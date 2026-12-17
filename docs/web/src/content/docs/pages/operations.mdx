@@ -805,6 +805,8 @@ Never point two clusters at one prefix, and never point a new cluster at the sou
 
 From 0.12, use backup and restore. A 0.13 node refuses 0.12 data directories, object prefixes and Raft peers. Keep the clusters' peer lists separate.
 
+Mount the WAL volume at `raft.wal.path` with its `raft-log` subdirectory on the same filesystem. On first start, 0.13 publishes `raft-log/FORMAT_EPOCH/marker.json` by renaming a directory from the volume root. An older binary may report “Is a directory” when it encounters this marker. Keep the marker intact and use the matching binary.
+
 1. Install 0.13 with the same `server.cluster_id` and `raft.group_count`, empty volumes and fresh cold and snapshot prefixes. Wait for `ursulactl wait-ready`.
 2. Stop writes and close SQLite sessions. Use the 0.12 `ursulactl` to run `backup-create` and `backup-verify`. Keep the source cluster and its data intact until the restore is verified.
 3. Stop the source nodes. [Copy cold objects](#copying-cold-objects) without the source epoch marker or Raft snapshots.

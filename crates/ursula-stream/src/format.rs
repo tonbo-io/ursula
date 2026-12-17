@@ -185,6 +185,8 @@
 //! An append answers with the matched log id, a conflicting log id without
 //! a hint, or a higher vote. A transfer vote request names the authorizing
 //! leader's vote. Membership initialization can refuse an invalid membership.
+//! The WAL marker is published as a directory containing `marker.json` so
+//! an older concurrent starter cannot rename a file over it.
 //! Backups retain format 8.
 //!
 //! A binary reads exactly one epoch: it refuses data and peers from any
