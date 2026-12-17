@@ -2403,7 +2403,8 @@ mod tests {
     #[test]
     fn stream_usage_bills_exactly_replays() {
         let _guard = sim_test_guard();
-        for seed in STREAM_USAGE_SEEDS {
+        // 1182 recreates a missing bucket after accepted loss.
+        for seed in STREAM_USAGE_SEEDS.chain([1182]) {
             let first = run(seed, Controls::default());
             let second = run(seed, Controls::default());
             assert_eq!(first, second, "seed {seed}");
