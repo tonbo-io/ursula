@@ -4103,6 +4103,47 @@ mod admission_and_usage {
     }
 
     #[tokio::test]
+    async fn snapshot_uploads_count_their_bytes_and_no_units() {
+        let upstream = spawn_upstream(
+            Router::new()
+                .route("/tenant-a/orders/snapshot/7/parts", any(|| async { "" }))
+                .route("/tenant-a/orders/snapshot/parts", any(|| async { "" })),
+        )
+        .await;
+        let collector = UsageCollector::new();
+        let gateway = metered_gateway(&upstream.url, Arc::clone(&collector), Some(4));
+
+        for (method, uri, body) in [
+            ("POST", "/tenant-a/orders/snapshot/7/parts", "123456789"),
+            ("DELETE", "/tenant-a/orders/snapshot/parts", ""),
+        ] {
+            let response = send(&gateway, method, uri, body).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let _ = response.into_body().collect().await.expect("body");
+        }
+
+        let sink = CapturingSink {
+            batches: Mutex::new(Vec::new()),
+        };
+        crate::usage::flush(&collector, &sink).await;
+        let batches = sink.batches.lock().expect("batches lock");
+        let records = &batches[0].records;
+        let admin = records
+            .iter()
+            .find(|record| record.key.class == UsageClass::Admin)
+            .expect("admin usage record");
+        assert_eq!(admin.counters.requests, 2);
+        // The part's body, and nothing for the discard.
+        assert_eq!(admin.counters.request_bytes, 9);
+        // A snapshot is not a write: it owes no unit.
+        assert_eq!(admin.counters.chunks, 0);
+        assert_eq!(
+            serde_json::to_value(admin.key.class).expect("class"),
+            serde_json::json!("admin")
+        );
+    }
+
+    #[tokio::test]
     async fn only_answered_reads_count_for_their_stream() {
         // `/tenant-a/orders` exists; any other stream answers 404.
         let upstream =
@@ -4111,17 +4152,19 @@ mod admission_and_usage {
         let collector = UsageCollector::with_stream_reads(NonZeroUsize::MIN.saturating_add(9));
         let gateway = metered_gateway(&upstream.url, Arc::clone(&collector), None);
 
-        for (method, uri, status) in [
-            ("GET", "/tenant-a/orders", StatusCode::OK),
+        // The answered read carries a body, which its bucket still counts.
+        for (method, uri, body, status) in [
+            ("GET", "/tenant-a/orders", "ab", StatusCode::OK),
             (
                 "GET",
                 "/tenant-a/orders?offset=now&live=long-poll",
+                "",
                 StatusCode::OK,
             ),
-            ("POST", "/tenant-a/orders", StatusCode::OK),
-            ("GET", "/tenant-a/missing", StatusCode::NOT_FOUND),
+            ("POST", "/tenant-a/orders", "", StatusCode::OK),
+            ("GET", "/tenant-a/missing", "", StatusCode::NOT_FOUND),
         ] {
-            let response = send(&gateway, method, uri, "").await;
+            let response = send(&gateway, method, uri, body).await;
             assert_eq!(response.status(), status, "{method} {uri}");
             let _ = response.into_body().collect().await.expect("body");
         }
@@ -4141,6 +4184,7 @@ mod admission_and_usage {
             read_record.counters.requests, 2,
             "the bucket counts the 404"
         );
+        assert_eq!(read_record.counters.request_bytes, 2);
         let mut stream_reads = batch
             .stream_reads
             .iter()

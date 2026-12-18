@@ -526,11 +526,9 @@ impl Gateway {
                         principal: ctx.principal.clone(),
                         class: ctx.class,
                     },
-                    request_bytes: if matches!(ctx.class, UsageClass::Append) {
-                        body_bytes.len() as u64
-                    } else {
-                        0
-                    },
+                    // The buffered body in every class, so a snapshot's
+                    // parts and publishes (`admin`) say what they sent.
+                    request_bytes: body_bytes.len() as u64,
                     // Only appends carry a unit count. A read costs bytes out,
                     // which `response_bytes` already carries, and charging it a
                     // write unit would double-count the same request.
@@ -2366,11 +2364,15 @@ struct EgressMeter {
 impl Drop for EgressMeter {
     fn drop(&mut self) {
         match self.stream_read.take() {
-            // A read carries no request bytes or chunks, so its bucket's
-            // record is the same either way.
+            // A read carries no chunks, so its bucket's record is the same
+            // either way.
             Some(stream_id) if self.read_succeeded => {
-                self.collector
-                    .record_read(self.key.clone(), &stream_id, self.response_bytes);
+                self.collector.record_answered_read(
+                    self.key.clone(),
+                    &stream_id,
+                    self.request_bytes,
+                    self.response_bytes,
+                );
             }
             _ => self.collector.record(
                 self.key.clone(),
