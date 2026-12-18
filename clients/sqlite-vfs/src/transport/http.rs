@@ -22,6 +22,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use ureq::http::Uri;
 use ureq::tls::Certificate;
@@ -86,7 +87,8 @@ impl Transport for HttpTransport {
             request.answer_bytes,
             min_upload_kbps(),
         )
-        .waiting(request.answer_wait());
+        .waiting(request.answer_wait())
+        .by(request.by);
         // A body always goes out from a slice, so ureq sets `Content-Length`, an empty body's
         // included, and never chunks it.
         let sent = match request.method {
@@ -201,6 +203,8 @@ struct Timeouts {
     send_body: Duration,
     recv_response: Duration,
     recv_body: Duration,
+    /// When the whole attempt ends, over the others ([`Request::by`]).
+    by: Option<Instant>,
 }
 
 impl Timeouts {
@@ -213,7 +217,14 @@ impl Timeouts {
             send_body: scaled(Duration::from_secs(5), body, upload_kbps),
             recv_response: Duration::from_secs(15),
             recv_body: scaled(Duration::from_secs(10), answer, MIN_DOWNLOAD_KBPS),
+            by: None,
         }
+    }
+
+    /// These limits, and the whole attempt ending by `by`.
+    fn by(mut self, by: Option<Instant>) -> Self {
+        self.by = by;
+        self
     }
 
     /// The limits of a request whose server works for `wait` before it answers (a parts commit's
@@ -223,10 +234,16 @@ impl Timeouts {
         self
     }
 
-    /// `req` under these limits in place of the agent's overall timeout.
+    /// `req` under these limits in place of the agent's overall timeout. Called once `req` is
+    /// prepared, its token read, so the time left is measured just before the call; ureq checks
+    /// the global limit in every phase, the body's read included.
     fn apply<B>(self, req: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+        let global = self.by.map(|by| {
+            by.saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1))
+        });
         req.config()
-            .timeout_global(None)
+            .timeout_global(global)
             .timeout_connect(Some(self.connect))
             .timeout_send_request(Some(self.send_request))
             .timeout_send_body(Some(self.send_body))

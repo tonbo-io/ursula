@@ -860,6 +860,15 @@ impl BindingHandle {
             .unwrap_or_else(PoisonError::into_inner) = replication;
     }
 
+    /// The frame bytes acknowledged since the latest snapshot, ahead of the step's
+    /// [`Self::set_replication`].
+    fn set_log_bytes(&self, log_bytes: u64) {
+        self.replication
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .log_bytes = log_bytes;
+    }
+
     fn set_acked(&self, acked: Position) {
         self.acked.fetch_max(acked.0, Ordering::AcqRel);
     }
