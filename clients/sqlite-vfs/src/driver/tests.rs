@@ -6808,6 +6808,68 @@ fn a_drain_of_an_unreachable_stream_continues_once_it_answers() {
     assert!(unacknowledged(&generation).0.is_empty());
 }
 
+#[test]
+fn a_drain_stops_when_a_later_head_reports_another_release_line() {
+    use crate::drain;
+
+    struct OtherLine {
+        sent: Mutex<Vec<Method>>,
+        head: RawAnswer,
+    }
+
+    impl Transport for OtherLine {
+        fn send(&self, request: &Request, _attempt: crate::transport::Attempt) -> Exchange {
+            let mut sent = self.sent.lock().unwrap();
+            sent.push(request.method);
+            if sent.len() == 1 {
+                return Exchange::NoAnswer(NoAnswer::NotSent {
+                    reason: "connection refused".to_owned(),
+                });
+            }
+            self.head.received(request)
+        }
+    }
+
+    let dir = TempDir::new("driver-drain-other-line");
+    let mut w = World::new();
+    orphan(&mut w, dir.path(), 1, false);
+    // Materialize the crashed owner's log before comparing the root's files.
+    let c = w.core();
+    w.down[c] = true;
+    drop(w.open_result(c, drain_spec(dir.path(), 2)).unwrap());
+    w.crash(c);
+    let root = stream_root(dir.path());
+    let before = files(&root);
+
+    let request = Request::new(Method::Head, Target::Stream);
+    let mut head = w.server.handle(PATH, &request);
+    protocol_of_heads(crate::open::table::next_line().to_string())(&request, &mut head);
+    let transport = Arc::new(OtherLine {
+        sent: Mutex::new(Vec::new()),
+        head,
+    });
+    let observed = Arc::clone(&transport);
+    let transports: Transports = Arc::new(move |_| Arc::clone(&observed) as Arc<dyn Transport>);
+    let driver = Driver::start(transports, [5; 32]);
+    let budget = Duration::from_secs(10);
+    let start = std::time::Instant::now();
+    let open = driver.open(drain_spec(dir.path(), 3)).unwrap();
+    let bound = driver.wait_open(open, budget).unwrap().unwrap();
+    assert!(bound.handle.provisional());
+    let waited = drain::hand_back(&driver, &bound, start.checked_add(budget));
+    assert!(start.elapsed() < Duration::from_secs(5), "{waited:?}");
+    let drain::Waited::Pending(why, drain::Note::Condition) = waited else {
+        panic!("{waited:?}");
+    };
+    assert_eq!(why.token(), "protocol_mismatch");
+    assert_eq!(why.later(), drain::Later::Fix);
+    assert_eq!(*transport.sent.lock().unwrap(), [
+        Method::Head,
+        Method::Head
+    ]);
+    assert_eq!(files(&root), before);
+}
+
 /// The stream was deleted and created again: a history that does not inherit the root, where an
 /// owner's open would salvage the generation and build. The drain binds provisionally on the log's
 /// token, its pre-check's HEAD names the other token, and it resets `rewound` with nothing sent

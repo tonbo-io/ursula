@@ -16,8 +16,8 @@
 //!    [`GRACE`] before the drain's.
 //! 4. The binding is given back at once, as the driver's cancel of an untaken result gives it
 //!    back, and retires once every commit it held is acknowledged, after an exact, fsynced ACK.
-//!    The drain waits until it released its root.
-//! 5. The root is read again, and its bytes decide its outcome (`decide`).
+//!    The drain waits for release unless the server reports another release line.
+//! 5. After an open refusal or release, a fresh read decides the outcome (`decide`).
 //!
 //! Up to `--concurrency` streams drain at once, the roots of one stream one after another. The
 //! main thread owns the deadline: it waits until every root has an outcome or the deadline passes,
@@ -276,7 +276,7 @@ pub(crate) enum Undrained {
     Declined(Declined),
     /// The binding reset.
     Reset(ResetKind),
-    /// The binding's condition at the deadline.
+    /// The binding's condition when the drain stopped waiting.
     Condition(Condition),
     /// The drain could not check or open the root: its effective uid unread, the driver gone, or a
     /// panic.
@@ -416,8 +416,10 @@ pub(crate) enum Note {
     BeforeTurn,
     #[error("the open had not resolved at the deadline")]
     Unresolved,
-    #[error("the binding's condition at the deadline, its commits not all acknowledged")]
+    #[error("the binding's condition when the drain stopped, its commits not all acknowledged")]
     Condition,
+    #[error("the drain met this at another root of the same origin, so it did not open this one")]
+    OtherLine,
     #[error("the binding had not drained what it held at the deadline")]
     Holding,
     #[error("the deadline came before the drain of the root ended")]
@@ -660,6 +662,8 @@ struct Board {
     planned: bool,
     /// What the pass could not read, or what kept the drain from running, the first such.
     error: Option<Narrowed>,
+    /// The mismatch that stopped a root's wait: no root is opened after it.
+    other_line: Option<Undrained>,
 }
 
 /// The board and its signal.
@@ -941,7 +945,7 @@ fn start_workers(
                     let Some(stream) = next else {
                         break;
                     };
-                    drain_stream(&board, stream, deadline);
+                    drain_stream(&board, stream, |job| drain_root(&board, job, deadline));
                 }
             });
         match spawned {
@@ -965,18 +969,33 @@ fn start_workers(
 /// Drains the roots of one stream one after another. A drain that panicked may have left its
 /// binding bound, so the stream's later roots are not opened: a process binds a stream under one
 /// root at a time.
-fn drain_stream(shared: &Shared, stream: Vec<Job>, deadline: Option<Instant>) {
+///
+/// A drain that stopped at another release line leaves its binding bound too, with the commits it
+/// holds in memory. Every root has the same origin, so no root of any stream is opened after it,
+/// and at most `--concurrency` bindings stay bound.
+fn drain_stream(shared: &Shared, stream: Vec<Job>, mut drain: impl FnMut(&Job) -> Outcome) {
     let mut panicked = false;
     for job in stream {
+        let other_line = shared.lock().other_line.clone();
         let outcome = if panicked {
             Outcome::pending(Undrained::Internal, job.first, Note::StreamPanicked)
+        } else if let Some(why) = other_line {
+            Outcome::pending(why, job.first, Note::OtherLine)
         } else {
-            match guard::contain(
-                "drain_root",
-                || None,
-                || Some(drain_root(shared, &job, deadline)),
-            ) {
-                Some(outcome) => outcome,
+            match guard::contain("drain_root", || None, || Some(drain(&job))) {
+                Some(outcome) => {
+                    if let Outcome::Pending {
+                        why:
+                            why @ Undrained::Condition(Condition::Blocked(
+                                BlockedReason::ProtocolMismatch { .. },
+                            )),
+                        ..
+                    } = &outcome
+                    {
+                        shared.lock().other_line = Some(why.clone());
+                    }
+                    outcome
+                }
                 None => {
                     panicked = true;
                     Outcome::pending(Undrained::Internal, job.first, Note::Panicked)
@@ -998,9 +1017,8 @@ fn left_before_grace(deadline: Option<Instant>) -> Option<Duration> {
     }
 }
 
-/// Drains the root of `job` (steps 3 to 5): opens it as a drain, gives the binding back at once,
-/// waits until it released the root, and reads the root again. A driver that did not start, or is
-/// gone, also narrows the whole drain.
+/// Drains the root of `job` (steps 3 to 5). A driver that did not start or is gone also narrows
+/// the whole drain.
 fn drain_root(shared: &Shared, job: &Job, deadline: Option<Instant>) -> Outcome {
     let budget = |note| Outcome::pending(Undrained::Budget, job.first, note);
     let Some(left) = left_before_grace(deadline) else {
@@ -1047,14 +1065,7 @@ fn drain_root(shared: &Shared, job: &Job, deadline: Option<Instant>) -> Outcome 
             Waited::Released => Opened::Released {
                 reset: bound.handle.reset(),
             },
-            Waited::Deadline(Some(condition)) => {
-                return Outcome::pending(
-                    Undrained::Condition(condition),
-                    job.first,
-                    Note::Condition,
-                );
-            }
-            Waited::Deadline(None) => return budget(Note::Holding),
+            Waited::Pending(why, note) => return Outcome::pending(why, job.first, note),
             Waited::Gone => return gone(),
         },
     };
@@ -1079,30 +1090,42 @@ fn refusal(e: &OpenError) -> Undrained {
 
 /// How the wait for a binding given back ended.
 #[derive(Debug)]
-enum Waited {
+pub(crate) enum Waited {
     /// It released its root: after its exact, fsynced ACK, or after a reset and its latest ACK.
     Released,
-    /// [`GRACE`] before the deadline it still held the root, with this condition.
-    Deadline(Option<Condition>),
+    /// The server reported another release line or the wait ran out with the root still held.
+    Pending(Undrained, Note),
     /// The driver is gone.
     Gone,
 }
 
 /// Gives `bound` back at once, as the driver's cancel of an untaken result does, and waits, woken
-/// by the driver's events, until it released its root, or until [`GRACE`] before `deadline`.
-fn hand_back(driver: &Driver, bound: &Bound, deadline: Option<Instant>) -> Waited {
+/// by the driver's events, for release or a protocol mismatch until [`GRACE`] before `deadline`.
+pub(crate) fn hand_back(driver: &Driver, bound: &Bound, deadline: Option<Instant>) -> Waited {
     bound.handle.retiring();
     if driver.retire(bound.binding).is_err() {
         return Waited::Gone;
     }
-    // A release after the check below moves the events' cursor past this one: the wait returns.
+    // A release or condition change after the checks below advances the cursor and wakes the wait.
     let mut cursor = 0;
     loop {
         if !bound.handle.holds_root() {
             return Waited::Released;
         }
-        let Some(left) = left_before_grace(deadline) else {
-            return Waited::Deadline(bound.handle.replication().condition);
+        let left = left_before_grace(deadline);
+        // Only a different release line calls for another tool. A proxy can temporarily
+        // return the wrong cluster or omit the server's identity.
+        if let Some(condition) = bound.handle.replication().condition
+            && (left.is_none()
+                || matches!(
+                    condition,
+                    Condition::Blocked(BlockedReason::ProtocolMismatch { .. })
+                ))
+        {
+            return Waited::Pending(Undrained::Condition(condition), Note::Condition);
+        }
+        let Some(left) = left else {
+            return Waited::Pending(Undrained::Budget, Note::Holding);
         };
         cursor = driver.events(cursor, left).1;
     }
