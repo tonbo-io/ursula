@@ -418,8 +418,8 @@ pub(crate) enum Note {
     Unresolved,
     #[error("the binding's condition when the drain stopped, its commits not all acknowledged")]
     Condition,
-    #[error("an earlier root of its stream met this and is still bound, so it was not opened")]
-    StreamBound,
+    #[error("the drain met this at another root of the same origin, so it did not open this one")]
+    OtherLine,
     #[error("the binding had not drained what it held at the deadline")]
     Holding,
     #[error("the deadline came before the drain of the root ended")]
@@ -662,6 +662,8 @@ struct Board {
     planned: bool,
     /// What the pass could not read, or what kept the drain from running, the first such.
     error: Option<Narrowed>,
+    /// The mismatch that stopped a root's wait: no root is opened after it.
+    other_line: Option<Undrained>,
 }
 
 /// The board and its signal.
@@ -964,14 +966,21 @@ fn start_workers(
     workers
 }
 
-/// Drains the roots of one stream one after another. A drain that panicked, or stopped at another
-/// release line, may have left its binding bound, so the stream's later roots are not opened: a
-/// process binds a stream under one root at a time.
+/// Drains the roots of one stream one after another. A drain that panicked may have left its
+/// binding bound, so the stream's later roots are not opened: a process binds a stream under one
+/// root at a time.
+///
+/// A drain that stopped at another release line leaves its binding bound too, with the commits it
+/// holds in memory. Every root has the same origin, so no root of any stream is opened after it,
+/// and at most `--concurrency` bindings stay bound.
 fn drain_stream(shared: &Shared, stream: Vec<Job>, mut drain: impl FnMut(&Job) -> Outcome) {
-    let mut stopped: Option<(Undrained, Note)> = None;
+    let mut panicked = false;
     for job in stream {
-        let outcome = if let Some((why, note)) = &stopped {
-            Outcome::pending(why.clone(), job.first, note.clone())
+        let other_line = shared.lock().other_line.clone();
+        let outcome = if panicked {
+            Outcome::pending(Undrained::Internal, job.first, Note::StreamPanicked)
+        } else if let Some(why) = other_line {
+            Outcome::pending(why, job.first, Note::OtherLine)
         } else {
             match guard::contain("drain_root", || None, || Some(drain(&job))) {
                 Some(outcome) => {
@@ -983,12 +992,12 @@ fn drain_stream(shared: &Shared, stream: Vec<Job>, mut drain: impl FnMut(&Job) -
                         ..
                     } = &outcome
                     {
-                        stopped = Some((why.clone(), Note::StreamBound));
+                        shared.lock().other_line = Some(why.clone());
                     }
                     outcome
                 }
                 None => {
-                    stopped = Some((Undrained::Internal, Note::StreamPanicked));
+                    panicked = true;
                     Outcome::pending(Undrained::Internal, job.first, Note::Panicked)
                 }
             }

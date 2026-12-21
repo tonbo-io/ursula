@@ -489,15 +489,19 @@ fn entry(first: Read, outcome: Option<Outcome>) -> Entry {
     }
 }
 
-/// A drain that stopped at another release line still holds its binding, and a process binds a
-/// stream under one root at a time.
+/// A drain that stopped at another release line still holds its binding and its commits: opening
+/// more roots would bind one stream twice, and hold more commits than `--concurrency` streams do.
 #[test]
-fn a_root_stopped_at_another_release_line_keeps_its_streams_later_roots_closed() {
+fn no_root_is_opened_after_one_stopped_at_another_release_line() {
     let shared = super::Shared::default();
-    shared.lock().entries = vec![entry(read(500), None), entry(read(300), None)];
-    let job = |index, bytes| super::Job {
+    shared.lock().entries = vec![
+        entry(read(500), None),
+        entry(read(300), None),
+        entry(read(200), None),
+    ];
+    let job = |index, stream: &str, bytes| super::Job {
         index,
-        stream: "/acme/notes".to_owned(),
+        stream: stream.to_owned(),
         resolved: PathBuf::from("/cache/r"),
         url: "http://h/acme/notes".to_owned(),
         dir: PathBuf::from("/cache"),
@@ -507,10 +511,16 @@ fn a_root_stopped_at_another_release_line_keeps_its_streams_later_roots_closed()
         found: 7,
     }));
     let mut opened = Vec::new();
-    super::drain_stream(&shared, vec![job(0, 500), job(1, 300)], |job| {
-        opened.push(job.index);
-        Outcome::pending(other_line.clone(), job.first, super::Note::Condition)
-    });
+    let streams = [
+        vec![job(0, "/acme/notes", 500), job(1, "/acme/notes", 300)],
+        vec![job(2, "/acme/todo", 200)],
+    ];
+    for stream in streams {
+        super::drain_stream(&shared, stream, |job| {
+            opened.push(job.index);
+            Outcome::pending(other_line.clone(), job.first, super::Note::Condition)
+        });
+    }
     assert_eq!(opened, [0]);
     let outcomes: Vec<_> = shared
         .lock()
@@ -520,7 +530,8 @@ fn a_root_stopped_at_another_release_line_keeps_its_streams_later_roots_closed()
         .collect();
     assert_eq!(outcomes, [
         (other_line.clone(), counts(500)),
-        (other_line, counts(300))
+        (other_line.clone(), counts(300)),
+        (other_line, counts(200))
     ]);
 }
 
