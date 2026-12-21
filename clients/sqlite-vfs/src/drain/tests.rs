@@ -489,6 +489,52 @@ fn entry(first: Read, outcome: Option<Outcome>) -> Entry {
     }
 }
 
+/// A drain that stopped at another release line still holds its binding and its commits: opening
+/// more roots would bind one stream twice, and hold more commits than `--concurrency` streams do.
+#[test]
+fn no_root_is_opened_after_one_stopped_at_another_release_line() {
+    let shared = super::Shared::default();
+    shared.lock().entries = vec![
+        entry(read(500), None),
+        entry(read(300), None),
+        entry(read(200), None),
+    ];
+    let job = |index, stream: &str, bytes| super::Job {
+        index,
+        stream: stream.to_owned(),
+        resolved: PathBuf::from("/cache/r"),
+        url: "http://h/acme/notes".to_owned(),
+        dir: PathBuf::from("/cache"),
+        first: counts(bytes),
+    };
+    let other_line = Undrained::Condition(Condition::Blocked(BlockedReason::ProtocolMismatch {
+        found: 7,
+    }));
+    let mut opened = Vec::new();
+    let streams = [
+        vec![job(0, "/acme/notes", 500), job(1, "/acme/notes", 300)],
+        vec![job(2, "/acme/todo", 200)],
+    ];
+    for stream in streams {
+        super::drain_stream(&shared, stream, |job| {
+            opened.push(job.index);
+            Outcome::pending(other_line.clone(), job.first, super::Note::Condition)
+        });
+    }
+    assert_eq!(opened, [0]);
+    let outcomes: Vec<_> = shared
+        .lock()
+        .entries
+        .iter()
+        .map(|e| pending(e.outcome.clone().unwrap()))
+        .collect();
+    assert_eq!(outcomes, [
+        (other_line.clone(), counts(500)),
+        (other_line.clone(), counts(300)),
+        (other_line, counts(200))
+    ]);
+}
+
 /// The keys of a flat object's JSON, in order, with their values.
 fn fields(text: &str) -> Vec<(String, json::Value)> {
     json::parse_object(text).unwrap()
