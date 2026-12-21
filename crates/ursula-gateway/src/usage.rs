@@ -64,6 +64,10 @@ pub struct PrincipalRef {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct UsageCounters {
     pub requests: u64,
+    /// Request body bytes the gateway buffered and forwarded, in every
+    /// class: an append's records, a snapshot part's or publish's body
+    /// (`admin`). What the node then stores can differ: a pack batch copies
+    /// staged parts that a short manifest names.
     pub request_bytes: u64,
     pub response_bytes: u64,
     /// Append request bytes counted in fixed-size units, `ceil(bytes / unit)`
@@ -285,11 +289,23 @@ impl UsageCollector {
     /// when the collector counts reads per stream and `key` is a read, in
     /// the stream's. Both land in the same window.
     pub fn record_read(&self, key: UsageKey, stream_id: &str, response_bytes: u64) {
+        self.record_answered_read(key, stream_id, 0, response_bytes);
+    }
+
+    /// [`UsageCollector::record_read`] of a read whose request carried a
+    /// body, which its bucket's record counts as every class's does.
+    pub(crate) fn record_answered_read(
+        &self,
+        key: UsageKey,
+        stream_id: &str,
+        request_bytes: u64,
+        response_bytes: u64,
+    ) {
         let mut guard = self.lock();
         let state = &mut *guard;
         let class = key.class;
         let bucket_id = key.bucket_id.clone();
-        state.add(key, 1, 0, response_bytes, 0);
+        state.add(key, 1, request_bytes, response_bytes, 0);
         let Some(limit) = self.stream_read_limit else {
             return;
         };
