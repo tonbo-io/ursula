@@ -89,8 +89,9 @@
 //! Forks).
 //!
 //! Each binding opened by a host of the SQL functions has a snapshot thread: past
-//! `max(8 MiB, min(new, 64 MiB))` of acknowledged frame bytes, `new` the estimated dirty segment
-//! bytes, that thread publishes a packed `USS4` snapshot keyed by its stream offset and digest,
+//! `max(clamp(new, 8 MiB, 64 MiB), min(again / 4, 256 MiB))` of acknowledged frame bytes, `new`
+//! the estimated dirty segment bytes and `again` those a publish uploads again, that thread
+//! publishes a packed `USS4` snapshot keyed by its stream offset and digest,
 //! and moves retention one snapshot behind. A drain's binding has none. Builds install the latest
 //! snapshot, then read the tail.
 //!

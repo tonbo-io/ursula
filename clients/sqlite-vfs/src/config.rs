@@ -264,7 +264,7 @@ fn commit_limit(value: &str) -> (u64, bool) {
 }
 
 /// Test hook `URSULA_VFS_SNAPSHOT_DUE_BYTES`: a snapshot is due once more frame bytes than this
-/// are acknowledged since the latest one, instead of past the db file's size or 8 MiB (design:
+/// are acknowledged since the latest one, instead of past what the changes make it (design:
 /// Snapshots). Unset, or not a number of bytes: the design's threshold.
 pub(crate) fn snapshot_due_bytes() -> Option<u64> {
     static V: OnceLock<Option<u64>> = OnceLock::new();

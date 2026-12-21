@@ -18,6 +18,7 @@
 
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use ursula_headers::ByteRange;
 use ursula_headers::ByteSpan;
@@ -320,6 +321,9 @@ pub(crate) struct Request {
     pub(crate) range: Option<ByteRange>,
     /// Fetch a snapshot range in sub-ranges of this size. Transport-local, never sent.
     pub(crate) split: Option<u64>,
+    /// When one attempt ends in all, whatever its phase, for a caller whose time is short.
+    /// Transport-local, never sent.
+    pub(crate) by: Option<Instant>,
 }
 
 /// Which part of a snapshot a read asks for.
@@ -380,6 +384,7 @@ impl Request {
             split_part: false,
             range: None,
             split: None,
+            by: None,
         }
     }
 
@@ -519,6 +524,7 @@ impl Request {
             split_part: false,
             range,
             split: None,
+            by: None,
         })
     }
 }
