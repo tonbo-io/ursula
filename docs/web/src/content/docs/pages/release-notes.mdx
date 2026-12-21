@@ -3,6 +3,18 @@ title: Release notes
 description: Changes that affect clients and operators, newest first.
 ---
 
+## 0.12.5
+
+0.12.5 is a patch of 0.12 and interoperates with 0.12.0 through 0.12.4: format epoch 8, backup format 8, protocol line `12` and every storage, wire and protocol format are unchanged. Nodes, gateways and extensions of 0.12.0 through 0.12.5 run in one cluster and open, read and import the same streams. Only `ursula-vfs-host` changes, the tool for hosts that snapshot or move a process: the server, the gateway, `ursulactl` and the SQLite extension are those of 0.12.4 under a new version. A host that runs only 0.12 needs no upgrade. Rolling back to 0.12.4 is safe.
+
+### `ursula-vfs-host`
+
+- **`ursula-vfs-host drain` stops as soon as the server reports another release line.** A host that carries the tools of two release lines runs the other one after `protocol_mismatch`. When the first request could not connect, a drain learned the mismatch from a later answer but reported it only at the end of its budget, so little time was left for the other tool. It now reports it at once, and opens no further root (#1032).
+
+### Known issues
+
+The known issues of [0.12.4](#0124) are unchanged.
+
 ## 0.12.4
 
 0.12.4 is a patch of 0.12 and interoperates with 0.12.0 through 0.12.3: format epoch 8, backup format 8, protocol line `12` and every storage, wire and protocol format are unchanged. Nodes, gateways and extensions of 0.12.0 through 0.12.4 run in one cluster and open, read and import the same streams. Only the SQLite client changes: the server, the gateway and `ursulactl` are those of 0.12.2 under a new version. Upgrade the client by installing `@tonbo/sqlite-ursula` or `sqlite-ursula` 0.12.4; a cluster upgrades in place with an ordinary rolling restart (`helm upgrade`), at any time. Rolling back to 0.12.3 is safe.

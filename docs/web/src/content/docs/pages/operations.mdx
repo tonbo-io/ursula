@@ -820,7 +820,7 @@ Never point two clusters at one prefix, and never point a new cluster at the sou
 
 0.12.2 upgrades 0.12.0 and 0.12.1 in place with an ordinary rolling restart (`helm upgrade`), with no fresh install. Its cold compaction never merges an index entry over bytes that state still holds, and `ursulactl restore --check-only` checks a copy of the cold objects without importing (see [Copying cold objects](#copying-cold-objects)). See the [0.12.2 release notes](/docs/release-notes#0122).
 
-0.12.3 and 0.12.4 change only the SQLite client, so a cluster of 0.12.2 needs no upgrade for them. See the [0.12.4](/docs/release-notes#0124) and [0.12.3](/docs/release-notes#0123) release notes.
+0.12.3 and 0.12.4 change only the SQLite client and 0.12.5 only `ursula-vfs-host`, so a cluster of 0.12.2 needs no upgrade for them. See the [0.12.5](/docs/release-notes#0125), [0.12.4](/docs/release-notes#0124) and [0.12.3](/docs/release-notes#0123) release notes.
 
 ## Upgrading to 0.11
 
