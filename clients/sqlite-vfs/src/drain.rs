@@ -416,8 +416,10 @@ pub(crate) enum Note {
     BeforeTurn,
     #[error("the open had not resolved at the deadline")]
     Unresolved,
-    #[error("the binding's condition at the deadline, its commits not all acknowledged")]
+    #[error("the binding's condition when the drain stopped, its commits not all acknowledged")]
     Condition,
+    #[error("an earlier root of its stream met this and is still bound, so it was not opened")]
+    StreamBound,
     #[error("the binding had not drained what it held at the deadline")]
     Holding,
     #[error("the deadline came before the drain of the root ended")]
@@ -941,7 +943,7 @@ fn start_workers(
                     let Some(stream) = next else {
                         break;
                     };
-                    drain_stream(&board, stream, deadline);
+                    drain_stream(&board, stream, |job| drain_root(&board, job, deadline));
                 }
             });
         match spawned {
@@ -962,23 +964,31 @@ fn start_workers(
     workers
 }
 
-/// Drains the roots of one stream one after another. A drain that panicked may have left its
-/// binding bound, so the stream's later roots are not opened: a process binds a stream under one
-/// root at a time.
-fn drain_stream(shared: &Shared, stream: Vec<Job>, deadline: Option<Instant>) {
-    let mut panicked = false;
+/// Drains the roots of one stream one after another. A drain that panicked, or stopped at another
+/// release line, may have left its binding bound, so the stream's later roots are not opened: a
+/// process binds a stream under one root at a time.
+fn drain_stream(shared: &Shared, stream: Vec<Job>, mut drain: impl FnMut(&Job) -> Outcome) {
+    let mut stopped: Option<(Undrained, Note)> = None;
     for job in stream {
-        let outcome = if panicked {
-            Outcome::pending(Undrained::Internal, job.first, Note::StreamPanicked)
+        let outcome = if let Some((why, note)) = &stopped {
+            Outcome::pending(why.clone(), job.first, note.clone())
         } else {
-            match guard::contain(
-                "drain_root",
-                || None,
-                || Some(drain_root(shared, &job, deadline)),
-            ) {
-                Some(outcome) => outcome,
+            match guard::contain("drain_root", || None, || Some(drain(&job))) {
+                Some(outcome) => {
+                    if let Outcome::Pending {
+                        why:
+                            why @ Undrained::Condition(Condition::Blocked(
+                                BlockedReason::ProtocolMismatch { .. },
+                            )),
+                        ..
+                    } = &outcome
+                    {
+                        stopped = Some((why.clone(), Note::StreamBound));
+                    }
+                    outcome
+                }
                 None => {
-                    panicked = true;
+                    stopped = Some((Undrained::Internal, Note::StreamPanicked));
                     Outcome::pending(Undrained::Internal, job.first, Note::Panicked)
                 }
             }
