@@ -1555,7 +1555,7 @@ thread, checkpoint or WAL runs in it.
 4. The drain gives the binding back at once. The binding drains as after a last close, retires once
    every commit it held is acknowledged, with an exact, fsynced ACK, and releases the root. A
    pre-check that meets another owner's frame resets it with nothing sent.
-   If a later HEAD reports another release line, the drain stops waiting for that root immediately and reports `pending`, `protocol_mismatch`, `later: fix` with the first read's counts. This leaves time for a host to try the matching tool.
+   If a later HEAD reports another release line, the drain stops waiting for that root immediately and reports `pending`, `protocol_mismatch`, `later: fix` with the first read's counts. Its binding stays bound until the process exits, so the later roots of its stream are not opened and report the same. This leaves time for a host to try the matching tool.
 5. After an open refusal or release, a fresh read decides. Zero bytes means `drained`, or `clean` when the drain held
    nothing, and more is `pending` with a kind. A read that fails is `unreadable`, and one the
    deadline cuts is `pending`, `budget`, with the first read's numbers. A root whose open was
@@ -1653,6 +1653,7 @@ Tests: `drain/tests.rs` `every_kind_has_the_later_of_its_token_whatever_produced
 `a_drain_refuses_or_declines_with_nothing_sent_but_its_head`,
 `a_drain_of_an_unreachable_stream_continues_once_it_answers`,
 `a_drain_stops_when_a_later_head_reports_another_release_line`,
+`a_root_stopped_at_another_release_line_keeps_its_streams_later_roots_closed`,
 `a_drain_of_a_stream_deleted_and_created_again_resets_rewound_with_nothing_sent`, the drain's rows
 in [Open](#open), `test/host.e2e.ts` H16 to H22, H24 and H25 against the model server and a real
 server, and CI's `sqlite-vfs-host-musl`, which runs the static binary's drain on both architectures,
