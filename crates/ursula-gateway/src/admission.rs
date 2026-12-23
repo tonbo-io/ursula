@@ -3,7 +3,8 @@
 //! A [`QuotaProvider`] supplies [`TenantLimits`] for a bucket; the
 //! [`Admission`] engine enforces them before a request is forwarded:
 //!
-//! - request rate, via a per-bucket token bucket (`429` + `Retry-After`);
+//! - request rate, via a per-bucket token bucket (`429`, with `Retry-After` for
+//!   waits of at least one second);
 //! - concurrent live reads (SSE / long-poll), released when the response
 //!   body finishes streaming;
 //! - per-tenant request body size (`413`), tightening the gateway-wide cap;
@@ -163,7 +164,8 @@ pub enum QuotaPolicyError {
 /// Why a request was not admitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionRejection {
-    /// Request rate exhausted; retry after the given whole seconds.
+    /// Request rate exhausted; retry after the given whole seconds, or use
+    /// client backoff when zero (a wait under one second).
     RateLimited { retry_after_secs: u64 },
     /// The tenant's live-read connection budget is fully in use.
     LiveReadsExhausted,
@@ -272,11 +274,12 @@ impl Admission {
             Ok(())
         } else {
             let deficit = (1.0 - bucket.tokens).max(0.0);
+            let wait = deficit / rate;
             #[expect(
                 clippy::cast_sign_loss,
                 reason = "deficit and rate are both clamped non-negative above"
             )]
-            let retry_after_secs = (deficit / rate).ceil().max(1.0) as u64;
+            let retry_after_secs = if wait < 1.0 { 0 } else { wait.ceil() as u64 };
             Err(AdmissionRejection::RateLimited { retry_after_secs })
         };
         // After deciding, so the decision never depends on whether this call
@@ -525,10 +528,9 @@ mod tests {
         let rejection = admission
             .admit_request("tenant-a", two_per_sec)
             .expect_err("burst exhausted");
-        assert!(matches!(
-            rejection,
-            AdmissionRejection::RateLimited { retry_after_secs } if retry_after_secs >= 1
-        ));
+        assert!(matches!(rejection, AdmissionRejection::RateLimited {
+            retry_after_secs: 0
+        }));
 
         // Another tenant is unaffected.
         admission.admit_request("tenant-b", two_per_sec).unwrap();
@@ -536,6 +538,27 @@ mod tests {
         // Advancing time refills the bucket.
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
         admission.admit_request("tenant-a", two_per_sec).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_reports_retry_after_only_for_a_full_second() {
+        let admission = Admission::default();
+        let one_per_sec = limits(Some(1), None);
+
+        admission.admit_request("tenant-a", one_per_sec).unwrap();
+        assert_eq!(
+            admission.admit_request("tenant-a", one_per_sec),
+            Err(AdmissionRejection::RateLimited {
+                retry_after_secs: 1
+            })
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            admission.admit_request("tenant-a", one_per_sec),
+            Err(AdmissionRejection::RateLimited {
+                retry_after_secs: 0
+            })
+        );
     }
 
     #[tokio::test]

@@ -255,7 +255,7 @@ error_codes! {
     /// embedder.
     AccountRevoked = "ACCOUNT_REVOKED", "the account's access is revoked";
     /// The tenant's request rate limit is spent (`429`, with
-    /// `Retry-After`).
+    /// `Retry-After` for waits of at least one second).
     RateLimited = "RATE_LIMITED", "the request rate limit is spent";
     /// The tenant holds as many live reads as it may (`429`).
     LiveReadsExhausted = "LIVE_READS_EXHAUSTED", "the live-read limit is spent";

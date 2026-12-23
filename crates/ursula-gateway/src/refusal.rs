@@ -18,10 +18,8 @@ use std::sync::atomic::Ordering;
 
 use axum::body::Body;
 use axum::http::HeaderMap;
-use axum::http::HeaderValue;
 use axum::http::Request;
 use axum::http::StatusCode;
-use axum::http::header::RETRY_AFTER;
 use axum::response::Response as AxumResponse;
 use ursula_headers::ErrorBody;
 use ursula_headers::ErrorCode;
@@ -30,6 +28,7 @@ use crate::Gateway;
 use crate::REFUSED_PACE;
 use crate::Refusal;
 use crate::error_answer;
+use crate::rate_limited_answer;
 
 /// A refusal an embedder sends before the gateway forwards the request.
 /// Each applies nothing.
@@ -41,7 +40,8 @@ pub enum EmbedderRefusal {
     AccountRevoked,
     /// `403 FORBIDDEN`: the embedder does not allow the request.
     Forbidden,
-    /// `429 RATE_LIMITED` with `Retry-After`: a limit of the embedder's own.
+    /// `429 RATE_LIMITED`: a limit of the embedder's own. Set
+    /// `retry_after_secs` to zero for a sub-second wait to omit `Retry-After`.
     RateLimited { retry_after_secs: u64 },
 }
 
@@ -70,11 +70,14 @@ impl EmbedderRefusal {
     /// before it reads the answer would otherwise meet a reset, which says
     /// nothing about the write.
     pub(crate) fn into_response(self) -> AxumResponse {
-        let mut headers = HeaderMap::new();
         if let Self::RateLimited { retry_after_secs } = self {
-            headers.insert(RETRY_AFTER, HeaderValue::from(retry_after_secs));
+            return rate_limited_answer(retry_after_secs);
         }
-        error_answer(self.status(), ErrorBody::fixed(self.code()), headers)
+        error_answer(
+            self.status(),
+            ErrorBody::fixed(self.code()),
+            HeaderMap::new(),
+        )
     }
 }
 
@@ -171,6 +174,34 @@ mod tests {
         let metrics = gateway.metrics_snapshot();
         assert_eq!((metrics.requests, metrics.embedder_refusals), (1, 1));
         assert_eq!(metrics.refusal_drains, 1, "the body was read first");
+    }
+
+    #[tokio::test]
+    async fn rate_limit_refusal_omits_zero_retry_after() {
+        let gateway = gateway();
+        for (retry_after_secs, expected) in [(0, None), (1, Some("1")), (2, Some("2"))] {
+            let response = gateway
+                .refuse(
+                    Request::post("/bucket/stream").body(Body::empty()).unwrap(),
+                    EmbedderRefusal::RateLimited { retry_after_secs },
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("retry-after")
+                    .map(|value| value.to_str().unwrap()),
+                expected
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(
+                ErrorBody::parse(&body).unwrap().code,
+                ErrorCode::RateLimited
+            );
+        }
     }
 
     /// A CORS preflight gets its preflight answer, not the refusal.
