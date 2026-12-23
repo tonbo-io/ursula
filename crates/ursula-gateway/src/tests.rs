@@ -3935,7 +3935,7 @@ mod admission_and_usage {
     }
 
     #[tokio::test]
-    async fn rate_limit_rejects_with_retry_after_and_never_reaches_upstream() {
+    async fn rate_limit_rejects_without_subsecond_retry_after_and_never_reaches_upstream() {
         let (upstream, hits) = counting_upstream().await;
         let gateway = quota_gateway(&upstream.url, UsageCollector::new());
 
@@ -3954,13 +3954,14 @@ mod admission_and_usage {
             2,
             "the refusal was not forwarded"
         );
-        let retry_after = limited
-            .headers()
-            .get("retry-after")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .expect("Retry-After header");
-        assert!(retry_after >= 1);
+        assert!(!limited.headers().contains_key("retry-after"));
+        let body = axum::body::to_bytes(limited.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(
+            ErrorBody::parse(&body).unwrap().code,
+            ErrorCode::RateLimited
+        );
     }
 
     #[tokio::test]

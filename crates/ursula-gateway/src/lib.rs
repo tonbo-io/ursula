@@ -846,9 +846,7 @@ impl Gateway {
         }))
     }
 
-    /// Enforces the tenant's admission limits. `Retry-After` accompanies every
-    /// retryable rejection; Ursula's own `503` backpressure semantics are
-    /// untouched.
+    /// Enforces the tenant's admission limits before forwarding the request.
     fn admit(&self, context: &RequestContext) -> Result<Option<LiveReadGuard>, Refusal> {
         if self.quota_provider.is_none() {
             return Ok(None);
@@ -1978,8 +1976,7 @@ impl IntoResponse for Refusal {
                 ErrorCode::AuthorizationUnavailable,
             ),
             Self::Admission(AdmissionRejection::RateLimited { retry_after_secs }) => {
-                headers.insert(RETRY_AFTER, HeaderValue::from(retry_after_secs));
-                (StatusCode::TOO_MANY_REQUESTS, ErrorCode::RateLimited)
+                return rate_limited_answer(retry_after_secs);
             }
             Self::Admission(AdmissionRejection::LiveReadsExhausted) => {
                 (StatusCode::TOO_MANY_REQUESTS, ErrorCode::LiveReadsExhausted)
@@ -2044,6 +2041,19 @@ fn error_answer(status: StatusCode, body: ErrorBody, headers: HeaderMap) -> Axum
     }
     all.extend(headers);
     (status, all, body.render()).into_response()
+}
+
+/// A rate-limit refusal advertises only waits of at least one second.
+fn rate_limited_answer(retry_after_secs: u64) -> AxumResponse {
+    let mut headers = HeaderMap::new();
+    if retry_after_secs > 0 {
+        headers.insert(RETRY_AFTER, HeaderValue::from(retry_after_secs));
+    }
+    error_answer(
+        StatusCode::TOO_MANY_REQUESTS,
+        ErrorBody::fixed(ErrorCode::RateLimited),
+        headers,
+    )
 }
 
 /// [`error_answer`] with `Retry-After: 1` and the code's fixed message.

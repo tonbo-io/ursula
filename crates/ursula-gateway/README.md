@@ -249,7 +249,12 @@ forwards it, such as one of an unpaid account, with `Gateway::refuse` and an
 | `PaymentRequired` | `402` | `PAYMENT_REQUIRED` |
 | `AccountRevoked` | `403` | `ACCOUNT_REVOKED` |
 | `Forbidden` | `403` | `FORBIDDEN` |
-| `RateLimited` | `429`, with `Retry-After` | `RATE_LIMITED` |
+| `RateLimited` | `429`, with `Retry-After` for waits of at least one second | `RATE_LIMITED` |
+
+For `RATE_LIMITED`, waits of at least one second are rounded up to whole
+seconds in `Retry-After`. For shorter waits the header is omitted, and clients
+use their own jittered backoff. An embedder sets `retry_after_secs` to zero
+to omit the header. The gateway's per-bucket rate limiter follows the same rule.
 
 `Gateway::refuse` reads and drops the request's body first, as the gateway
 does for its own refusals from the head (see
